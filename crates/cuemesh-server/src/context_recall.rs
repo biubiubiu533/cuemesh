@@ -136,14 +136,15 @@ impl<'a> Recall<'a> {
         // credential for the default store, never anonymous loopback ownership.
         let allowed = if state.account_id == accounts::DEFAULT_ACCOUNT_ID {
             accounts::require_owner(&p).is_ok()
+                && p.auth_method == AuthMethod::StaticToken
+                && p.tenant_id == state.account_id
                 && state.token.as_deref().is_some_and(|t| !t.is_empty())
                 && has_api_token(state, headers)
         } else {
             p.has_role("account-user")
+                && identity::account_id(&p) == Some(state.account_id.as_str())
         };
         if !allowed
-            || p.auth_method != AuthMethod::StaticToken
-            || p.tenant_id != state.account_id
             || !p
                 .scopes
                 .iter()

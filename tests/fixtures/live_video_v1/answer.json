@@ -16,8 +16,7 @@
     "image_frames_audio_only_sdp": {
       "provider": "openai",
       "sdp": "v=0\r\no=- 12 12 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n",
-      "expectedDirection": "frames",
-      "expectedState": "active"
+      "expectedState": "rejected"
     },
     "webrtc_video_inactive": {
       "provider": "openai",
@@ -42,6 +41,59 @@
     "webrtc_video_omitted_m_section": {
       "provider": "openai",
       "sdp": "v=0\r\no=- 18 18 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n"
+    },
+    "audio_only": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 12 12 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n"
+    },
+    "image_frames_datachannel": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 12 12 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=sctp-port:5000\r\n",
+      "frameInputConfirmed": true,
+      "expectedDirection": "frames",
+      "expectedState": "active"
+    },
+    "webrtc_video_wrong_payload": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 10 10 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 H264/90000\r\na=recvonly\r\n"
+    },
+    "webrtc_video_wrong_mid": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 10 10 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\na=mid:other\r\n"
+    },
+    "image_frames_no_ack": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 12 12 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=sctp-port:5000\r\n",
+      "frameInputConfirmed": false,
+      "expectedState": "rejected"
+    },
+    "local_webrtc_h264": {
+      "provider": "local-webrtc",
+      "sdp": "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\n",
+      "expectedDirection": "recvonly",
+      "expectedState": "active",
+      "clientReceipt": {
+        "version": 1,
+        "mode": "webrtc_video",
+        "codec": "H264",
+        "shareId": "share_win_01",
+        "generation": 1,
+        "provider": "local-webrtc",
+        "transport": "webrtc",
+        "state": "active",
+        "direction": "recvonly",
+        "callId": "call_example",
+        "limits": {
+          "maxWidth": 1280,
+          "maxHeight": 720,
+          "maxFps": 10,
+          "maxBitrateKbps": 1500,
+          "maxFrameBytes": 262144,
+          "maxShareDurationSec": 3600
+        },
+        "negotiatedAtMs": 1760000000000,
+        "expiresAtMs": 1760003600000
+      }
     }
   }
 }

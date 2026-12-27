@@ -176,6 +176,7 @@ pub async fn serve(args: ServiceArgs) -> Result<std::process::ExitCode, Failure>
     .with_resolved_profile(resolved_profile)
     .with_skills_dirs(args.skills_dirs.clone())
     .with_backup_directory(home.backups())
+    .with_accounts_directory(home.accounts())
     .with_runtimes_directory(home.runtimes())
     .with_manifest_directory(std::fs::canonicalize(&args.dir)?)
     .with_owner_pid(owner_pid);
@@ -257,11 +258,7 @@ pub fn load_manifests_for_dump(dir: &Path) -> Result<ManifestSet, Failure> {
     load_manifests(RunMode::Local, dir, &default_manifests())
 }
 
-fn load_manifests(
-    mode: RunMode,
-    dir: &Path,
-    default_dir: &Path,
-) -> Result<ManifestSet, Failure> {
+fn load_manifests(mode: RunMode, dir: &Path, default_dir: &Path) -> Result<ManifestSet, Failure> {
     match ManifestSet::load(dir) {
         Ok(set) => Ok(set),
         Err(ComposeError::DirectoryMissing(_)) if is_default_local(mode, dir, default_dir) => {
@@ -273,9 +270,7 @@ fn load_manifests(
         // errors below are deliberately not treated as an empty workspace: only
         // the specific "directory exists but contains no CueMesh documents" case
         // is recovered here.
-        Err(ComposeError::NoManifests(_))
-            if matches!(mode, RunMode::Local) && dir.is_dir() =>
-        {
+        Err(ComposeError::NoManifests(_)) if matches!(mode, RunMode::Local) && dir.is_dir() => {
             Ok(empty_manifest_set())
         }
         Err(error) => Err(Failure::configuration(error)),
@@ -321,8 +316,7 @@ mod tests {
         let base = tempdir().unwrap();
         let default_dir = base.path().join("manifests");
         assert!(!default_dir.exists());
-        let set =
-            load_manifests(RunMode::Local, &default_dir, &default_dir).unwrap();
+        let set = load_manifests(RunMode::Local, &default_dir, &default_dir).unwrap();
         assert!(default_dir.is_dir());
         assert!(set.files.is_empty());
     }
@@ -413,8 +407,7 @@ mod tests {
         assert_eq!(from_env.service.web_dir(), Some(Path::new("/srv/env-web")));
 
         // Explicit CLI flag overrides CUEMESH_WEB_ENABLED env var.
-        let cli_override =
-            Wrapper::try_parse_from(["cuemesh", "--web-enabled", "false"]).unwrap();
+        let cli_override = Wrapper::try_parse_from(["cuemesh", "--web-enabled", "false"]).unwrap();
         assert_eq!(cli_override.service.web_enabled(), Some(false));
 
         std::env::set_var("CUEMESH_WEB_ENABLED", "");

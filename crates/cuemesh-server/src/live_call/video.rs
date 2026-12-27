@@ -1,19 +1,24 @@
 //! Optional provider video input negotiation (`liveVideoV1`) for live calls.
 //!
-//! This module stays strictly in the control plane: it declares verified
-//! capability entries, validates opaque call-scoped share bindings, checks SDP
-//! receive direction and codec agreement, fences closed generations against
-//! late events or replay, and guarantees no raw SDP, window handles, media
-//! handles, or credentials are forwarded to providers or echoed in responses.
+//! Keep SDP on the signaling path. Use opaque call and share identifiers in
+//! event history, without media, grant secrets, or local device handles.
 
 use super::*;
+
+mod control;
+mod lease;
+mod native;
+mod negotiation;
+mod sdp;
+pub(super) use control::{control, monitor, retire_share, LiveVideoShareTracker};
+pub(super) use lease::BindingRegistry;
+pub(super) use negotiation::{accept_answer, exchange, prepare_offer};
 
 pub const LIVE_VIDEO_VERSION: u32 = 1;
 
 const MAX_SHARE_ID_LEN: usize = 128;
 const MAX_REASON_LEN: usize = 64;
 const MAX_CODEC_LEN: usize = 64;
-const MAX_CLOSED_BINDINGS: usize = 64;
 
 /// Bounded wait for a peer to acknowledge `stop_video` / `pause_video` so
 /// transport congestion never stalls local generation fencing or closure ack.
@@ -203,6 +208,8 @@ pub struct LiveVideoRequest {
 /// Contains zero window handles, grant secrets, local media handles, or credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveVideoNegotiation {
+    /// Server-generated local correlation ID. Do not send it to the peer.
+    pub call_id: String,
     pub version: u32,
     pub mode: LiveVideoMode,
     pub codec: String,
@@ -269,9 +276,9 @@ fn check_forbidden_keys(obj: &serde_json::Map<String, Value>) -> Result<(), Live
     for key in obj.keys() {
         let low = key.to_ascii_lowercase();
         if FORBIDDEN_KEYS.contains(&low.as_str()) {
-            return Err(LiveCallError::LiveVideoForbiddenField(format!(
-                "liveVideo must not include forbidden field '{key}'"
-            )));
+            return Err(LiveCallError::LiveVideoForbiddenField(
+                "liveVideo must not include handles, credentials or signaling fields".into(),
+            ));
         }
     }
     Ok(())
@@ -279,7 +286,7 @@ fn check_forbidden_keys(obj: &serde_json::Map<String, Value>) -> Result<(), Live
 
 fn validate_share_id(raw: &str) -> Result<String, LiveCallError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SHARE_ID_LEN {
+    if trimmed != raw || trimmed.is_empty() || trimmed.len() > MAX_SHARE_ID_LEN {
         return Err(LiveCallError::LiveVideoInvalidBinding(
             "liveVideo.shareId must be 1..=128 characters".into(),
         ));
@@ -355,9 +362,9 @@ pub(super) fn parse_video_request(
     ];
     for key in obj.keys() {
         if !ALLOWED.contains(&key.as_str()) {
-            return Err(LiveCallError::LiveVideoInvalidRequest(format!(
-                "liveVideo contains unsupported field '{key}'"
-            )));
+            return Err(LiveCallError::LiveVideoInvalidRequest(
+                "liveVideo contains an unsupported field".into(),
+            ));
         }
     }
 
@@ -460,9 +467,9 @@ pub(super) fn parse_video_control_request(
     const ALLOWED: &[&str] = &["version", "action", "shareId", "generation", "reason"];
     for key in obj.keys() {
         if !ALLOWED.contains(&key.as_str()) {
-            return Err(LiveCallError::LiveVideoInvalidRequest(format!(
-                "liveVideo control contains unsupported field '{key}'"
-            )));
+            return Err(LiveCallError::LiveVideoInvalidRequest(
+                "liveVideo control contains an unsupported field".into(),
+            ));
         }
     }
 
@@ -517,6 +524,50 @@ pub(super) fn parse_video_control_request(
     })
 }
 
+impl LiveVideoCapabilityEntry {
+    fn usable(&self) -> bool {
+        let transport_matches = match self.mode {
+            LiveVideoMode::WebrtcVideo => self.transport == "webrtc",
+            LiveVideoMode::ImageFrames => {
+                matches!(self.transport.as_str(), "webrtc_datachannel" | "websocket")
+            }
+            LiveVideoMode::None => false,
+        };
+        self.verified
+            && transport_matches
+            && !self.verified_codecs.is_empty()
+            && self
+                .verified_codecs
+                .iter()
+                .all(|codec| normalize_codec(codec).is_ok())
+            && self.unavailable_reasons.is_empty()
+            && self.limits.as_ref().is_some_and(LiveVideoLimits::valid)
+    }
+}
+
+/// Discovery and preflight must agree even if an adapter supplied an
+/// incomplete profile. Keep the reason visible without advertising a codec.
+pub(super) fn advertised_capabilities(backend: &dyn LiveCallBackend) -> Option<LiveVideoConfigV1> {
+    let mut config = backend.live_video_capabilities()?;
+    if config.version != LIVE_VIDEO_VERSION {
+        return None;
+    }
+    for entry in &mut config.capabilities {
+        if !entry.usable() {
+            entry.mode = LiveVideoMode::None;
+            entry.verified = false;
+            entry.verified_codecs.clear();
+            entry.limits = None;
+            if entry.unavailable_reasons.is_empty() {
+                entry
+                    .unavailable_reasons
+                    .push("no_verified_video_transport".into());
+            }
+        }
+    }
+    Some(config)
+}
+
 /// Resolve a verified capability entry for `(provider, voice_model)` without
 /// switching providers, billing paths, or input modes.
 pub(super) fn resolve_capability<'a>(
@@ -544,347 +595,55 @@ pub(super) fn resolve_capability<'a>(
         )));
     }
 
-    let vm_lower = voice_model.map(|m| m.trim().to_ascii_lowercase());
-    // Collect candidates preferring exact voiceModel matches over provider wildcards.
-    let exact: Vec<&LiveVideoCapabilityEntry> = cfg
+    // A model-specific disable must shadow a wildcard. V1 has no transport
+    // picker, so conflicting matches cannot be resolved by list order.
+    let provider_entries = cfg
         .capabilities
         .iter()
-        .filter(|entry| {
-            entry.provider.eq_ignore_ascii_case(provider)
-                && vm_lower
-                    .as_deref()
-                    .is_some_and(|m| entry.voice_model.eq_ignore_ascii_case(m))
-        })
-        .collect();
-    let candidates: Vec<&LiveVideoCapabilityEntry> = if !exact.is_empty() {
-        exact
-    } else {
-        cfg.capabilities
-            .iter()
-            .filter(|entry| {
-                entry.provider.eq_ignore_ascii_case(provider) && entry.voice_model == "*"
-            })
-            .collect()
-    };
-    let Some(&fallback) = candidates.first() else {
-        return Err(LiveCallError::LiveVideoUnsupported(format!(
-            "provider '{provider}' has no liveVideoV1 capability entry"
-        )));
-    };
-    let entry = candidates
-        .iter()
-        .copied()
-        .find(|e| {
-            e.verified
-                && e.mode == requested_mode
-                && e.limits.is_some()
-                && e.verified_codecs
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(requested_codec))
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|e| e.verified && e.mode == requested_mode)
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|e| e.mode == requested_mode)
-        })
-        .unwrap_or(fallback);
-    if !entry.verified || entry.mode != requested_mode {
-        let detail = if entry.unavailable_reasons.is_empty() {
-            format!(
-                "mode '{}' is unsupported for provider '{provider}' (advertised: '{}', verified: {})",
-                requested_mode.as_str(),
-                entry.mode.as_str(),
-                entry.verified
-            )
+        .filter(|entry| entry.provider.eq_ignore_ascii_case(provider));
+    let exact_model = voice_model.filter(|model| {
+        provider_entries
+            .clone()
+            .any(|entry| entry.voice_model.eq_ignore_ascii_case(model))
+    });
+    let candidates = provider_entries.filter(|entry| {
+        entry
+            .voice_model
+            .eq_ignore_ascii_case(exact_model.unwrap_or("*"))
+    });
+    let supported = candidates
+        .clone()
+        .filter(|entry| entry.mode == requested_mode && entry.usable());
+    if supported.clone().next().is_none() {
+        let reasons = candidates
+            .flat_map(|entry| &entry.unavailable_reasons)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reason = if reasons.is_empty() {
+            "no verified transport and limits"
         } else {
-            format!(
-                "mode '{}' is unavailable for provider '{provider}': {}",
-                requested_mode.as_str(),
-                entry.unavailable_reasons.join(", ")
-            )
+            &reasons
         };
-        return Err(LiveCallError::LiveVideoUnsupported(detail));
-    }
-
-    let codec_ok = entry
-        .verified_codecs
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(requested_codec));
-    if !codec_ok {
-        return Err(LiveCallError::LiveVideoCodecMismatch(format!(
-            "codec '{requested_codec}' is not in verified codecs for provider '{provider}'"
-        )));
-    }
-
-    if entry.limits.is_none() {
         return Err(LiveCallError::LiveVideoUnsupported(format!(
-            "provider '{provider}' is missing verified liveVideo limits"
+            "liveVideo mode unavailable for this voice provider and model: {reason}"
         )));
+    }
+    let mut matches = supported.filter(|entry| {
+        entry
+            .verified_codecs
+            .iter()
+            .any(|codec| codec.eq_ignore_ascii_case(requested_codec))
+    });
+    let entry = matches.next().ok_or_else(|| {
+        LiveCallError::LiveVideoCodecMismatch(
+            "codec is not verified for this liveVideo mode".into(),
+        )
+    })?;
+    if matches.any(|other| other.transport != entry.transport || other.limits != entry.limits) {
+        return Err(LiveCallError::LiveVideoUnsupported(
+            "ambiguous liveVideo transport or limits for this codec".into(),
+        ));
     }
     Ok(entry)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VideoDirection {
-    SendOnly,
-    RecvOnly,
-    SendRecv,
-    Inactive,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SdpVideoSection {
-    pub port: u16,
-    pub direction: VideoDirection,
-    pub codecs: Vec<String>,
-}
-
-/// Inspect video media sections in an SDP offer or answer without returning or
-/// logging raw SDP lines.
-pub(super) fn parse_sdp_video_section(sdp: &str) -> Option<SdpVideoSection> {
-    let mut in_video = false;
-    let mut seen_any_media = false;
-    let mut found: Option<SdpVideoSection> = None;
-    let mut session_direction = VideoDirection::SendRecv;
-    let mut section_direction: Option<VideoDirection> = None;
-    let mut allowed_pts: Vec<String> = Vec::new();
-
-    for raw_line in sdp.replace("\r\n", "\n").lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("m=") {
-            seen_any_media = true;
-            if let Some(ref mut sec) = found {
-                if in_video {
-                    sec.direction = section_direction.unwrap_or(session_direction);
-                }
-            }
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.first().copied() == Some("video") {
-                in_video = true;
-                section_direction = None;
-                let port = parts
-                    .get(1)
-                    .and_then(|p| p.parse::<u16>().ok())
-                    .unwrap_or(0);
-                allowed_pts = parts.iter().skip(3).map(|s| (*s).to_owned()).collect();
-                found = Some(SdpVideoSection {
-                    port,
-                    direction: session_direction,
-                    codecs: Vec::new(),
-                });
-            } else {
-                in_video = false;
-            }
-            continue;
-        }
-
-        let dir = match line {
-            "a=sendonly" => Some(VideoDirection::SendOnly),
-            "a=recvonly" => Some(VideoDirection::RecvOnly),
-            "a=sendrecv" => Some(VideoDirection::SendRecv),
-            "a=inactive" => Some(VideoDirection::Inactive),
-            _ => None,
-        };
-        if let Some(d) = dir {
-            if in_video {
-                section_direction = Some(d);
-            } else if !seen_any_media {
-                session_direction = d;
-            }
-            continue;
-        }
-
-        if in_video {
-            if let Some(rtpmap) = line.strip_prefix("a=rtpmap:") {
-                let mut parts = rtpmap.split_whitespace();
-                let Some(pt) = parts.next() else { continue };
-                let Some(encoding) = parts.next() else {
-                    continue;
-                };
-                if allowed_pts.is_empty() || allowed_pts.iter().any(|p| p == pt) {
-                    let codec = encoding.split('/').next().unwrap_or(encoding).trim();
-                    if !codec.is_empty() {
-                        if let Some(ref mut sec) = found {
-                            sec.codecs.push(codec.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if in_video {
-        if let Some(ref mut sec) = found {
-            sec.direction = section_direction.unwrap_or(session_direction);
-        }
-    }
-    found
-}
-
-fn direction_label(dir: VideoDirection) -> &'static str {
-    match dir {
-        VideoDirection::SendOnly => "sendonly",
-        VideoDirection::RecvOnly => "recvonly",
-        VideoDirection::SendRecv => "sendrecv",
-        VideoDirection::Inactive => "inactive",
-    }
-}
-
-pub(super) fn validate_offer_sdp_for_video(
-    offer_sdp: &str,
-    requested_codec: &str,
-) -> Result<(), LiveCallError> {
-    let Some(section) = parse_sdp_video_section(offer_sdp) else {
-        return Err(LiveCallError::LiveVideoInactive(
-            "SDP offer does not include an active video media section".into(),
-        ));
-    };
-    if section.port == 0 {
-        return Err(LiveCallError::LiveVideoInactive(
-            "SDP offer video media section is rejected (port 0)".into(),
-        ));
-    }
-    if !matches!(
-        section.direction,
-        VideoDirection::SendOnly | VideoDirection::SendRecv
-    ) {
-        return Err(LiveCallError::LiveVideoInactive(format!(
-            "SDP offer video direction '{}' does not send media",
-            direction_label(section.direction)
-        )));
-    }
-    if !section
-        .codecs
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(requested_codec))
-    {
-        return Err(LiveCallError::LiveVideoCodecMismatch(format!(
-            "SDP offer does not advertise requested codec '{requested_codec}'"
-        )));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_answer_sdp_for_video(
-    answer_sdp: &str,
-    requested_codec: &str,
-) -> Result<&'static str, LiveCallError> {
-    let Some(section) = parse_sdp_video_section(answer_sdp) else {
-        return Err(LiveCallError::LiveVideoInactive(
-            "provider SDP answer omitted the video media section".into(),
-        ));
-    };
-    if section.port == 0 {
-        return Err(LiveCallError::LiveVideoRejected(
-            "provider rejected the video media section (port 0)".into(),
-        ));
-    }
-    if !matches!(
-        section.direction,
-        VideoDirection::RecvOnly | VideoDirection::SendRecv
-    ) {
-        return Err(LiveCallError::LiveVideoInactive(format!(
-            "provider SDP answer video direction '{}' cannot receive video",
-            direction_label(section.direction)
-        )));
-    }
-    if !section
-        .codecs
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(requested_codec))
-    {
-        return Err(LiveCallError::LiveVideoCodecMismatch(format!(
-            "provider SDP answer did not negotiate requested codec '{requested_codec}'"
-        )));
-    }
-    Ok(direction_label(section.direction))
-}
-
-/// Per-call video share lifecycle tracker that fences invalidated generations
-/// and ignores late events.
-#[derive(Default)]
-pub(super) struct LiveVideoShareTracker {
-    pub current: Option<LiveVideoAccepted>,
-    closed: HashMap<String, u64>,
-}
-
-impl LiveVideoShareTracker {
-    pub fn set_current(&mut self, accepted: LiveVideoAccepted) {
-        self.current = Some(accepted);
-    }
-
-    pub fn is_closed(&self, share_id: &str, generation: u64) -> bool {
-        self.closed
-            .get(share_id)
-            .is_some_and(|max_gen| generation <= *max_gen)
-    }
-
-    pub fn mark_closed(&mut self, share_id: &str, generation: u64) {
-        let entry = self.closed.entry(share_id.to_owned()).or_insert(0);
-        if generation > *entry {
-            *entry = generation;
-        }
-        if self.closed.len() > MAX_CLOSED_BINDINGS {
-            if let Some(evict) = self.closed.keys().find(|k| k.as_str() != share_id).cloned() {
-                self.closed.remove(&evict);
-            }
-        }
-    }
-
-    pub fn current_active_or_paused(&self) -> Option<&LiveVideoAccepted> {
-        self.current.as_ref().filter(|v| {
-            matches!(
-                v.state,
-                LiveVideoShareState::Active | LiveVideoShareState::Paused
-            )
-        })
-    }
-
-    pub fn accept_peer_event(&self, ev: &LiveVideoPeerEvent) -> bool {
-        let Some(cur) = self.current_active_or_paused() else {
-            return false;
-        };
-        cur.share_id == ev.share_id && cur.generation == ev.generation
-    }
-
-    pub fn snapshot(&self) -> Option<LiveVideoAccepted> {
-        self.current.clone()
-    }
-}
-
-/// Session-scoped registry tracking closed `(shareId, generation)` pairs across
-/// reconnect / `replaceExisting` calls so an expired or stopped binding can
-/// never be resurrected on the same session.
-#[derive(Default)]
-pub(super) struct ClosedVideoBindings {
-    by_session: HashMap<String, HashMap<String, u64>>,
-}
-
-impl ClosedVideoBindings {
-    pub fn is_closed(&self, session_id: &str, share_id: &str, generation: u64) -> bool {
-        self.by_session
-            .get(session_id)
-            .and_then(|m| m.get(share_id))
-            .is_some_and(|max_gen| generation <= *max_gen)
-    }
-
-    pub fn mark_closed(&mut self, session_id: &str, share_id: &str, generation: u64) {
-        let per_session = self.by_session.entry(session_id.to_owned()).or_default();
-        let entry = per_session.entry(share_id.to_owned()).or_insert(0);
-        if generation > *entry {
-            *entry = generation;
-        }
-        if per_session.len() > MAX_CLOSED_BINDINGS {
-            if let Some(evict) = per_session.keys().find(|k| k.as_str() != share_id).cloned() {
-                per_session.remove(&evict);
-            }
-        }
-    }
 }

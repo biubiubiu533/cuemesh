@@ -213,14 +213,17 @@ impl Access {
         Ok(())
     }
 
-    fn recheck(&self, headers: &HeaderMap) -> Result<(), ServerError> {
+    async fn recheck(&self, headers: &HeaderMap) -> Result<(), ServerError> {
         if self.state.account_id != accounts::DEFAULT_ACCOUNT_ID {
-            let token = extract_account_credential(headers).ok_or(ServerError::Forbidden)?;
-            let current = self
-                .state
-                .accounts
-                .authenticate_token(token)
-                .ok_or(ServerError::Unauthorized)?;
+            let current = if self.principal.auth_method == AuthMethod::StaticToken {
+                let token = extract_account_credential(headers).ok_or(ServerError::Forbidden)?;
+                self.state
+                    .accounts
+                    .authenticate_token(token)
+                    .ok_or(ServerError::Unauthorized)?
+            } else {
+                identity::authenticate(&self.state, headers).await?
+            };
             if current != self.principal {
                 return Err(ServerError::Forbidden);
             }
@@ -260,7 +263,7 @@ impl Access {
             },
         );
         history.versions.truncate(HISTORY);
-        self.recheck(headers)?;
+        self.recheck(headers).await?;
         let (next, _) = self
             .state
             .store
@@ -292,7 +295,7 @@ async fn preview(
     access.require_write()?;
     let (revision, history) = load(&access.state, &access.key).await?;
     let review = evaluate(&access, revision, &history.current(), &experiment).await?;
-    access.recheck(&headers)?;
+    access.recheck(&headers).await?;
     Ok(response(revision, serde_json::to_value(review)?))
 }
 

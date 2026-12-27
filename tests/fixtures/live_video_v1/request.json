@@ -10,7 +10,8 @@
         "source": "desktop"
       },
       "expectStatus": 200,
-      "expectLiveVideoAbsent": true
+      "expectLiveVideoAbsent": true,
+      "answerProfile": "audio_only"
     },
     {
       "id": "audio_only_explicit_none",
@@ -33,7 +34,8 @@
         "generation": 1,
         "state": "inactive",
         "direction": "none"
-      }
+      },
+      "answerProfile": "audio_only"
     },
     {
       "id": "webrtc_video_h264_offer",
@@ -64,14 +66,15 @@
         "transport": "webrtc",
         "state": "active",
         "direction": "recvonly"
-      }
+      },
+      "answerProfile": "webrtc_video_h264_recvonly"
     },
     {
       "id": "image_frames_jpeg_offer",
       "route": "/api/v1/live/sessions",
       "capabilityProfile": "image_frames_only_verified",
       "request": {
-        "sdp": "v=0\r\no=- 4 4 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n",
+        "sdp": "v=0\r\no=- 4 4 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=sctp-port:5000\r\n",
         "provider": "openai",
         "voiceModel": "gpt-live-frames-preview",
         "liveVideo": {
@@ -93,7 +96,8 @@
         "transport": "webrtc_datachannel",
         "state": "active",
         "direction": "frames"
-      }
+      },
+      "answerProfile": "image_frames_datachannel"
     },
     {
       "id": "dcc_bound_webrtc_video_h264_offer",
@@ -125,6 +129,69 @@
         "shareId": "share_dcc_01",
         "generation": 1,
         "provider": "openai",
+        "transport": "webrtc",
+        "state": "active",
+        "direction": "recvonly"
+      },
+      "answerProfile": "webrtc_video_h264_recvonly"
+    },
+    {
+      "id": "webrtc_video_h264_sendrecv",
+      "route": "/api/v1/live/sessions",
+      "capabilityProfile": "webrtc_h264_verified",
+      "request": {
+        "sdp": "v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "model": "gpt-5.4",
+        "effort": "medium",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_win_01",
+          "generation": 1
+        }
+      },
+      "expectStatus": 200,
+      "expectLiveVideo": {
+        "version": 1,
+        "mode": "webrtc_video",
+        "codec": "H264",
+        "shareId": "share_win_01",
+        "generation": 1,
+        "provider": "openai",
+        "transport": "webrtc",
+        "state": "active",
+        "direction": "sendrecv"
+      },
+      "answerProfile": "webrtc_video_h264_sendrecv"
+    },
+    {
+      "id": "local_webrtc_h264_offer",
+      "route": "/api/v1/live/sessions",
+      "capabilityProfile": "local_webrtc_h264",
+      "answerProfile": "local_webrtc_h264",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "local-webrtc",
+        "voiceModel": "controlled-v1",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_win_01",
+          "generation": 1
+        }
+      },
+      "expectStatus": 200,
+      "expectLiveVideo": {
+        "version": 1,
+        "mode": "webrtc_video",
+        "codec": "H264",
+        "shareId": "share_win_01",
+        "generation": 1,
+        "provider": "local-webrtc",
         "transport": "webrtc",
         "state": "active",
         "direction": "recvonly"

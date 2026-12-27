@@ -195,6 +195,9 @@ struct AccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     token_hash: String,
+    /// Signed assertions issued at or before the last rotation cannot be reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_revoked_through: Option<i64>,
     created_at: String,
     updated_at: String,
     #[serde(default)]
@@ -260,6 +263,11 @@ impl AccountRegistry {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("CUEMESH_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|home| PathBuf::from(home).join("accounts"))
+                })
         });
         let records = resolved_dir
             .as_deref()
@@ -292,17 +300,11 @@ impl AccountRegistry {
                 return Ok(dir.clone());
             }
         }
-        let fallback = std::env::var("LOCALAPPDATA")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .or_else(|_| std::env::var("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".cuemesh")
-            .join("accounts");
-        if let Ok(mut guard) = self.base_dir.write() {
-            *guard = Some(fallback.clone());
-        }
-        Ok(fallback)
+        // A path discovered only on first write has never been loaded and
+        // could contain another service's account registry.
+        Err(ServerError::Unavailable(
+            "Configure the account directory before provisioning accounts".into(),
+        ))
     }
 
     pub fn authenticate_token(&self, token: &str) -> Option<Principal> {
@@ -327,6 +329,17 @@ impl AccountRegistry {
             }
         }
         None
+    }
+
+    pub(crate) fn accepts_external(&self, id: &str, issued_at: Option<i64>) -> bool {
+        self.records.read().is_ok_and(|records| {
+            records.get(id).is_some_and(|record| {
+                !record.revoked
+                    && record
+                        .external_revoked_through
+                        .is_none_or(|cutoff| issued_at.is_some_and(|at| at > cutoff))
+            })
+        })
     }
 
     pub fn list_accounts(&self) -> Vec<AccountPublicView> {
@@ -388,6 +401,44 @@ impl AccountRegistry {
         validate_secrets(&secrets)?;
         let base_dir = self.effective_base_dir()?;
         let root_dir = base_dir.join(id);
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
+        if guard.contains_key(id) {
+            return Err(ServerError::InvalidRequest(format!(
+                "account '{id}' already exists"
+            )));
+        }
+        if base_dir
+            .join("accounts.json")
+            .try_exists()
+            .map_err(|_| ServerError::Unavailable("cannot check account registry".into()))?
+        {
+            let existing = load_records_from_dir(&base_dir).ok_or_else(|| {
+                ServerError::Unavailable("cannot read the existing account registry".into())
+            })?;
+            if existing.len() != guard.len()
+                || existing.iter().any(|(key, record)| {
+                    guard.get(key).is_none_or(|current| {
+                        current.updated_at != record.updated_at
+                            || current.token_hash != record.token_hash
+                    })
+                })
+            {
+                return Err(ServerError::Conflict(
+                    "account registry changed on disk; reload before provisioning".into(),
+                ));
+            }
+        }
+        if root_dir
+            .try_exists()
+            .map_err(|_| ServerError::Unavailable("cannot check account directory".into()))?
+        {
+            return Err(ServerError::Conflict(
+                "account directory already exists without a registration; reconcile it before provisioning".into(),
+            ));
+        }
         fs::create_dir_all(root_dir.join("personal")).map_err(|err| {
             ServerError::InvalidRequest(format!("failed to create account directory: {err}"))
         })?;
@@ -414,6 +465,7 @@ impl AccountRegistry {
             generation: Uuid::new_v4(),
             label,
             token_hash: sha256_hex(&plaintext),
+            external_revoked_through: None,
             created_at: ts.clone(),
             updated_at: ts,
             revoked: false,
@@ -422,18 +474,10 @@ impl AccountRegistry {
             secrets: secrets_plain,
         };
         let view = AccountPublicView::from_record(&record, secrets.keys().cloned().collect());
-        {
-            let mut guard = self
-                .records
-                .write()
-                .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
-            if guard.contains_key(id) {
-                return Err(ServerError::InvalidRequest(format!(
-                    "account '{id}' already exists"
-                )));
-            }
-            guard.insert(id.to_string(), record);
-            save_records_to_dir(&base_dir, &guard)?;
+        guard.insert(id.to_string(), record);
+        if let Err(error) = save_records_to_dir(&base_dir, &guard) {
+            guard.remove(id);
+            return Err(error);
         }
         Ok((view, plaintext))
     }
@@ -458,6 +502,9 @@ impl AccountRegistry {
             )));
         }
         rec.token_hash = sha256_hex(&plaintext);
+        let cutoff = Utc::now().timestamp();
+        rec.external_revoked_through =
+            Some(rec.external_revoked_through.unwrap_or(cutoff).max(cutoff));
         rec.updated_at = now();
         save_records_to_dir(&base_dir, &guard)?;
         Ok(plaintext)
@@ -875,11 +922,14 @@ fn restrict_file_permissions(path: &FsPath) {
 /// Anything else is rejected with `401 Unauthorized`.
 pub(crate) async fn artifact_scope(
     State(state): State<AppState>,
-    headers: HeaderMap,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    if let Some(presented) = extract_presented_account_token(&headers, &request) {
+    if !identity::isolate_viewer_credentials(&state, request.headers_mut()) {
+        return unauthorized_response();
+    }
+    let headers = request.headers();
+    if let Some(presented) = extract_presented_account_token(headers, &request) {
         let Some(principal) = state.accounts.authenticate_token(&presented) else {
             return unauthorized_response();
         };
@@ -893,9 +943,9 @@ pub(crate) async fn artifact_scope(
         };
     }
 
-    if has_api_token(&state, &headers)
-        || web_chat::browser_authorized(&state, &headers)
-        || web_chat::browser_cookie_valid(&state, &headers)
+    if has_api_token(&state, headers)
+        || web_chat::browser_authorized(&state, headers)
+        || web_chat::browser_cookie_valid(&state, headers)
     {
         let mut principal = Principal::local_owner();
         principal.auth_method = AuthMethod::StaticToken;
@@ -906,7 +956,7 @@ pub(crate) async fn artifact_scope(
         return next.run(request).await;
     }
 
-    if let Some(account_id) = artifacts::capability_token_account(&headers, &request) {
+    if let Some(account_id) = artifacts::capability_token_account(headers, &request) {
         // The token segment only selects a scope; the handler still verifies the
         // HMAC with that account's derived key, so a forged segment cannot read
         // anything. `"default"` maps to the legacy root scope.
@@ -1030,14 +1080,26 @@ pub(crate) struct DeleteAccountQuery {
     confirm: Option<String>,
 }
 
-pub(crate) async fn get_me(axum::Extension(principal): axum::Extension<Principal>) -> Json<Value> {
-    Json(json!({
-        "account_id": principal.tenant_id,
+pub(crate) async fn get_me(
+    ScopedState(state): ScopedState,
+    axum::Extension(principal): axum::Extension<Principal>,
+) -> Json<Value> {
+    let mut view = json!({
+        "account_id": state.account_id,
         "subject_id": principal.subject_id,
         "roles": principal.roles,
         "scopes": principal.scopes,
         "auth_method": principal.auth_method,
-    }))
+    });
+    // Preserve the legacy response for local and static-token clients.
+    if matches!(
+        principal.auth_method,
+        AuthMethod::OidcJwt | AuthMethod::ExternalGateway
+    ) {
+        view["tenant_id"] = json!(principal.tenant_id);
+        view["workspace_id"] = json!(principal.workspace_id);
+    }
+    Json(view)
 }
 
 pub(crate) async fn list_accounts(
@@ -1743,6 +1805,35 @@ agents:
     }
 
     #[test]
+    fn provisioning_never_overwrites_unreadable_or_unregistered_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        fs::write(&path, b"invalid registry").unwrap();
+        let registry = AccountRegistry::new(Some(dir.path().to_owned()), Uuid::new_v4());
+        assert!(registry
+            .create_account("new", None, BTreeMap::new(), false)
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid registry");
+        assert!(!dir.path().join("new").exists());
+        fs::write(&path, b"[]").unwrap();
+        fs::create_dir(dir.path().join("old")).unwrap();
+        assert!(registry
+            .create_account("old", None, BTreeMap::new(), false)
+            .is_err());
+        assert!(registry.list_accounts().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+        let second = AccountRegistry::new(Some(dir.path().to_owned()), Uuid::new_v4());
+        registry
+            .create_account("first", None, BTreeMap::new(), false)
+            .unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(second
+            .create_account("other", None, BTreeMap::new(), false)
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn secrets_round_trip_through_encrypted_storage() {
         let mut secrets = BTreeMap::new();
         secrets.insert("MODEL_API_KEY".to_string(), "sk-secret-value".to_string());
@@ -1752,6 +1843,7 @@ agents:
                 generation: Uuid::new_v4(),
                 label: None,
                 token_hash: "x".into(),
+                external_revoked_through: None,
                 created_at: now(),
                 updated_at: now(),
                 revoked: false,

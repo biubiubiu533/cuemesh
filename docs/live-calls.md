@@ -12,8 +12,9 @@ publishes the authoritative result stream.
 | --- | --- | --- |
 | `GET` / `PATCH` | `/api/v1/live/config` | Read or update voice and approval defaults |
 | `POST` | `/api/v1/live/sessions` | Negotiate a WebRTC offer and create a call |
+| `POST` | `/api/v1/live/dcc-sessions` | Create a call pinned to a verified DCC instance |
 | `GET` | `/api/v1/live/sessions` | List calls in the authenticated account |
-| `GET` / `PATCH` / `DELETE` | `/api/v1/live/sessions/{call_id}` | Inspect, update execution options, or hang up |
+| `GET` / `PATCH` / `DELETE` | `/api/v1/live/sessions/{call_id}` | Inspect the call, change options, control a share or hang up |
 | `POST` | `/api/v1/live/sessions/{call_id}/utterances` | Submit a partial or final transcript |
 | `POST` | `/api/v1/live/sessions/{call_id}/interrupt` | Cancel the active backend turn and keep the transport alive |
 | `GET` | `/api/v1/live/sessions/{call_id}/events?after={seq}` | Replay and follow sequenced `live.*` SSE events |
@@ -22,6 +23,11 @@ publishes the authoritative result stream.
 or hand-written SDP value is rejected. The response contains the provider
 answer SDP and an `eventsUrl`. `live.connected` is retained in the event history
 so a subscriber that attaches after negotiation can replay it.
+
+For one-window sharing, read the [live video v1 contract](live-video-contract.md)
+before forming the offer. Both creation routes enforce the same optional
+binding. Keep the sender off until discovery, signaling and local consent agree.
+The stock server advertises no verified video input.
 
 ## Codex CLI requirement
 
