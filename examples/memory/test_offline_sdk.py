@@ -160,8 +160,8 @@ def exercise(server, phase):
         CHECK.assertEqual(call("search", query="amber", limit=1), HIT)
         CHECK.assertEqual(call("search", query="", limit=1), HIT)
         native, = bridge.db.execute("SELECT native FROM receipt WHERE scope=?", (SCOPE,)).fetchone()
-        CHECK.assertEqual(bridge.sdk.read(SCOPE, native), FACT)
-        CHECK.assertIsNone(bridge.sdk.read(OTHER, native))
+        CHECK.assertEqual(bridge.sdk.read(SCOPE, SOURCE, native), FACT)
+        CHECK.assertIsNone(bridge.sdk.read(OTHER, SOURCE, native))
         CHECK.assertEqual(bridge.sdk.search(SCOPE, "amber", 5), [native])
         CHECK.assertNotIn(native, bridge.sdk.search(OTHER, "amber", 5))
         if phase == "seed":

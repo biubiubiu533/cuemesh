@@ -126,14 +126,38 @@ impl Ledger {
         }).await
     }
 
-    pub(super) async fn retire(&self, id: &str) -> Result<()> {
+    pub(super) async fn retire(&self, id: &str, kind: Namespace) -> Result<()> {
         let id = id.to_owned();
-        self.run(move|db,l|{
-            let n=db.execute("INSERT INTO facts(ns,id,instance,status,created) VALUES(?,?,?,'retired',?)
-              ON CONFLICT(ns,id) DO UPDATE SET source=NULL,body=NULL,fingerprint=NULL,status='retired'
-              WHERE instance=excluded.instance",params![l.namespace,id,l.instance,crate::now()]).map_err(|_|unavailable())?;
-            if n!=1 {return Err(conflict())} Ok(())
-        }).await
+        self.run(move |db, ledger| {
+            // A client-facing ID is opaque, not authority to purge. Only an
+            // existing receipt for this namespace AND backend permits dispatch.
+            // Retired receipts still match so an interrupted purge can be retried.
+            let n = if kind == Namespace::Agent {
+                db.execute(
+                    "UPDATE facts SET source=NULL,body=NULL,fingerprint=NULL,status='retired'
+                     WHERE ns=? AND id=? AND instance=?",
+                    params![ledger.namespace, id, ledger.instance],
+                )
+            } else {
+                // Super Agent addresses a trusted run key. Forgetting it ahead
+                // of its first write must also prevent a delayed run from reviving it.
+                db.execute(
+                    "INSERT INTO facts(ns,id,instance,status,created) VALUES(?,?,?,'retired',?)
+                     ON CONFLICT(ns,id) DO UPDATE SET source=NULL,body=NULL,fingerprint=NULL,status='retired'
+                     WHERE instance=excluded.instance",
+                    params![ledger.namespace, id, ledger.instance, crate::now()],
+                )
+            }
+            .map_err(|_| unavailable())?;
+            if n == 1 {
+                Ok(())
+            } else if kind == Namespace::Agent {
+                Err(ServerError::NotFound("memory".into()))
+            } else {
+                Err(conflict())
+            }
+        })
+        .await
     }
     pub(super) async fn live(&self, id: &str) -> Result<bool> {
         let id = id.to_owned();

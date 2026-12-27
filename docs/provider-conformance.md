@@ -1,0 +1,102 @@
+# Provider conformance on Windows
+
+The 2026-12-27 UTC run used a Windows x64 host (build 26100), CueMesh 0.17.0
+built from the changes on top of `077493b`, Rust 1.98.1 and Python 3.12.12.
+The local debug executable had SHA-256
+`297b2cd4c960e601eba354a4c0c165a0ac9a2d5d1fe218b403e02f082d734f30`.
+This identifies the tested binary. Local rebuilds may differ.
+All services listened on loopback. The test accounts, keys, workspaces and
+databases were disposable. Each service and independent MCP client had an
+explicit private `CUEMESH_ACCOUNTS_DIR` in addition to `CUEMESH_HOME`.
+Only a restart used the same service directory twice. No model account
+or installed GUI host was used.
+
+## Memory clients
+
+[The process test](../tests/e2e/memory-providers.py) launches `cuemesh serve`.
+It creates Alice and Bob with separate account tokens. Alice verifies her
+account and creates a session, then saves “Use amber lighting 灯光” using only
+the HTTP Bearer header. The owner rotates Alice's token. The old token gets
+401. A separately spawned `cuemesh mcp --mode legacy` process authenticates
+with the new token, initializes, lists tools and calls `memory_records`.
+The HTTP client reconnects with the current credential. The two clients
+use the same returned source for context lookup and deletion. Both stop
+recalling the record. Neither client receives a provider key.
+
+| Backend exercised | Evidence | Limits |
+| --- | --- | --- |
+| Built-in SQLite | Both `--mode local` and `--mode remote` reproduced the 401 on the original binary. Both passed the full record contract after the route fix. Personal files, SQL, identity, timeline and connector routes still denied account tokens. | Remote mode used a loopback listener. No installer or second machine was involved. |
+| Mem0 OSS 2.2.1 | Real Python SDK, local Qdrant client 1.20.1, authenticated bridge and CueMesh process restart passed. | A deterministic loopback service supplied embedding vectors. No hosted Mem0, external inference or semantic-quality test. |
+| TencentDB Agent Memory | Real standalone [MemoryCore](https://github.com/TencentCloud/TencentDB-Agent-Memory/tree/0854b0694f43bbcfc20496f7730b50a9f42c702a/MemoryCore) with Node 22.22.3, SQLite FTS5, v3 strict isolation, authenticated bridge and CueMesh process restart passed. A separate probe with its Python v3 SDK 1.0.1-beta.1 confirmed strict rejection, exact read, search, cross-user filtering and single-message delete. | Direct v3 HTTP in the bridge. No cloud backend, Proxy, Hub, embedding service or LLM extraction. |
+| Hy-Memory 2.0.17 | The additional SDK passed the same contract with local Qdrant and simulated embeddings. | This is a separate project from TencentDB Agent Memory. |
+
+The external runs also checked these gates with the same test body. These
+are behavioral checks on the record API, with no second client API for
+provider management.
+
+| Gate | Observed effect |
+| --- | --- |
+| Declared | The binding had an unresolved secret. Search returned 503 without dispatch. |
+| Unsupported | Search was absent from adapter capabilities. The service returned 400 without dispatch. |
+| Authorized | The operator allowed egress, operation and credential. A wrong bridge bearer returned 503. |
+| Callable | The bridge counted authenticated writes, exact reads, searches and deletes. A foreign account could neither retrieve nor forward a delete for the ID. Bob independently saved the same event key. |
+| Disabled | Disabling egress denied fresh HTTP and MCP requests, with an unchanged bridge count before and after restarting CueMesh. Bob could still read his record. |
+
+A closed provider port returned 503 for search and write. Removing the
+binding exposed no fallback copy. A chat turn completed via the deterministic
+ACP child during the outage. With the provider active, an ordinary chat
+turn did not send any bridge request. The provider was available for deletion.
+Separate SDK restart tests in [test_offline_sdk.py](../examples/memory/test_offline_sdk.py)
+found that both Mem0 and Hy-Memory retained the sample in native history
+after it disappeared from active reads and search. See [retention and setup](memory-providers.md).
+
+## Plugin hosts
+
+[The plugin test](../tests/e2e/plugin-capability.py) starts an authenticated,
+read-only [MCP fixture](../tests/e2e/fixtures/plugin_runtime.py). It counts
+all MCP requests and successful tool calls separately.
+
+| Host or surface | What the run established |
+| --- | --- |
+| Spawned CueMesh MCP Apps host | An anonymous management read returned 401. All five [effective states](plugin-effective-capability.md) were observed. An MCP tool error left the binding authorized. A real open and follow-up call reached the provider. Disabling denied the old handle, a fresh open and a new session with zero new provider requests. Re-enable did not restore the handle. Restart preserved the preference and a peer could still call. |
+| Claude CLI adapter | CueMesh launched a fixture process that read its stream-json input and projected MCP config, then called the provider independently. The isolated account used its own credential. An account without a grant received no binding or host token. After disable, fresh child processes had no binding before or after restart. The peer still called. Claude Code itself was not launched. |
+| Legacy generic MCP management adapter | Listing returned `unknown` and dispatch returned 501 with no upstream requests. Neither served as evidence of revocation. |
+| External MCP client | The separate stdio process exercised `memory_records` on the full `/mcp` surface. This does not expose arbitrary plugins on the Super Agent surface. |
+| Codex and generic ACP | Rust configuration tests only. No live host dispatch claim. |
+| CueMesh Desktop, Web UI, DCC Buddy panels, Motik and other installed hosts | No GUI or installed-host acceptance was performed. The HTTP and stdio clients exercise the service boundary only. A Desktop-to-Web or Desktop-to-panel round trip still requires authorized host verification. |
+
+## Reproduce
+
+Start in the repository root. The default runs need the binary and Python.
+The optional tests skip backends whose paths are omitted.
+
+```powershell
+vx cargo build --locked --bin cuemesh
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+$binary = Join-Path $target 'debug/cuemesh.exe'
+vx python -IB -X utf8 tests/e2e/plugin-capability.py --binary $binary
+vx python -IB -X utf8 tests/e2e/memory-providers.py --binary $binary
+```
+
+Install
+`mem0ai==2.2.1 qdrant-client==1.20.1` and
+`hy-memory==2.0.17 qdrant-client==1.20.1` in separate Python 3.12 environments.
+Use the pinned upstream MemoryCore checkout with its Node dependencies
+installed and a Node build supporting SQLite FTS5. The test launches its own
+gateway using `node --import tsx src/gateway/server.ts`. Set the four paths
+below to these local installations.
+
+```powershell
+vx python -IB -X utf8 tests/e2e/memory-providers.py --binary $binary `
+  --mem0-python $mem0Python --hy-memory-python $hyPython `
+  --memorycore $memoryCoreDirectory --node $nodeExecutable
+& $mem0Python -IB examples/memory/test_offline_sdk.py mem0
+& $hyPython -IB examples/memory/test_offline_sdk.py hy-memory
+vx python -B examples/memory/test_bridge.py
+vx python -B examples/memory/test_tencentdb.py
+```
+
+The SDK workers use Python socket guards and synthetic local embeddings.
+The [wire tests](../examples/memory/test_tencentdb.py) inject malformed or
+foreign responses, a permissive isolation policy and a failed purge with a
+local HTTP double. They complement the standalone service run.

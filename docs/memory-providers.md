@@ -11,6 +11,14 @@ Anonymous loopback, browser cookies and unscoped delegated tools cannot
 call the record API. Mutation additionally requires account write. Never
 put the owner token in a browser extension.
 
+The personal store has one supported workspace (`default`) per account.
+The authenticated principal determines both. A missing or different workspace
+fails closed. The existing agent ID selects a corpus inside that account,
+independent of device. Only `POST /api/v1/personal/{id}/memory/records` uses
+this account grant. The personal file, SQL, identity, timeline, connector and
+schedule routes keep their owner checks. Use the exact same agent ID on both
+clients. Do not send account, provider, tenant, workspace or scope fields.
+
 ```python
 import json, os, urllib.request
 
@@ -45,15 +53,58 @@ Super Agent builds `ScopedMemory::super_agent(state, scope)` after validating a 
 
 1. Protect the account personal base directory on disk. Copy [bindings.json](../examples/memory/bindings.json) to `.memory-bindings.json` there (for the default account use `CUEMESH_PERSONAL_DIR`). Each row matches exactly one namespace kind and scope in that account. Duplicate matches, malformed configuration, unknown operations and missing credentials fail closed. The file is read on each new scoped operation. Update atomically. Only the host operator should have write access.
 2. Use distinct instance names, private SDK data directories, ports, receipt databases and random bearer secrets. Resolve `token_env` through the same account-aware secret lookup as model adapters. The corresponding bridge process always receives its own matching value in `CUEMESH_MEMORY_TOKEN`. Credentials never appear in requests from the application to CueMesh beyond CueMesh authorization.
-3. Install one optional SDK in an isolated Python environment. For [Hy-Memory](https://github.com/Tencent-Hunyuan/Hy-Memory/blob/main/docs/usage.md) use `hy-memory` with lite mode and configure the embedding backend. For [Mem0 OSS](https://github.com/mem0ai/mem0/blob/main/mem0/memory/main.py) use `mem0ai` with its configured environment. The sample uses `Memory.from_config` with a private on-disk Qdrant path and `infer=False`. Review SDK defaults, upstream model endpoints, telemetry and data retention before enabling. **A loopback bridge can still send data to an embedding service.** Do not enable it for unapproved content.
+3. Run the optional bridge in a separate process. [Mem0 OSS](https://github.com/mem0ai/mem0/blob/main/mem0/memory/main.py) uses `mem0ai`, `Memory.from_config`, private on-disk Qdrant and `infer=False`. [TencentDB Agent Memory](https://github.com/TencentCloud/TencentDB-Agent-Memory) uses the MemoryCore v3 HTTP API described below. The separate [Hy-Memory](https://github.com/Tencent-Hunyuan/Hy-Memory/blob/main/docs/usage.md) adapter uses `hy-memory` in lite mode. Review model endpoints, telemetry and retention before enabling. **A loopback bridge can still send data to an embedding service.** Do not enable it for unapproved content.
 4. Start the selected adapter from [bridge.py](../examples/memory/bridge.py). Example commands for separate environments
 
 ```sh
 python examples/memory/bridge.py hy-memory --instance studio-hy --port 8129 --db /private/hy-receipts.sqlite
 python examples/memory/bridge.py mem0 --instance studio-mem0 --port 8130 --db /private/mem0-receipts.sqlite
+python examples/memory/bridge.py tencentdb --instance studio-tencentdb --port 8131 --db /private/td-receipts.sqlite --tencentdb-service studio --tencentdb-team lighting
 ```
 
 5. Set only the approved binding's `allow_egress` to true. The sample denies both by default. The intersection of adapter `capabilities` and operator `allow` controls each operation. Search grants access to matching text. Revoke by disabling egress or clearing `allow`. Let in-flight operations finish before changing a deployment. Purge existing records while the old binding is available. Removing a binding selects the local corpus again. It does not erase the remote copy.
+
+For isolated accounts, put the binding in
+`<CUEMESH_ACCOUNTS_DIR>/<account>/personal/.memory-bindings.json`.
+Keep the bridge secret in the account secret store or use the
+[account environment mapping](adr/0008-local-multi-account-isolation.md#account-environment-variables).
+For example, the TencentDB sample uses
+`CUEMESH_ACCOUNT_ALICE_CUEMESH_MEMORY_TENCENTDB_TOKEN` for account `alice`.
+The bridge receives the same value as `CUEMESH_MEMORY_TOKEN` in its own
+environment. Use the reserved `CUEMESH_MEMORY_` prefix for new bridge variables
+so spawned agents do not inherit them.
+
+### TencentDB Agent Memory
+
+Use a dedicated [MemoryCore standalone service](https://github.com/TencentCloud/TencentDB-Agent-Memory/blob/0854b0694f43bbcfc20496f7730b50a9f42c702a/MemoryCore/README.md)
+on `127.0.0.1` with SQLite FTS5. The adapter defaults to port 8420.
+Override it with `--tencentdb-port`. Set `V3_STRICT_ISOLATION=true` and a
+private `TDAI_GATEWAY_API_KEY` on MemoryCore. Supply the matching key only
+to the bridge as `CUEMESH_TENCENTDB_TOKEN`, separate from its CueMesh bearer.
+The bridge uses the Python standard library. No MemoryCore SDK, proxy,
+chat integration or model credential is required on the clients.
+
+The operator sets the service and team. CueMesh's opaque namespace digest
+selects both agent and user. Each explicitly saved fact becomes one L0
+user message under its own opaque session key. No chat transcript is sent.
+Before sending any content the bridge checks that a scope-free count is
+rejected with the strict v3 isolation error. The
+[v3 conversation API](https://github.com/TencentCloud/TencentDB-Agent-Memory/blob/0854b0694f43bbcfc20496f7730b50a9f42c702a/MemoryCore/v3-api-memorycore-doc.md)
+may omit scope fields on search hits. The bridge takes only those candidate
+IDs with a live receipt and re-queries their exact session. Team, agent,
+user, session and native ID must all match. Forget uses one `message_ids`
+entry and requires a provider deletion count of one. An unknown record ID
+returns 404 for both local and bridged stores. An external ID must have a
+receipt in the caller's namespace before any delete request leaves CueMesh.
+The bridge retires a receipt before calling the provider. A failed purge
+keeps the native ID and fingerprint for a verified retry. If an older
+failed receipt has no fingerprint, or the upstream record changed, reconcile
+it with the operator before purging. The bridge will refuse an unverified delete.
+
+Configure MemoryCore extraction, model endpoints and observability according
+to the deployment's data policy. Its standalone gateway can mirror L0 text to
+JSONL. Purging the active record does not certify erasure of mirrors, derived
+layers, SDK histories, traces or backups. Keep the data directory private.
 
 ## Bridge protocol and durability
 
@@ -82,8 +133,12 @@ with a `.mem0` suffix. Migrate existing SDK data explicitly before switching pat
 
 ```sh
 python -B examples/memory/test_bridge.py
+python -B examples/memory/test_tencentdb.py
 vx cargo test -p cuemesh-server --lib memory_provider
 vx cargo test -p cuemesh-server --lib context_recall
 ```
 
-The Rust tests cover authenticated HTTP and MCP, a fake loopback upstream, namespace isolation, races, restart, rejected egress, stale replies, failed purge and redelivery after rebinding. The Python tests exercise the HTTP listener, bearer check and both adapter call shapes with SDK doubles. Live model credentials, downloads and vendor accounts are unnecessary. Verify SDK version compatibility and persistence separately in your deployment. PostgreSQL-only stores lack the local history embedding index used by retained-agent search and exact read.
+The Rust tests cover authenticated HTTP and MCP, a fake loopback upstream, namespace isolation, races, restart, rejected egress, stale replies, failed purge and redelivery after rebinding. Python unit tests use SDK doubles and a local HTTP double to inject unsafe isolation and deletion replies. PostgreSQL-only stores lack the local history embedding index used by retained-agent search and exact read.
+
+See the [Windows process evidence](provider-conformance.md) for the common
+SQLite, Mem0, TencentDB and Hy-Memory client contract and its host limits.

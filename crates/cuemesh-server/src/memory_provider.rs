@@ -113,6 +113,8 @@ impl<'a> ScopedMemory<'a> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             || binding.token_env.is_empty()
+            || (crate::agent_env::withheld(&binding.token_env)
+                && !crate::agent_env::memory_credential(&binding.token_env))
             || !binding
                 .token_env
                 .bytes()
@@ -156,13 +158,17 @@ impl<'a> ScopedMemory<'a> {
         if source.trim().is_empty()
             || source.len() > 256
             || source.chars().any(char::is_control)
+            || crate::context_recall::bounded(source, 256).0 != source
             || text.trim().is_empty()
             || text.len() > 4096
             || text.contains('\0')
         {
             return Err(invalid());
         }
-        let text = crate::redact_secrets(text);
+        let text = crate::context_recall::bounded(text, 4096).0;
+        if text.len() > 4096 {
+            return Err(invalid());
+        }
         let ledger = self.ledger();
         let id = ledger.key(source);
         // A redelivery after a policy change must never export a local fact
@@ -213,7 +219,7 @@ impl<'a> ScopedMemory<'a> {
                 .call(
                     b,
                     Op::Search,
-                    json!({"query":crate::redact_secrets(query),"limit":limit}),
+                    json!({"query":crate::context_recall::bounded(query, 256).0,"limit":limit}),
                 )
                 .await?;
             return self.ledger().verified(hits, limit, None, self.kind).await;
@@ -273,7 +279,9 @@ impl<'a> ScopedMemory<'a> {
             if id <= 0 || id.to_string() != source {
                 return Err(invalid());
             }
-            self.state.store.remove_memory(&self.scope, id).await?;
+            if !self.state.store.remove_memory(&self.scope, id).await? {
+                return Err(ServerError::NotFound("memory".into()));
+            }
             self.state.hot_memory.invalidate(&self.scope);
             return Ok(());
         }
@@ -281,7 +289,7 @@ impl<'a> ScopedMemory<'a> {
         let id = ledger.reference(source, self.kind)?;
         // Commit revocation before any I/O to the provider. A failed purge is
         // retryable, even if a stale backend continues returning the record.
-        ledger.retire(&id).await?;
+        ledger.retire(&id, self.kind).await?;
         if let Some(b) = target {
             self.call(b, Op::Forget, json!({"id":id})).await?;
         }

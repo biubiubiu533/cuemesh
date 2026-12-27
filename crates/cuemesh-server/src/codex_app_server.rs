@@ -745,10 +745,10 @@ fn build_thread_resume_params(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn prompt(
+pub(super) async fn prompt<'a>(
     selection: Option<&Selection>,
     agent_default_model: Option<&str>,
-    entry: &cuemesh_manifest::Entrypoint,
+    launch: impl Into<plugins::Launch<'a>>,
     instructions: Option<&str>,
     mcp_config_args: &[String],
     blocks: &Value,
@@ -757,6 +757,8 @@ pub(super) async fn prompt(
     warm: Option<(&WarmSessions, &str)>,
     pre_resolved_policy: Option<runtime_policy::EffectivePolicyPlan>,
 ) -> Result<String, ServerError> {
+    let launch = launch.into();
+    let entry = launch.entry;
     let input = turn_input(blocks)?;
     let run_opts = sink
         .task
@@ -863,7 +865,7 @@ pub(super) async fn prompt(
         .unwrap_or(runtime_policy::CODEX_DEFAULT_APPROVAL_POLICY);
 
     let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
-    let contract_hash = compute_contract_hash(
+    let contract_hash = launch.reuse_key(compute_contract_hash(
         effective_entry.command.as_ref(),
         effective_cwd.as_deref(),
         sandbox_mode,
@@ -873,7 +875,7 @@ pub(super) async fn prompt(
         instructions,
         mcp_config_args,
         codex_home_fp.as_deref(),
-    );
+    ));
 
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
@@ -933,7 +935,7 @@ pub(super) async fn prompt(
             reused.next_rpc_id,
         )
     } else {
-        let mut proc = initialize(&effective_entry).await?;
+        let mut proc = initialize(launch.with_entry(&effective_entry)).await?;
         let resumed = target_resume_id.is_some();
         let thread = if let Some(resume_id) = target_resume_id.as_deref() {
             let resume_params = build_thread_resume_params(
@@ -2049,8 +2051,8 @@ async fn handle_approval(
     Ok(())
 }
 
-async fn initialize(entry: &cuemesh_manifest::Entrypoint) -> Result<AcpProcess, ServerError> {
-    let mut process = spawn_agent_process(entry, None, None, None, None, None).await?;
+async fn initialize(launch: plugins::Launch<'_>) -> Result<AcpProcess, ServerError> {
+    let mut process = spawn_agent_process(launch, None, None, None, None, None).await?;
     exchange(
         &mut process,
         1,
@@ -2273,7 +2275,7 @@ fn codex_models_cache_fallback() -> Vec<Model> {
 
 async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, ServerError> {
     let live = async {
-        let mut process = initialize(entry).await?;
+        let mut process = initialize(entry.into()).await?;
         let mut models = Vec::new();
         let mut cursor = Value::Null;
         for id in 2..=21 {

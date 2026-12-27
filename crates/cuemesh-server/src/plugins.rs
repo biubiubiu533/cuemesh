@@ -4,6 +4,9 @@ use serde_json::Map;
 use sha2::Digest;
 use std::collections::BTreeMap;
 
+mod environment;
+pub(super) use environment::{Environment, Launch};
+
 const REGISTRY: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 const OFFICIAL_METADATA: &str = "/_meta/io.modelcontextprotocol.registry~1official/status";
 const REMOTE_TRANSPORT: &str = "streamable-http";
@@ -64,14 +67,14 @@ pub(super) async fn installed_map(
 }
 
 pub(super) async fn list_installed(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
     let plugins = installed_map(&state).await?;
     Ok(Json(json!({ "plugins": plugins })))
 }
 
 pub(super) async fn register_installed(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(mut input): Json<InstalledPlugin>,
 ) -> Result<Json<InstalledPlugin>, ServerError> {
     if !valid_plugin_id(&input.id) || !valid_plugin_id(&input.version) {
@@ -263,19 +266,32 @@ pub(super) struct PluginPreference {
 }
 
 pub(super) async fn set_agent_plugin(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, plugin_id)): Path<(String, String)>,
     Json(request): Json<PluginPreference>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     require_binding(&directory, &id, &plugin_id)?;
-    state
-        .store
-        .set_plugin_enabled(&id, &plugin_id, request.enabled)
-        .await?;
+    set_enabled(&state, &id, &plugin_id, request.enabled).await?;
     Ok(Json(json!({
         "agent_id": id, "plugin_id": plugin_id, "enabled": request.enabled,
     })))
+}
+
+pub(super) async fn set_enabled(
+    state: &AppState,
+    agent: &str,
+    plugin: &str,
+    enabled: bool,
+) -> Result<(), ServerError> {
+    state
+        .store
+        .set_plugin_enabled(agent, plugin, enabled)
+        .await?;
+    if !enabled {
+        state.mcp_apps.revoke(agent, plugin).await;
+    }
+    Ok(())
 }
 
 pub(super) fn require_connectable(
@@ -285,6 +301,8 @@ pub(super) fn require_connectable(
 ) -> Result<(), ServerError> {
     let agent = directory.agent(id)?;
     let supported = agent.entrypoints.get("acp").is_some_and(is_claude_cli)
+        && agent.capabilities.mcp != Capability::Unsupported
+        && agent.capabilities.tools != Capability::Unsupported
         && directory
             .set()
             .mcp_catalog(plugin_id)
@@ -306,7 +324,7 @@ pub(super) fn require_binding(
     require_connectable(directory, id, plugin_id)
 }
 
-fn is_literal_loopback_http(url: &Url) -> bool {
+pub(super) fn is_literal_loopback_http(url: &Url) -> bool {
     if url.scheme() != "http" {
         return false;
     }
@@ -316,114 +334,197 @@ fn is_literal_loopback_http(url: &Url) -> bool {
         .is_some_and(|ip| ip.is_loopback())
 }
 
-pub(super) struct ResolvedRemoteMcp {
-    pub id: String,
-    pub url: String,
-    pub token_env: Option<String>,
+fn valid_token_env(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(super) fn resolved_remote_servers(
-    directory: &Directory,
-    agent: &cuemesh_manifest::AgentManifest,
-    overrides: &BTreeMap<String, bool>,
-) -> Result<(bool, Vec<ResolvedRemoteMcp>), ServerError> {
-    let mut managed = false;
-    let mut servers = Vec::new();
-    for binding in &agent.mcp_servers.items {
-        let Some(plugin) = directory.set().mcp_catalog(&binding.reference) else {
-            continue;
-        };
-        if plugin.transport.as_deref() != Some(REMOTE_TRANSPORT) {
-            continue;
-        }
-        managed = true;
-        let enabled = overrides
-            .get(&plugin.id)
-            .copied()
-            .or(binding.enabled)
-            .unwrap_or(true);
-        if !enabled || agent.capabilities.mcp == Capability::Unsupported {
-            continue;
-        }
-        let endpoint = plugin
-            .extra
-            .get("endpoint")
-            .and_then(Value::as_str)
-            .and_then(parse_endpoint)
-            .ok_or_else(|| {
-                ServerError::InvalidRequest(format!(
-                    "plugin {} needs an HTTP(S) endpoint",
-                    plugin.id
-                ))
-            })?;
-        let token_env = if let Some(variable) = plugin.extra.get("token_env") {
-            let variable = variable
-                .as_str()
-                .filter(|name| {
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                })
+pub(super) fn resolve_token(scope: &accounts::AccountScope, name: &str) -> Option<String> {
+    if !valid_token_env(name) || agent_env::withheld(name) {
+        return None;
+    }
+    model_api::resolve_env_secret(scope, name)
+        .filter(|value| value.bytes().all(|b| b.is_ascii_graphic()))
+}
+
+struct ResolvedRemoteMcp {
+    id: String,
+    url: String,
+    token_env: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Projection {
+    managed: bool,
+    servers: Vec<ResolvedRemoteMcp>,
+    pub(super) env: Environment,
+}
+
+impl Projection {
+    pub(super) fn resolve(
+        scope: &accounts::AccountScope,
+        directory: &Directory,
+        agent: &AgentManifest,
+        overrides: &BTreeMap<String, bool>,
+    ) -> Result<Self, ServerError> {
+        let mut env = Environment::masked(directory);
+        let mut managed = false;
+        let mut servers = Vec::new();
+        for binding in &agent.mcp_servers.items {
+            let Some(plugin) = directory.set().mcp_catalog(&binding.reference) else {
+                continue;
+            };
+            if plugin.transport.as_deref() != Some(REMOTE_TRANSPORT) {
+                continue;
+            }
+            managed = true;
+            if !plugin_capability::effective_enabled(overrides, binding.enabled, &plugin.id)
+                || !plugin_capability::transport_supported(agent, plugin)
+            {
+                continue;
+            }
+            let endpoint = plugin
+                .extra
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .and_then(parse_endpoint)
                 .ok_or_else(|| {
                     ServerError::InvalidRequest(format!(
-                        "plugin {} has an invalid token_env",
+                        "plugin {} needs an HTTP(S) endpoint",
                         plugin.id
                     ))
                 })?;
-            // The ACP HTTP path forwards the literal token value into
-            // `session/new` headers. Reject reserved CueMesh service
-            // credentials here so agents cannot receive the instance-wide
-            // owner token through a plugin binding, matching the withheld
-            // boundary enforced by agent_env for spawned processes.
-            if crate::agent_env::withheld(variable) {
-                return Err(ServerError::InvalidRequest(format!(
-                    "plugin {} cannot forward CueMesh service credential {variable} to agents",
-                    plugin.id
-                )));
-            }
-            let transport_safe =
-                endpoint.scheme() == "https" || is_literal_loopback_http(&endpoint);
-            if !transport_safe
-                || std::env::var(variable)
-                    .ok()
-                    .is_none_or(|value| value.trim().is_empty())
-            {
-                return Err(ServerError::InvalidRequest(format!(
-                    "plugin {} requires HTTPS or literal loopback HTTP and a configured token",
-                    plugin.id
-                )));
-            }
-            Some(variable.to_string())
-        } else {
-            None
-        };
-        servers.push(ResolvedRemoteMcp {
-            id: plugin.id.clone(),
-            url: endpoint.as_str().to_string(),
-            token_env,
-        });
-    }
-    Ok((managed, servers))
-}
-
-pub(super) fn claude_config(
-    directory: &Directory,
-    agent: &cuemesh_manifest::AgentManifest,
-    overrides: &BTreeMap<String, bool>,
-) -> Result<Option<String>, ServerError> {
-    let (managed, servers) = resolved_remote_servers(directory, agent, overrides)?;
-    let mut config = Map::new();
-    for entry in servers {
-        let mut server = json!({ "type": "http", "url": entry.url });
-        if let Some(variable) = entry.token_env {
-            // Claude Code expands the reference from its environment. Its argument
-            // list contains only the variable name.
-            server["headers"] = json!({ "Authorization": format!("Bearer ${{{variable}}}") });
+            let token_env = if let Some(variable) = plugin.extra.get("token_env") {
+                let variable = variable
+                    .as_str()
+                    .filter(|name| valid_token_env(name))
+                    .ok_or_else(|| {
+                        ServerError::InvalidRequest(format!(
+                            "plugin {} has an invalid token_env",
+                            plugin.id
+                        ))
+                    })?;
+                // The ACP HTTP path forwards the literal token value into
+                // `session/new` headers. Reject reserved CueMesh service
+                // credentials here so agents cannot receive the instance-wide
+                // owner token through a plugin binding, matching the withheld
+                // boundary enforced by agent_env for spawned processes.
+                if crate::agent_env::withheld(variable) {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "plugin {} cannot forward CueMesh service credential {variable} to agents",
+                        plugin.id
+                    )));
+                }
+                let transport_safe =
+                    endpoint.scheme() == "https" || is_literal_loopback_http(&endpoint);
+                if !transport_safe {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "plugin {} requires HTTPS or literal loopback HTTP",
+                        plugin.id
+                    )));
+                }
+                let Some(key) = env.grant(scope, variable) else {
+                    // The account lacks a credential. Never downgrade this binding
+                    // to unauthenticated HTTP or fall back to another user's key.
+                    continue;
+                };
+                Some(key)
+            } else {
+                None
+            };
+            servers.push(ResolvedRemoteMcp {
+                id: plugin.id.clone(),
+                url: endpoint.as_str().to_string(),
+                token_env,
+            });
         }
-        config.insert(entry.id, server);
+        Ok(Self {
+            managed,
+            servers,
+            env,
+        })
     }
-    Ok(managed.then(|| json!({ "mcpServers": config }).to_string()))
+
+    pub(super) fn claude_config(&self) -> Option<String> {
+        let mut config = Map::new();
+        for entry in &self.servers {
+            let mut server = json!({ "type": "http", "url": entry.url });
+            if let Some(variable) = &entry.token_env {
+                // Claude Code expands the reference from its environment. Its argument
+                // list contains only the variable name.
+                server["headers"] = json!({ "Authorization": format!("Bearer ${{{variable}}}") });
+            }
+            config.insert(entry.id.clone(), server);
+        }
+        self.managed
+            .then(|| json!({ "mcpServers": config }).to_string())
+    }
+
+    /// Projects enabled `streamable-http` MCP bindings onto `codex app-server -c` config overrides
+    /// so Codex sessions receive `sidebar-browser` and `dcc-mcp-gateway` without editing `~/.codex/config.toml`.
+    pub(super) fn codex_config_args(&self) -> Result<Vec<String>, ServerError> {
+        let mut used_keys = std::collections::BTreeMap::<String, usize>::new();
+        let mut args = Vec::new();
+        for entry in &self.servers {
+            // An ID such as `...` sanitizes to an empty string. Fall back to a
+            // deterministic, nonempty key derived from the full ID so an enabled
+            // server is never silently dropped from the Codex configuration.
+            let base_key = sanitize_codex_toml_key(&entry.id).unwrap_or_else(|| {
+                format!(
+                    "server_{}",
+                    &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]
+                )
+            });
+            // Distinct catalog IDs can sanitize to the same TOML key (e.g. `a.b`
+            // and `ab`). Append a short digest of the full ID on collision so both
+            // bindings remain distinct and stable across restarts; IDs with no
+            // collision keep their original key (e.g. `sidebar-browser`).
+            let count = used_keys.entry(base_key.clone()).or_insert(0);
+            let key = if *count == 0 {
+                base_key.clone()
+            } else {
+                let digest = hex::encode(Sha256::digest(entry.id.as_bytes()));
+                format!("{base_key}_{}", &digest[..8])
+            };
+            *count += 1;
+            let url_toml = serde_json::to_string(&entry.url)?;
+            args.push("-c".to_string());
+            args.push(format!("mcp_servers.{key}.url={url_toml}"));
+            args.push("-c".to_string());
+            args.push(format!("mcp_servers.{key}.enabled=true"));
+            if let Some(variable) = &entry.token_env {
+                let env_toml = serde_json::to_string(variable)?;
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.{key}.bearer_token_env_var={env_toml}"));
+            }
+        }
+        Ok(args)
+    }
+
+    /// Projects enabled `streamable-http` MCP bindings onto ACP `session/new` `mcpServers` entries
+    /// for STDIO ACP runtimes that declare `agentCapabilities.mcpCapabilities.http == true`.
+    pub(super) fn acp_http_servers(&self) -> Result<Vec<Value>, ServerError> {
+        let mut out = Vec::new();
+        for entry in &self.servers {
+            let mut obj = json!({
+                "type": "http",
+                "name": entry.id,
+                "url": entry.url,
+                // ACP v1 requires `headers` on HTTP server entries; an empty array
+                // is valid for unauthenticated bindings and is replaced below when
+                // a bearer token is available.
+                "headers": [],
+            });
+            if let Some(variable) = &entry.token_env {
+                let token = self.env.bearer(variable).ok_or(ServerError::Forbidden)?;
+                obj["headers"] = json!([{
+                    "name": "Authorization",
+                    "value": format!("Bearer {token}")
+                }]);
+            }
+            out.push(obj);
+        }
+        Ok(out)
+    }
 }
 
 fn sanitize_codex_toml_key(id: &str) -> Option<String> {
@@ -434,89 +535,22 @@ fn sanitize_codex_toml_key(id: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
-/// Projects enabled `streamable-http` MCP bindings onto `codex app-server -c` config overrides
-/// so Codex sessions receive `sidebar-browser` and `dcc-mcp-gateway` without editing `~/.codex/config.toml`.
-pub(super) fn codex_config_args(
-    directory: &Directory,
-    agent: &cuemesh_manifest::AgentManifest,
-    overrides: &BTreeMap<String, bool>,
-) -> Result<Vec<String>, ServerError> {
-    let (_, servers) = resolved_remote_servers(directory, agent, overrides)?;
-    let mut used_keys = std::collections::BTreeMap::<String, usize>::new();
-    let mut args = Vec::new();
-    for entry in servers {
-        // An ID such as `...` sanitizes to an empty string. Fall back to a
-        // deterministic, nonempty key derived from the full ID so an enabled
-        // server is never silently dropped from the Codex configuration.
-        let base_key = sanitize_codex_toml_key(&entry.id).unwrap_or_else(|| {
-            format!(
-                "server_{}",
-                &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]
-            )
-        });
-        // Distinct catalog IDs can sanitize to the same TOML key (e.g. `a.b`
-        // and `ab`). Append a short digest of the full ID on collision so both
-        // bindings remain distinct and stable across restarts; IDs with no
-        // collision keep their original key (e.g. `sidebar-browser`).
-        let count = used_keys.entry(base_key.clone()).or_insert(0);
-        let key = if *count == 0 {
-            base_key.clone()
-        } else {
-            let digest = hex::encode(Sha256::digest(entry.id.as_bytes()));
-            format!("{base_key}_{}", &digest[..8])
-        };
-        *count += 1;
-        let url_toml = serde_json::to_string(&entry.url)?;
-        args.push("-c".to_string());
-        args.push(format!("mcp_servers.{key}.url={url_toml}"));
-        args.push("-c".to_string());
-        args.push(format!("mcp_servers.{key}.enabled=true"));
-        if let Some(variable) = entry.token_env {
-            let env_toml = serde_json::to_string(&variable)?;
-            args.push("-c".to_string());
-            args.push(format!("mcp_servers.{key}.bearer_token_env_var={env_toml}"));
-        }
-    }
-    Ok(args)
-}
-
-/// Projects enabled `streamable-http` MCP bindings onto ACP `session/new` `mcpServers` entries
-/// for STDIO ACP runtimes that declare `agentCapabilities.mcpCapabilities.http == true`.
-pub(super) fn acp_http_servers(
-    directory: &Directory,
-    agent: &cuemesh_manifest::AgentManifest,
-    overrides: &BTreeMap<String, bool>,
-) -> Result<Vec<Value>, ServerError> {
-    let (_, servers) = resolved_remote_servers(directory, agent, overrides)?;
-    let mut out = Vec::new();
-    for entry in servers {
-        let mut obj = json!({
-            "type": "http",
-            "name": entry.id,
-            "url": entry.url,
-            // ACP v1 requires `headers` on HTTP server entries; an empty array
-            // is valid for unauthenticated bindings and is replaced below when
-            // a bearer token is available.
-            "headers": [],
-        });
-        if let Some(variable) = entry.token_env {
-            if let Ok(token) = std::env::var(&variable) {
-                if !token.trim().is_empty() {
-                    obj["headers"] = json!([{
-                        "name": "Authorization",
-                        "value": format!("Bearer {token}")
-                    }]);
-                }
-            }
-        }
-        out.push(obj);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn projection(
+        directory: &Directory,
+        agent: &AgentManifest,
+        overrides: &BTreeMap<String, bool>,
+    ) -> Result<Projection, ServerError> {
+        let scope = accounts::AccountScope::new_root(
+            Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap()),
+            Uuid::new_v4(),
+            accounts::DEFAULT_ACCOUNT_ID,
+        );
+        Projection::resolve(&scope, directory, agent, overrides)
+    }
 
     #[test]
     fn registry_only_projects_active_streamable_https_servers() {
@@ -577,13 +611,15 @@ agents:
         let selected = directory.agent("selected").unwrap();
         let defaults = BTreeMap::new();
         assert_eq!(
-            claude_config(&directory, selected, &defaults)
+            projection(&directory, selected, &defaults)
+                .map(|p| p.claude_config())
                 .unwrap()
                 .as_deref(),
             Some(r#"{"mcpServers":{}}"#)
         );
         let enabled: Value = serde_json::from_str(
-            &claude_config(&directory, selected, &overrides)
+            &projection(&directory, selected, &overrides)
+                .map(|p| p.claude_config())
                 .unwrap()
                 .unwrap(),
         )
@@ -593,7 +629,8 @@ agents:
             "https://example.com/mcp"
         );
         assert!(
-            claude_config(&directory, directory.agent("unbound").unwrap(), &overrides)
+            projection(&directory, directory.agent("unbound").unwrap(), &overrides)
+                .map(|p| p.claude_config())
                 .unwrap()
                 .is_none()
         );
@@ -643,7 +680,8 @@ agents:
             let (_dir, directory) = build_dir(ok_endpoint);
             let selected = directory.agent("selected").unwrap();
             let rendered: Value = serde_json::from_str(
-                &claude_config(&directory, selected, &overrides)
+                &projection(&directory, selected, &overrides)
+                    .map(|p| p.claude_config())
                     .unwrap()
                     .unwrap(),
             )
@@ -666,14 +704,18 @@ agents:
             let (_dir, directory) = build_dir(rejected_endpoint);
             let selected = directory.agent("selected").unwrap();
             assert!(
-                claude_config(&directory, selected, &overrides).is_err(),
+                projection(&directory, selected, &overrides)
+                    .map(|p| p.claude_config())
+                    .is_err(),
                 "{rejected_endpoint} must be rejected for token_env bearer auth"
             );
         }
 
         let (_dir, directory) = build_dir("http://127.0.0.1:45123/mcp");
         let selected = directory.agent("selected").unwrap();
-        let codex_args = codex_config_args(&directory, selected, &overrides).unwrap();
+        let codex_args = projection(&directory, selected, &overrides)
+            .and_then(|p| p.codex_config_args())
+            .unwrap();
         assert!(codex_args.contains(
             &"mcp_servers.sidebar-browser.url=\"http://127.0.0.1:45123/mcp\"".to_string()
         ));
@@ -682,7 +724,9 @@ agents:
             "mcp_servers.sidebar-browser.bearer_token_env_var=\"{env_var}\""
         )));
 
-        let acp_servers = acp_http_servers(&directory, selected, &overrides).unwrap();
+        let acp_servers = projection(&directory, selected, &overrides)
+            .and_then(|p| p.acp_http_servers())
+            .unwrap();
         assert_eq!(acp_servers.len(), 1);
         assert_eq!(acp_servers[0]["name"], "sidebar-browser");
         assert_eq!(acp_servers[0]["url"], "http://127.0.0.1:45123/mcp");
@@ -719,7 +763,9 @@ agents:
         .unwrap();
         let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
         let selected = directory.agent("selected").unwrap();
-        let servers = acp_http_servers(&directory, selected, &BTreeMap::new()).unwrap();
+        let servers = projection(&directory, selected, &BTreeMap::new())
+            .and_then(|p| p.acp_http_servers())
+            .unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0]["headers"], json!([]));
     }
@@ -760,11 +806,17 @@ agents:
         // name before reading its value, so ACP cannot hand the owner token
         // to an agent through session/new headers.
         assert!(
-            claude_config(&directory, selected, &overrides).is_err(),
+            projection(&directory, selected, &overrides)
+                .map(|p| p.claude_config())
+                .is_err(),
             "reserved service credentials must be rejected as token_env"
         );
-        assert!(codex_config_args(&directory, selected, &overrides).is_err());
-        assert!(acp_http_servers(&directory, selected, &overrides).is_err());
+        assert!(projection(&directory, selected, &overrides)
+            .and_then(|p| p.codex_config_args())
+            .is_err());
+        assert!(projection(&directory, selected, &overrides)
+            .and_then(|p| p.acp_http_servers())
+            .is_err());
 
         unsafe {
             std::env::remove_var(env_var);
@@ -794,7 +846,9 @@ agents:
         .unwrap();
         let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
         let selected = directory.agent("selected").unwrap();
-        let args = codex_config_args(&directory, selected, &BTreeMap::new()).unwrap();
+        let args = projection(&directory, selected, &BTreeMap::new())
+            .and_then(|p| p.codex_config_args())
+            .unwrap();
         let urls: Vec<&String> = args.iter().filter(|a| a.contains(".url=")).collect();
         assert_eq!(
             urls.len(),
@@ -836,7 +890,9 @@ agents:
         .unwrap();
         let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
         let selected = directory.agent("selected").unwrap();
-        let args = codex_config_args(&directory, selected, &BTreeMap::new()).unwrap();
+        let args = projection(&directory, selected, &BTreeMap::new())
+            .and_then(|p| p.codex_config_args())
+            .unwrap();
         let urls: Vec<&String> = args.iter().filter(|a| a.contains(".url=")).collect();
         assert_eq!(
             urls.len(),
@@ -1350,25 +1406,17 @@ pub(super) async fn query_plugin_availability(
             agent.and_then(|a| a.mcp_servers.items.iter().find(|b| b.reference == entry.id));
         let is_bound = binding.is_some();
 
-        let transport_supported =
-            crate::plugin_capability::transport_supported(&directory, agent_id, entry);
-        let enabled = match binding {
-            Some(b) => {
-                crate::plugin_capability::effective_enabled(&overrides, b.enabled, &entry.id)
+        use crate::plugin_capability::{effective_capability_for, EffectiveCapability};
+        let (enabled, cap) = match (agent, binding) {
+            (Some(agent), Some(binding)) => {
+                effective_capability_for(state, agent, binding, entry, &overrides).await
             }
-            None => false,
+            _ => (false, EffectiveCapability::Disabled),
         };
-        let connectable = crate::plugin_capability::connectable(entry);
-        let observed_callable =
-            crate::plugin_capability::observed_callable(&state.mcp_apps, agent_id, &entry.id).await;
-
-        let cap = crate::plugin_capability::effective_capability(
-            crate::plugin_capability::CapabilityGates {
-                transport_supported,
-                enabled,
-                connectable,
-                observed_callable,
-            },
+        let transport_supported = cap != EffectiveCapability::Unsupported;
+        let connectable = matches!(
+            cap,
+            EffectiveCapability::Authorized | EffectiveCapability::Callable
         );
         let (mut readiness, mut reason, mut remediation) =
             classify_plugin_diagnostic(cap, transport_supported, connectable, host_offline);
