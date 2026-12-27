@@ -883,8 +883,14 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
     if let Some(entries) = meta_map.as_object() {
         for (existing_id, meta) in entries {
-            if meta.get("deleted").and_then(Value::as_bool).unwrap_or(false)
-                || meta.get("archived").and_then(Value::as_bool).unwrap_or(false)
+            if meta
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || meta
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
             {
                 continue;
             }
@@ -981,12 +987,20 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
         }
         let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
         if let Some(meta) = meta_map.get(target_id) {
-            if meta.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+            if meta
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 return Err(ServerError::NotFound(format!(
                     "Session '{target_id}' has been deleted"
                 )));
             }
-            if meta.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+            if meta
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 return Err(invalid(format!(
                     "Session '{target_id}' is archived; unarchive it before opening a tab"
                 )));
@@ -2977,7 +2991,12 @@ mod tests {
         assert_eq!(created["dispatched"], false);
         assert_eq!(created["deduplicated"], false);
         assert_eq!(created["gitBranch"], "feat/lighting");
-        assert!(state.store.list_messages(&first_id).await.unwrap().is_empty());
+        assert!(state
+            .store
+            .list_messages(&first_id)
+            .await
+            .unwrap()
+            .is_empty());
 
         // 2. Repeated request with matching title, project_dir, agent_id, git_branch deduplicates.
         let dup_resp = invoke(
@@ -3087,6 +3106,46 @@ mod tests {
             serde_json::from_str(after_msg_resp["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_ne!(after_msg["sessionId"].as_str().unwrap(), active_id);
         assert_eq!(after_msg["deduplicated"], false);
+
+        // 6. Deleted empty session is skipped by deduplication.
+        let deleted_id = after_msg["sessionId"].as_str().unwrap().to_string();
+        let (revision, current_map) = crate::load_session_threads_meta(&state).await.unwrap();
+        let mut entry = current_map
+            .get(&deleted_id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("deleted".into(), json!(true));
+        let mut patch = serde_json::Map::new();
+        patch.insert(deleted_id.clone(), Value::Object(entry));
+        state
+            .store
+            .merge_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+            .unwrap();
+        let after_delete_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_delete_resp["isError"], false);
+        let after_delete: Value =
+            serde_json::from_str(after_delete_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(after_delete["sessionId"].as_str().unwrap(), deleted_id);
+        assert_eq!(after_delete["deduplicated"], false);
     }
 
     #[tokio::test]
@@ -3189,6 +3248,53 @@ mod tests {
         assert_eq!(main_payload["params"]["pane"], "main");
         assert_eq!(main_payload["params"]["activate"], true);
         assert_eq!(main_payload["params"]["preserveCall"], false);
+
+        // Actions dispatched while disconnected are still recorded in bridge history.
+        let history = state.surface_bridge.history_snapshot().await;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].action, "open_session_tab");
+        assert_eq!(history[0].params["sessionId"], session.id);
+        assert_eq!(history[0].params["pane"], "right");
+        assert_eq!(history[0].params["activate"], false);
+        assert_eq!(history[0].params["preserveCall"], true);
+        assert_eq!(history[1].action, "open_session_tab");
+        assert_eq!(history[1].params["sessionId"], session.id);
+        assert_eq!(history[1].params["pane"], "main");
+        assert_eq!(history[1].params["activate"], true);
+        assert_eq!(history[1].params["preserveCall"], false);
+
+        // Deleted session is rejected.
+        let deleted_session = crate::open_session_for_agent(&state, "buddy")
+            .await
+            .unwrap();
+        let (revision, current_map) = crate::load_session_threads_meta(&state).await.unwrap();
+        let mut entry = current_map
+            .get(&deleted_session.id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("deleted".into(), json!(true));
+        let mut patch = serde_json::Map::new();
+        patch.insert(deleted_session.id.clone(), Value::Object(entry));
+        state
+            .store
+            .merge_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+            .unwrap();
+        let deleted = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": deleted_session.id }
+            }),
+        )
+        .await;
+        assert_eq!(deleted["isError"], true);
 
         // Archived session is rejected.
         crate::apply_session_meta_patch(

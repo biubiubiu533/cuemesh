@@ -258,6 +258,11 @@ impl SurfaceBridgeRegistry {
         self.tx.receiver_count()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn history_snapshot(&self) -> Vec<SurfaceActionEvent> {
+        self.history.lock().await.1.clone()
+    }
+
     pub async fn dispatch(
         &self,
         action: &str,
