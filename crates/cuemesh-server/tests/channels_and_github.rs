@@ -71,6 +71,7 @@ async fn build_app() -> (axum::Router, tempfile::TempDir) {
         .with_resolved_profile(resolved)
         .with_manifest_directory(manifest_dir)
         .with_runtimes_directory(runtimes_dir)
+        .with_accounts_directory(dir.path().join("accounts"))
         .with_personal_directory(dir.path().join("personal_test"));
 
     (router(state), dir)
