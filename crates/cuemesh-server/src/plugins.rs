@@ -884,6 +884,149 @@ agents:
         assert!(reason.unwrap().starts_with("denied_access:"));
         assert!(remediation.is_some());
     }
+
+    #[tokio::test]
+    async fn query_plugin_availability_evaluates_catalog_and_installed_entries() {
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": {"name": "plugin-test"},
+                "catalogs": {
+                    "mcpServers": [
+                        {
+                            "id": "disabled-plugin",
+                            "transport": "streamable-http",
+                            "workspace": "proj-a",
+                            "endpoint": "https://plugins.example.com/disabled"
+                        },
+                        {
+                            "id": "broken-plugin",
+                            "transport": "streamable-http",
+                            "workspace": "proj-a"
+                        },
+                        {
+                            "id": "ok-plugin",
+                            "transport": "streamable-http",
+                            "workspace": "proj-a",
+                            "endpoint": "https://plugins.example.com/ok"
+                        },
+                        {
+                            "id": "other-proj",
+                            "transport": "streamable-http",
+                            "workspace": "proj-b",
+                            "endpoint": "https://plugins.example.com/other"
+                        }
+                    ]
+                },
+                "agents": [{
+                    "id": "buddy",
+                    "type": "generic",
+                    "entrypoints": {"acp": {"command": ["echo"]}},
+                    "mcpServers": [
+                        {"ref": "disabled-plugin", "enabled": false},
+                        {"ref": "broken-plugin", "enabled": true},
+                        {"ref": "ok-plugin", "enabled": true},
+                        {"ref": "other-proj", "enabled": true}
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+
+        // Seed installed plugins: one disabled catalog entry and one uncataloged valid entry.
+        let (revision, _) = state.store.settings(INSTALLED_KEY).await.unwrap();
+        state
+            .store
+            .merge_settings(
+                INSTALLED_KEY,
+                revision,
+                json!({
+                    "disabled-plugin": {
+                        "id": "disabled-plugin",
+                        "version": "1.0.0",
+                        "endpoint": "https://plugins.example.com/disabled"
+                    },
+                    "uncataloged-plugin": {
+                        "id": "uncataloged-plugin",
+                        "version": "2.0.0",
+                        "endpoint": "https://plugins.example.com/uncataloged"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let before_installed = installed_map(&state).await.unwrap();
+        let before_overrides = state.store.plugin_overrides("buddy").await.unwrap();
+
+        // Full inventory (no project/host filter, includeDisabled = true).
+        let full = query_plugin_availability(&state, "buddy", None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(full["readOnly"], true);
+        let plugins = full["plugins"].as_array().unwrap();
+        let by_id = |id: &str| plugins.iter().find(|p| p["id"] == id).unwrap();
+
+        assert_eq!(by_id("disabled-plugin")["readiness"], "disabled");
+        assert_eq!(by_id("disabled-plugin")["installed"], true);
+        assert_eq!(by_id("broken-plugin")["readiness"], "failed");
+        assert!(by_id("broken-plugin")["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("missing_dependency:"));
+        assert_eq!(by_id("ok-plugin")["readiness"], "authorized");
+        assert_eq!(by_id("uncataloged-plugin")["readiness"], "authorized");
+        assert_eq!(by_id("uncataloged-plugin")["version"], "2.0.0");
+
+        // Offline host marks connectable entries offline_host and counts them separately from failed.
+        let offline = query_plugin_availability(&state, "buddy", None, Some("maya"), true)
+            .await
+            .unwrap();
+        assert_eq!(offline["hostOffline"], true);
+        assert_eq!(offline["summary"]["offlineHost"], 3);
+        assert_eq!(offline["summary"]["failed"], 1);
+        let offline_ok = offline["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "ok-plugin")
+            .unwrap();
+        assert_eq!(offline_ok["readiness"], "offline_host");
+
+        // Project filter + includeDisabled = false keeps only enabled proj-a entries.
+        let filtered = query_plugin_availability(&state, "buddy", Some("proj-a"), None, false)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = filtered["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["broken-plugin", "ok-plugin"]);
+
+        // Read-only query must not mutate installed registry or overrides.
+        let after_installed = installed_map(&state).await.unwrap();
+        let after_overrides = state.store.plugin_overrides("buddy").await.unwrap();
+        assert_eq!(before_installed.len(), after_installed.len());
+        assert_eq!(before_overrides, after_overrides);
+    }
 }
 
 /// Sanitized readiness and diagnostic classification for a single plugin entry.
