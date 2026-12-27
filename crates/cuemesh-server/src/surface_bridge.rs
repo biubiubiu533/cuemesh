@@ -209,7 +209,8 @@ impl SurfaceBridgeRegistry {
         sort_and_dedup_hotspots(&mut incoming.hotspots);
         incoming.hotspots.truncate(MAX_HOTSPOTS);
         let mut seen_subs = std::collections::HashSet::new();
-        let mut clean_subs = Vec::with_capacity(incoming.subscriptions.len().min(MAX_SUBSCRIPTIONS));
+        let mut clean_subs =
+            Vec::with_capacity(incoming.subscriptions.len().min(MAX_SUBSCRIPTIONS));
         for sub in incoming.subscriptions.drain(..) {
             let trimmed = clamp_text(&sub, 64);
             if !trimmed.is_empty() && seen_subs.insert(trimmed.to_ascii_lowercase()) {
@@ -240,7 +241,11 @@ impl SurfaceBridgeRegistry {
         }
         let mut guard = self.snapshot.lock().await;
         if let Some(snap) = guard.as_mut() {
-            if let Some(item) = snap.hotspots.iter_mut().find(|item| item.id.trim() == target) {
+            if let Some(item) = snap
+                .hotspots
+                .iter_mut()
+                .find(|item| item.id.trim() == target)
+            {
                 item.liked = liked;
                 snap.updated_at = now();
                 return true;
@@ -499,7 +504,12 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
 }
 
 fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
-    if let Some(url) = item.link_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(url) = item
+        .link_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return format!("url:{}", url.to_ascii_lowercase());
     }
     if !item.id.trim().is_empty() {
@@ -507,7 +517,11 @@ fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
     }
     format!(
         "title:{}|{}",
-        item.source.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        item.source
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
         item.title.trim().to_ascii_lowercase()
     )
 }
@@ -654,8 +668,8 @@ pub(crate) async fn query_hotspots_core(
         for entry in feed_items {
             let inner = &entry.entry;
             if !topic_low.is_empty() {
-                let tag_hay = format!("{} {} {}", inner.kind, inner.source, inner.title)
-                    .to_lowercase();
+                let tag_hay =
+                    format!("{} {} {}", inner.kind, inner.source, inner.title).to_lowercase();
                 if !tag_hay.contains(&topic_low) {
                     continue;
                 }
@@ -1031,7 +1045,12 @@ mod tests {
             .update_snapshot(SurfaceSnapshot {
                 client_id: "desktop".into(),
                 app_name: "DCC Buddy Desktop".into(),
-                subscriptions: vec!["Blender".into(), "blender".into(), "  ".into(), "MCP".into()],
+                subscriptions: vec![
+                    "Blender".into(),
+                    "blender".into(),
+                    "  ".into(),
+                    "MCP".into(),
+                ],
                 hotspots: vec![
                     SurfaceHotspotItem {
                         id: "item-1".into(),
@@ -1052,8 +1071,13 @@ mod tests {
         assert_eq!(saved.subscriptions, vec!["Blender", "MCP"]);
 
         assert!(validate_surface_action("set_hotspot_like", json!({ "id": "item-2" })).is_err());
-        assert!(validate_surface_action("set_hotspot_like", json!({ "id": " ", "liked": true })).is_err());
-        let ok = validate_surface_action("set_hotspot_like", json!({ "id": "item-2", "liked": true })).unwrap();
+        assert!(
+            validate_surface_action("set_hotspot_like", json!({ "id": " ", "liked": true }))
+                .is_err()
+        );
+        let ok =
+            validate_surface_action("set_hotspot_like", json!({ "id": "item-2", "liked": true }))
+                .unwrap();
         assert_eq!(ok, json!({ "id": "item-2", "liked": true }));
 
         assert!(bridge.set_hotspot_liked("item-2", true).await);
@@ -1085,7 +1109,10 @@ mod tests {
         let received = rx.recv().await.unwrap();
         assert_eq!(received.action, "set_hotspot_like");
         let snap = bridge.snapshot().await.unwrap();
-        assert!(snap.hotspots[0].liked, "dispatch must update snapshot before broadcast");
+        assert!(
+            snap.hotspots[0].liked,
+            "dispatch must update snapshot before broadcast"
+        );
         assert!(!snap.hotspots[1].liked);
     }
 }
