@@ -768,7 +768,7 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
     }
     let active_project = {
         let _guard = projects_lock().lock().await;
-        let store = load_projects_store(&root);
+        let store = load_projects_store(&root)?;
         store
             .active_project_id
             .as_deref()
@@ -1197,7 +1197,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         }));
         list.push(json!({
             "name": "list_projects",
-            "description": "List existing DCC Buddy projects with stable identifiers, distinguishing local workspace projects (`local_workspace`) from tracker projects (`tracker_project`), plus the currently selected active project.",
+            "description": "List existing DCC Buddy projects with stable identifiers (`local_workspace` from the projects store and session metadata), plus the currently selected active project. `tracker_project` is accepted as a filter but returns empty until tracker project sources are connected.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1268,12 +1268,19 @@ fn projects_store_path(root: &std::path::Path) -> std::path::PathBuf {
     root.join("projects.json")
 }
 
-fn load_projects_store(root: &std::path::Path) -> ProjectsStore {
+fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerError> {
     let path = projects_store_path(root);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectsStore::default());
+        }
+        Err(error) => {
+            return Err(invalid(format!("Failed to read projects store: {error}")));
+        }
+    };
+    serde_json::from_str(&raw)
+        .map_err(|error| invalid(format!("Failed to parse projects store: {error}")))
 }
 
 fn save_projects_store(root: &std::path::Path, store: &ProjectsStore) -> Result<(), ServerError> {
@@ -1281,16 +1288,34 @@ fn save_projects_store(root: &std::path::Path, store: &ProjectsStore) -> Result<
     let path = projects_store_path(root);
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| invalid(format!("Failed to serialize projects store: {e}")))?;
-    std::fs::write(path, body).map_err(|e| invalid(format!("Failed to save projects store: {e}")))
+    crate::personal::workspace::atomic_write_raw(&path, &body)
+}
+
+fn normalize_path_for_id(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+fn paths_equal(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 fn stable_project_id(kind: &str, canonical_path: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    kind.hash(&mut hasher);
-    canonical_path.to_ascii_lowercase().hash(&mut hasher);
-    format!("proj-{:016x}", hasher.finish())
+    use sha2::Digest;
+    let mut hasher = crate::Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(normalize_path_for_id(canonical_path).as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("proj-{hex}")
 }
 
 fn slugify_project_name(name: &str) -> String {
@@ -1303,12 +1328,119 @@ fn slugify_project_name(name: &str) -> String {
     if trimmed.is_empty() { "project".to_string() } else { trimmed }
 }
 
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+fn resolve_canonical_path(path: &std::path::Path) -> Result<std::path::PathBuf, ServerError> {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .map(strip_windows_verbatim)
+            .map_err(|e| invalid(format!("Failed to canonicalize path '{}': {e}", path.display())));
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            let name_str = name.to_string_lossy();
+            if name_str == ".." {
+                return Err(invalid("Path must not contain '..' traversal segments"));
+            }
+            if name_str != "." {
+                suffix.push(name.to_os_string());
+            }
+        }
+        match cursor.parent() {
+            Some(parent) if parent != cursor => cursor = parent,
+            _ => break,
+        }
+    }
+    if cursor.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(invalid("Path must not contain '..' traversal segments"));
+    }
+    let mut resolved = if cursor.exists() {
+        std::fs::canonicalize(cursor)
+            .map(strip_windows_verbatim)
+            .map_err(|e| invalid(format!("Failed to canonicalize path '{}': {e}", cursor.display())))?
+    } else {
+        cursor.to_path_buf()
+    };
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn is_path_within(candidate: &std::path::Path, root: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        let mut cand_it = candidate.components();
+        for root_comp in root.components() {
+            let Some(cand_comp) = cand_it.next() else {
+                return false;
+            };
+            if !cand_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        candidate.starts_with(root)
+    }
+}
+
 fn canonical_path_string(path: &std::path::Path) -> String {
     let raw = std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned();
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+async fn collect_session_meta_projects(
+    state: &AppState,
+    existing: &[RegisteredProject],
+) -> Vec<RegisteredProject> {
+    let mut discovered = Vec::new();
+    if let Ok((_, meta_map)) = super::load_session_threads_meta(state).await {
+        if let Some(map) = meta_map.as_object() {
+            for meta in map.values() {
+                if let Some(dir) = meta
+                    .get("project_dir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let canon = canonical_path_string(std::path::Path::new(dir));
+                    if !existing.iter().any(|p| paths_equal(&p.path, &canon))
+                        && !discovered.iter().any(|p: &RegisteredProject| paths_equal(&p.path, &canon))
+                    {
+                        let name = std::path::Path::new(dir)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(dir)
+                            .to_string();
+                        discovered.push(RegisteredProject {
+                            id: stable_project_id("local_workspace", &canon),
+                            name,
+                            kind: "local_workspace".to_string(),
+                            path: canon,
+                            source: "session_meta".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    discovered
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1352,33 +1484,11 @@ async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     let root = workspace_root(&scope.state, &scope.agent);
     let store = {
         let _guard = projects_lock().lock().await;
-        load_projects_store(&root)
+        load_projects_store(&root)?
     };
     let mut projects = store.projects.clone();
     // Surface existing session_meta project_dir entries as local workspaces if not already registered.
-    if let Ok((_, meta_map)) = super::load_session_threads_meta(&scope.state).await {
-        if let Some(map) = meta_map.as_object() {
-            for meta in map.values() {
-                if let Some(dir) = meta.get("project_dir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    let canon = canonical_path_string(std::path::Path::new(dir));
-                    if !projects.iter().any(|p| p.path.eq_ignore_ascii_case(&canon)) {
-                        let name = std::path::Path::new(dir)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(dir)
-                            .to_string();
-                        projects.push(RegisteredProject {
-                            id: stable_project_id("local_workspace", &canon),
-                            name,
-                            kind: "local_workspace".to_string(),
-                            path: canon,
-                            source: "session_meta".to_string(),
-                        });
-                    }
-                }
-            }
-        }
-    }
+    projects.extend(collect_session_meta_projects(&scope.state, &projects).await);
     let filter_kind = request.kind.as_deref().unwrap_or("all");
     let filtered: Vec<Value> = projects
         .into_iter()
@@ -1418,6 +1528,11 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         return Err(invalid("Project name must not be empty"));
     }
     let on_collision = request.on_collision.as_deref().unwrap_or("error");
+    if !matches!(on_collision, "error" | "reuse" | "suffix") {
+        return Err(invalid(format!(
+            "Invalid on_collision value '{on_collision}'; expected 'error', 'reuse', or 'suffix'"
+        )));
+    }
     let workspace = workspace_root(&scope.state, &scope.agent);
     let mut created = false;
     let mut reused = false;
@@ -1432,12 +1547,12 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         let default_root = workspace.join("projects");
         let auth_root = if let Some(custom_root) = request.root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let candidate = std::path::PathBuf::from(custom_root);
-            let canon_ws = canonical_path_string(&workspace);
-            let canon_candidate = canonical_path_string(&candidate);
-            if !canon_candidate.to_ascii_lowercase().starts_with(&canon_ws.to_ascii_lowercase()) {
+            let resolved_ws = resolve_canonical_path(&workspace)?;
+            let resolved_candidate = resolve_canonical_path(&candidate)?;
+            if !is_path_within(&resolved_candidate, &resolved_ws) {
                 return Err(invalid("root must be within the authorized agent workspace"));
             }
-            candidate
+            resolved_candidate
         } else {
             default_root
         };
@@ -1448,11 +1563,11 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     };
 
     let _guard = projects_lock().lock().await;
-    let mut store = load_projects_store(&workspace);
+    let mut store = load_projects_store(&workspace)?;
 
     // Idempotent retry: same normalized name and same canonical path.
     if let Some(existing) = store.projects.iter().find(|p| {
-        p.name.eq_ignore_ascii_case(&target_name) && p.path.eq_ignore_ascii_case(&target_path)
+        p.name.eq_ignore_ascii_case(&target_name) && paths_equal(&p.path, &target_path)
     }) {
         reused = true;
         let project = existing.clone();
@@ -1466,6 +1581,28 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
             "reused": reused,
             "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
         }));
+    }
+
+    // Prevent duplicate project IDs when the same canonical path is registered under a different name.
+    if let Some(existing) = store.projects.iter().find(|p| paths_equal(&p.path, &target_path)) {
+        if on_collision == "reuse" {
+            let project = existing.clone();
+            if request.select.unwrap_or(false) {
+                store.active_project_id = Some(project.id.clone());
+                save_projects_store(&workspace, &store)?;
+            }
+            return Ok(json!({
+                "project": project,
+                "created": false,
+                "reused": true,
+                "collision": true,
+                "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+            }));
+        }
+        return Err(invalid(format!(
+            "Project path is already registered as '{}' (id: {}, path: {})",
+            existing.name, existing.id, existing.path
+        )));
     }
 
     // Handle name collision with a different path.
@@ -1549,8 +1686,8 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     }
     let workspace = workspace_root(&scope.state, &scope.agent);
     let _guard = projects_lock().lock().await;
-    let mut store = load_projects_store(&workspace);
-    let matched = store.projects.iter().find(|p| {
+    let mut store = load_projects_store(&workspace)?;
+    let matches_request = |p: &RegisteredProject| {
         if let Some(id) = request.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return p.id == id;
         }
@@ -1559,12 +1696,19 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         }
         if let Some(path) = request.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let canon = canonical_path_string(std::path::Path::new(path));
-            return p.path.eq_ignore_ascii_case(&canon);
+            return paths_equal(&p.path, &canon);
         }
         false
-    }).cloned();
-    let Some(project) = matched else {
-        return Err(invalid("Project not found; provide a valid id, name, or path"));
+    };
+    let project = if let Some(existing) = store.projects.iter().find(|p| matches_request(p)) {
+        existing.clone()
+    } else {
+        let discovered = collect_session_meta_projects(&scope.state, &store.projects).await;
+        let Some(found) = discovered.into_iter().find(|p| matches_request(p)) else {
+            return Err(invalid("Project not found; provide a valid id, name, or path"));
+        };
+        store.projects.push(found.clone());
+        found
     };
     store.active_project_id = Some(project.id.clone());
     save_projects_store(&workspace, &store)?;
@@ -1807,6 +1951,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "can_read_external_sessions": can_read_external_sessions
         },
         "domains": {
+            "projects": {
+                "read": session_active,
+                "write": session_active,
+                "state": base_state,
+                "scope": "agent",
+                "freshness": freshness_label
+            },
             "schedules": {
                 "read": session_active,
                 "write": session_active,
@@ -3238,5 +3389,145 @@ mod tests {
         let env: Value =
             serde_json::from_str(env_resp["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(env["cuemesh"]["activeProject"]["id"], attached["project"]["id"]);
+
+        // Invalid on_collision value must be rejected.
+        let bad_collision_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "BadMode", "on_collision": "overwrite" }
+            }),
+        )
+        .await;
+        assert_eq!(bad_collision_resp["isError"], true);
+
+        // Reuse collision mode returns the existing project without creating a new entry.
+        let reuse_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "path": external_dir.to_string_lossy(), "on_collision": "reuse" }
+            }),
+        )
+        .await;
+        assert_eq!(reuse_resp["isError"], false);
+        let reused: Value =
+            serde_json::from_str(reuse_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reused["reused"], true);
+        assert_eq!(reused["collision"], true);
+        assert_eq!(reused["project"]["id"], attached["project"]["id"]);
+
+        // Attaching the same path under a different name must not create a duplicate ID.
+        let dup_path_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lookdev", "path": external_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(dup_path_resp["isError"], true);
+
+        // Root authorization boundary rejects sibling prefix and '..' traversal.
+        let ws = workspace_root(&scope.state, &scope.agent);
+        let sibling = ws.with_file_name(format!(
+            "{}-evil",
+            ws.file_name().unwrap().to_string_lossy()
+        ));
+        let sibling_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Escape1", "root": sibling.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(sibling_resp["isError"], true);
+
+        let traversal = ws.join("..").join("other-agent").join("sub");
+        let traversal_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Escape2", "root": traversal.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(traversal_resp["isError"], true);
+
+        // list_projects supports kind filtering and reports active flag.
+        let list_all_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "list_projects", "arguments": { "kind": "all" } }),
+        )
+        .await;
+        assert_eq!(list_all_resp["isError"], false);
+        let list_all: Value =
+            serde_json::from_str(list_all_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_all["activeProjectId"], attached["project"]["id"]);
+        let tracker_list_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "list_projects", "arguments": { "kind": "tracker_project" } }),
+        )
+        .await;
+        assert_eq!(tracker_list_resp["isError"], false);
+        let tracker_list: Value =
+            serde_json::from_str(tracker_list_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tracker_list["projects"].as_array().unwrap().len(), 0);
+
+        // Select by name and by path, then verify from a different session_id.
+        let by_name_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "select_project", "arguments": { "name": "Lighting" } }),
+        )
+        .await;
+        assert_eq!(by_name_resp["isError"], false);
+        let other_scope = Scope {
+            state: scope.state.clone(),
+            agent: scope.agent.clone(),
+            run: "run_proj_2".into(),
+            lease_generation: 1,
+            session_id: Some("sess-proj-other".into()),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+        let env_other_resp = invoke(
+            &other_scope,
+            "tools/call",
+            json!({ "name": "get_workspace_environment", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(env_other_resp["isError"], false);
+        let env_other: Value =
+            serde_json::from_str(env_other_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(env_other["cuemesh"]["activeProject"]["id"], project_id);
+
+        let by_path_resp = invoke(
+            &other_scope,
+            "tools/call",
+            json!({ "name": "select_project", "arguments": { "path": external_dir.to_string_lossy() } }),
+        )
+        .await;
+        assert_eq!(by_path_resp["isError"], false);
+
+        // Corrupted projects.json must error rather than being silently overwritten.
+        let store_file = projects_store_path(&ws);
+        std::fs::write(&store_file, "{not valid json").unwrap();
+        let corrupt_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "create_project", "arguments": { "name": "AfterCorrupt" } }),
+        )
+        .await;
+        assert_eq!(corrupt_resp["isError"], true);
+        assert_eq!(std::fs::read_to_string(&store_file).unwrap(), "{not valid json");
     }
 }
