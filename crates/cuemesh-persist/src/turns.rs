@@ -83,6 +83,7 @@ pub(super) fn write_event(
             event.created_at
         ],
     )?;
+    connection.event_written(event);
     Ok(())
 }
 

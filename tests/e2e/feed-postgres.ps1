@@ -27,9 +27,9 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) (\d+)' -or [int]$Ma
 }
 # A wrapper early on PATH can coexist with the real toolchain binary. Select
 # one executable so ProcessStartInfo does not receive an array joined by spaces.
-$runner = if ($UseVx) { 'vx' } else { 'cargo' }
-$cargoCommand = @(Get-Command $runner -CommandType Application | Select-Object -First 1)
-if ($cargoCommand.Count -eq 0) { throw "$runner executable not found." }
+$launcher = if ($UseVx) { 'vx' } else { 'cargo' }
+$cargoCommand = @(Get-Command $launcher -CommandType Application | Select-Object -First 1)
+if ($cargoCommand.Count -eq 0) { throw "$launcher executable not found." }
 $cargo = $cargoCommand[0].Source
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 # Resolve-Path can retain a trailing separator for a directory on Unix. The
@@ -50,6 +50,7 @@ function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest, [string]$Pa
     $info = [System.Diagnostics.ProcessStartInfo]::new($cargo)
     $info.WorkingDirectory = $repo
     $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = [bool]$RequiredTest
     $info.Environment['CUEMESH_TEST_POSTGRES_DSN'] = $dsn
     if ($UseVx) { $info.ArgumentList.Add('cargo') }
@@ -69,6 +70,12 @@ function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest, [string]$Pa
             throw "cargo did not report a passing $RequiredTest test"
         }
     } finally { $child.Dispose() }
+}
+
+function Invoke-SubscriptionTests {
+    Invoke-RustTest @('--test', 'subscriptions', 'postgres_subscription_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_subscription_contract'
+    $live = 'live::tests::live_postgres_workers_share_notifications'
+    Invoke-RustTest @('--lib', $live, '--', '--ignored', '--exact', '--format=pretty') $live
 }
 
 try {
@@ -110,7 +117,7 @@ port = $port
         return
     }
     if ($SubscriptionsOnly) {
-        Invoke-RustTest @('--test', 'subscriptions', 'postgres_subscription_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_subscription_contract'
+        Invoke-SubscriptionTests
         return  # finally still shuts down and removes this cluster.
     }
     if ($SyncOnly) {
@@ -127,7 +134,7 @@ port = $port
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_runtime_fallback_requeue_and_side_effect_guard', '--', '--ignored', '--exact')
     Invoke-RustTest @('--lib', 'resume::tests::postgres_resume_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'feed_database', 'postgres_concurrent_', '--', '--ignored')
-    Invoke-RustTest @('--test', 'subscriptions', 'postgres_subscription_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_subscription_contract'
+    Invoke-SubscriptionTests
     if ($Benchmark) {
         Invoke-RustTest @('--test', 'feed_database', 'postgres_feed_read_benchmark', '--', '--ignored', '--exact', '--nocapture')
     }

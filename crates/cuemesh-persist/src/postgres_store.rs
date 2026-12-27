@@ -32,6 +32,7 @@ const MAX_POOL_SIZE: usize = 32;
 /// Runs relational operations on bounded workers, each owning a PostgreSQL connection.
 pub struct PostgresStore {
     operations: mpsc::Sender<Operation>,
+    events: live::Topics<()>,
 }
 
 impl PostgresStore {
@@ -49,19 +50,21 @@ impl PostgresStore {
         let (operations, queue) = mpsc::channel::<Operation>(64);
         let queue = Arc::new(Mutex::new(queue));
         let (started, mut startup) = mpsc::channel(size);
+        let events = live::Topics::default();
         for index in 0..size {
+            let events = events.clone();
             let connector = Arc::clone(&connector);
             let queue = Arc::clone(&queue);
             let started = started.clone();
             thread::Builder::new()
                 .name(format!("cuemesh-postgres-{}", index + 1))
-                .spawn(move || run_worker(&connector, &queue, started))?;
+                .spawn(move || run_worker(&connector, &queue, started, events))?;
         }
         drop(started);
         for _ in 0..size {
             startup.recv().await.ok_or(PersistError::PostgresWorker)??;
         }
-        Ok(Self { operations })
+        Ok(Self { operations, events })
     }
 
     async fn execute<T: Send + 'static>(
@@ -83,12 +86,13 @@ fn run_worker(
     connector: &ConnectionConfig,
     queue: &Mutex<mpsc::Receiver<Operation>>,
     started: mpsc::Sender<Result<(), PersistError>>,
+    events: live::Topics<()>,
 ) {
     let engine = match connector.connect() {
-        Ok(connection) => RelationalStore {
-            connection: Arc::new(Mutex::new(connection)),
-            reads: None,
-        },
+        Ok(mut connection) => {
+            connection.events = events.clone();
+            RelationalStore::from_connection(connection, None)
+        }
         Err(error) => {
             let _ = started.blocking_send(Err(error));
             return;
@@ -112,6 +116,7 @@ fn run_worker(
         let ready = engine.connection().and_then(|mut connection| {
             if connection.is_closed() {
                 *connection = connector.connect()?;
+                connection.events = events.clone();
             }
             Ok(&engine)
         });
@@ -284,6 +289,10 @@ impl SteerStore for PostgresStore {
 
 #[async_trait]
 impl Store for PostgresStore {
+    fn event_topics(&self) -> Option<live::Topics<()>> {
+        Some(self.events.clone())
+    }
+
     async fn issue_snapshot(
         &self,
         selection: issues::IssueSelection,

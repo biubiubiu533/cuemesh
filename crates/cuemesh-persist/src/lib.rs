@@ -3,6 +3,7 @@ mod bots;
 pub mod coding_thread;
 pub mod context_index;
 pub mod history_embeddings;
+pub mod live;
 mod local_model;
 pub use local_model::local_agent_model;
 mod db;
@@ -104,6 +105,11 @@ pub struct RunCheckpoint {
 
 #[async_trait]
 pub trait Store: work::WorkStore + SteerStore + Send + Sync {
+    /// Local write notifications; remote writers are reconciled on a slow idle tick.
+    fn event_topics(&self) -> Option<live::Topics<()>> {
+        None
+    }
+
     /// Optional local derived index. Remote stores keep their native text path.
     fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
         None
@@ -648,7 +654,7 @@ impl ReadPool {
             // borrow them). Open them read-write so WAL/-shm files work normally.
             let connection = rusqlite::Connection::open(path)?;
             connection.busy_timeout(Duration::from_secs(5))?;
-            connections.push(Mutex::new(Connection::Sqlite(connection)));
+            connections.push(Mutex::new(Connection::sqlite_connection(connection)));
         }
         Ok(Self {
             connections: Arc::new(connections),
@@ -686,6 +692,8 @@ impl ReadPool {
 #[derive(Clone)]
 pub struct RelationalStore {
     connection: Arc<Mutex<Connection>>,
+    // Joining a live read must not queue behind the SQLite writer.
+    events: live::Topics<()>,
     /// `None` for PostgreSQL stores and in-memory SQLite stores.
     reads: Option<ReadPool>,
 }
@@ -693,6 +701,14 @@ pub struct RelationalStore {
 pub type SqliteStore = RelationalStore;
 
 impl RelationalStore {
+    fn from_connection(connection: Connection, reads: Option<ReadPool>) -> Self {
+        Self {
+            events: connection.events.clone(),
+            connection: Arc::new(Mutex::new(connection)),
+            reads,
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self, PersistError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -701,19 +717,19 @@ impl RelationalStore {
         let connection = rusqlite::Connection::open(path)?;
         sqlite_migration::configure(&connection)?;
         let reads = ReadPool::open(path)?;
-        Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
-            reads: Some(reads),
-        })
+        Ok(Self::from_connection(
+            Connection::sqlite_connection(connection),
+            Some(reads),
+        ))
     }
 
     pub fn open_memory() -> Result<Self, PersistError> {
         let connection = rusqlite::Connection::open_in_memory()?;
         let reads = ReadPool::open_memory(&connection)?;
-        Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
-            reads: Some(reads),
-        })
+        Ok(Self::from_connection(
+            Connection::sqlite_connection(connection),
+            Some(reads),
+        ))
     }
 
     fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PersistError> {
@@ -848,6 +864,10 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 
 #[async_trait]
 impl Store for RelationalStore {
+    fn event_topics(&self) -> Option<live::Topics<()>> {
+        Some(self.events.clone())
+    }
+
     async fn issue_snapshot(
         &self,
         selection: issues::IssueSelection,
