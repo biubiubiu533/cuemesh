@@ -862,6 +862,27 @@ mod tests {
     }
 
     #[test]
+    fn failure_excerpt_survives_reopening_the_artifact_store() {
+        let (tmp, store) = test_store();
+        let log = long_log();
+        let result = bound_tool_output(
+            Ok(store),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &log,
+            &privacy(),
+        );
+        let reference = result.artifact_ref.expect("artifact reference");
+        let (line, error) = log.lines().enumerate().last().unwrap();
+        assert!(result.bounded && result.text.contains(error));
+        let reopened = ArtifactStore::open(tmp.path().to_path_buf()).unwrap();
+        let page = read_tool_output_range(&reopened, &range(&reference, line, line)).unwrap();
+        assert_eq!(page["lines"], json!([error]));
+        assert_eq!(reference.run_id, "run_1");
+    }
+
+    #[test]
     fn range_read_is_inclusive_and_caps_pages() {
         let (_tmp, store) = test_store();
         let reference = persist(&store, &long_log());
