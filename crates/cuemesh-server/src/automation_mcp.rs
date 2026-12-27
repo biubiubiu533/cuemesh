@@ -73,11 +73,16 @@ impl Scope {
         Ok(())
     }
 
-    async fn require_tool(&self, name: &str) -> Result<(), ServerError> {
+    fn require_tool(&self, name: &str) -> Result<(), ServerError> {
         let policy = self.state.policy()?;
         self.check_tool(&policy, name)?;
+        Ok(())
+    }
+
+    async fn admit_tool(&self, name: &str) -> Result<(), ServerError> {
+        self.require_tool(name)?;
         if matches!(
-            policy.operation(SERVER_KEY, name),
+            self.state.policy()?.operation(SERVER_KEY, name),
             resource_access::Operation::Change
         ) {
             self.wait_for_write().await?;
@@ -1181,7 +1186,7 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
     if !scope.active.load(Ordering::SeqCst) {
         return Err(invalid("Automation session has ended"));
     }
-    scope.require_tool("control_desktop_ui")?;
+    scope.admit_tool("control_desktop_ui").await?;
     let action = request.action.trim();
     if action == "schedules_updated" {
         return Err(invalid("schedules_updated is an internal system event"));
@@ -2619,7 +2624,7 @@ async fn rpc(
             let args = request["params"]["arguments"].clone();
             let args = if args.is_null() { json!({}) } else { args };
             let name = request["params"]["name"].as_str().unwrap_or_default();
-            let allowed = scope.require_tool(name).await;
+            let allowed = scope.admit_tool(name).await;
             let outcome = match name {
                 _ if allowed.is_err() => allowed.map(|_| Value::Null),
                 name if wake_tools::handles(name) => wake_tools::call(&scope, name, args).await,

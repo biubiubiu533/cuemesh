@@ -125,7 +125,6 @@ pub struct AccountScope {
     pub(crate) discovery: OnceLock<Arc<Mutex<crate::runtime_discovery::LocalDiscovery>>>,
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
-    pub(crate) mcp_apps: mcp_apps::Apps,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
     pub(crate) mcp_apps: Arc<mcp_apps::Apps>,
     /// Account-private live voice sessions and their upstream process handles.
@@ -167,7 +166,6 @@ impl AccountScope {
             discovery: OnceLock::new(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
-            mcp_apps: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             mcp_apps: Default::default(),
             live_calls: live_call::LiveCallRegistry::default(),
@@ -768,7 +766,6 @@ impl AccountRegistry {
             discovery: OnceLock::new(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
-            mcp_apps: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             mcp_apps: Default::default(),
             live_calls: live_call::LiveCallRegistry::default(),

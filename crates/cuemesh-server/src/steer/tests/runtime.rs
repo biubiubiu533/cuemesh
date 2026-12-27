@@ -169,9 +169,17 @@ async fn a_readable_stream_cannot_starve_the_input_poll_or_lose_a_buffered_frame
     let peer = serde_json::from_value(json!({
         "command":["node","-e",r#"process.stdin.resume(); process.stdout.write('{"frame":1}\n{"frame":2}\n')"#]
     })).unwrap();
-    let mut process = spawn_agent_process(&peer, None, None, None, None, None)
-        .await
-        .unwrap();
+    let mut process = spawn_agent_process(
+        &agent_env::Launch::default(),
+        &peer,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let mut inbox = steer::Inbox::new(&f.state.scope.account_id);
     let sink = DeltaSink {
         store: f.state.store.as_ref(),

@@ -310,7 +310,7 @@ fn user_tasks(db: &Connection) -> Result<(), PersistError> {
 
 #[test]
 fn user_tasks_upgrade_preserves_the_notification_database() {
-    let db = Connection::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
+    let db = Connection::sqlite_connection(rusqlite::Connection::open_in_memory().unwrap());
     let conn = db.sqlite().unwrap();
     let tx = db.begin(true).unwrap();
     for step in &STEPS[..4] {
