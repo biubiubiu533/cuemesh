@@ -33,7 +33,8 @@ mod integrations;
 mod issues;
 mod leader_recall;
 mod library;
-mod live_call;
+pub mod live_call;
+mod live_updates;
 mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
@@ -617,33 +618,30 @@ impl AppState {
     }
 
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
-        let _ = self.artifact_events_tx.send(payload);
+        if let Some(id) = payload.get("artifact_id").and_then(Value::as_str) {
+            self.artifact_topics.publish(id, payload.clone());
+        }
+        // Workspace viewers explicitly subscribe to low-volume catalog changes.
+        self.artifact_topics.publish("", payload);
     }
 
-    pub(crate) fn subscribe_artifact_events(&self) -> tokio::sync::broadcast::Receiver<Value> {
-        self.artifact_events_tx.subscribe()
+    pub(crate) fn subscribe_artifact_events(
+        &self,
+        artifact_id: Option<&str>,
+    ) -> cuemesh_persist::live::Subscription<Value> {
+        self.artifact_topics
+            .subscribe(artifact_id.unwrap_or("").to_owned())
     }
 
     pub(crate) fn broadcast_artifact_runtime_event(&self, artifact_id: &str, payload: Value) {
-        if let Ok(guard) = self.artifact_runtime_txs.lock() {
-            if let Some(tx) = guard.get(artifact_id) {
-                let _ = tx.send(payload);
-            }
-        }
+        self.artifact_topics.publish(artifact_id, payload);
     }
 
     pub(crate) fn subscribe_artifact_runtime_events(
         &self,
         artifact_id: &str,
-    ) -> tokio::sync::broadcast::Receiver<Value> {
-        let mut guard = self
-            .artifact_runtime_txs
-            .lock()
-            .expect("artifact runtime channels lock");
-        let tx = guard
-            .entry(artifact_id.to_string())
-            .or_insert_with(|| tokio::sync::broadcast::channel(128).0);
-        tx.subscribe()
+    ) -> cuemesh_persist::live::Subscription<Value> {
+        self.subscribe_artifact_events(Some(artifact_id))
     }
 
     fn adapter_for(&self, agent_type: AgentType) -> Arc<dyn Adapter> {
@@ -6804,6 +6802,7 @@ fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
     let session = task.session_id.clone().unwrap_or_default();
     let run_id = task.id.clone();
     let mut events = subscribe(state.clone(), session.clone(), Some(run_id.clone()), after);
+    let interval = live_updates::session_interval(&state);
     let (send, receive) = mpsc::channel::<Result<Event, Infallible>>(32);
     tokio::spawn(async move {
         if let Some(task) = state.store.get_task(&run_id).await.ok().flatten() {
@@ -6814,8 +6813,12 @@ fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
                 return;
             }
         }
-        while let Some(item) = events.next().await {
-            let Ok(item) = item else { break };
+        loop {
+            let item = tokio::select! {
+                item = events.next() => item,
+                _ = send.closed() => return,
+            };
+            let Some(Ok(item)) = item else { break };
             match item.event_type.as_str() {
                 "prompt.delta" => {
                     let delta = item
@@ -6852,7 +6855,7 @@ fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
         }
     });
     Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(interval))
         .into_response()
 }
 
@@ -6924,6 +6927,7 @@ async fn agui_run(
         Some(task.id.clone()),
         request.after.unwrap_or(-1),
     );
+    let interval = live_updates::session_interval(&state);
     let (send, receive) = mpsc::channel(32);
     tokio::spawn(async move {
         async fn emit(
@@ -7025,7 +7029,7 @@ async fn agui_run(
     });
     Ok(
         Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
-            .keep_alive(KeepAlive::default()),
+            .keep_alive(KeepAlive::new().interval(interval)),
     )
 }
 
@@ -7233,7 +7237,8 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                         if frame.pointer("/headers/req_id").and_then(Value::as_str)
                             == Some(subscription_id.as_str())
                         {
-                            return Some(frame.get("errcode").and_then(Value::as_i64) == Some(0));
+                            return (frame.get("errcode").and_then(Value::as_i64) == Some(0))
+                                .then(|| live_updates::bridge_interval(&frame));
                         }
                     }
                     Message::Ping(payload) => writer.send(Message::Pong(payload)).await.ok()?,
@@ -7244,11 +7249,11 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
             None
         })
         .await;
-        if !matches!(subscribed, Ok(Some(true))) {
+        let Ok(Some(ping_interval)) = subscribed else {
             tokio::time::sleep(retry_delay).await;
             retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
             continue;
-        }
+        };
         retry_delay = Duration::from_secs(1);
         let (sender, mut outbound) = mpsc::unbounded_channel::<Value>();
         state.wecom_connections.lock().await.insert(
@@ -7258,8 +7263,7 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                 reply: None,
             },
         );
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
-        heartbeat.tick().await;
+        let mut heartbeat = live_updates::bridge_heartbeat(ping_interval);
 
         loop {
             tokio::select! {

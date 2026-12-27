@@ -1651,6 +1651,8 @@ pub(super) async fn work_attempt(
 #[derive(Deserialize)]
 pub(super) struct EventQuery {
     after: Option<i64>,
+    #[serde(default)]
+    message_deltas: bool,
 }
 
 pub(super) async fn session_events(
@@ -1660,7 +1662,9 @@ pub(super) async fn session_events(
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     ensure_session(&state, &id).await?;
-    Ok(sse(subscribe(state, id, None, cursor(query, &headers)?)))
+    let deltas = query.message_deltas;
+    let stream = subscribe(state.clone(), id, None, cursor(query, &headers)?);
+    Ok(sse(state, stream, deltas))
 }
 
 pub(super) async fn run_events(
@@ -1677,12 +1681,13 @@ pub(super) async fn run_events(
     let session_id = task
         .session_id
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
-    Ok(sse(subscribe(
-        state,
+    let stream = subscribe(
+        state.clone(),
         session_id,
         Some(id),
         cursor(query, &headers)?,
-    )))
+    );
+    Ok(sse(state, stream, false))
 }
 
 pub(super) fn cursor(query: EventQuery, headers: &HeaderMap) -> Result<i64, ServerError> {
@@ -1711,7 +1716,10 @@ pub(super) async fn session_events_json(
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &id).await?;
     let after = cursor(query, &HeaderMap::new())?;
-    let events = state.store.event_page(&id, None, after).await?;
+    let mut events = state.store.event_page(&id, None, after).await?;
+    for event in &mut events {
+        message_events::filter_metadata(&state, event);
+    }
     let next_after = events.last().map(|event| event.seq).unwrap_or(after);
     Ok(Json(
         json!({ "session_id": id, "events": events, "next_after": next_after }),
@@ -1722,11 +1730,35 @@ pub(super) fn subscribe(
     state: AppState,
     session_id: String,
     run_id: Option<String>,
+    after: i64,
+) -> tokio_stream::wrappers::ReceiverStream<Result<EventRecord, PersistError>> {
+    subscribe_with_reads(state, session_id, run_id, after, || {})
+}
+
+fn subscribe_with_reads(
+    state: AppState,
+    session_id: String,
+    run_id: Option<String>,
     mut after: i64,
+    on_read: impl Fn() + Send + 'static,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<EventRecord, PersistError>> {
     let (send, receive) = mpsc::channel(32);
+    // Register before the first snapshot: a commit during event_page must leave a wake queued.
+    let topics = state.store.event_topics();
+    let mut subscription = topics.as_ref().map(|topics| {
+        topics.subscribe(cuemesh_persist::live::event_topic(
+            &session_id,
+            run_id.as_deref(),
+        ))
+    });
     tokio::spawn(async move {
         loop {
+            if send.is_closed() {
+                break;
+            }
+            if let Some(subscription) = subscription.as_mut() {
+                subscription.drain();
+            }
             let finished = if let Some(id) = &run_id {
                 match state.store.get_task(id).await {
                     Ok(task) => task.is_none_or(|task| terminal(&task.status)),
@@ -1738,6 +1770,7 @@ pub(super) fn subscribe(
             } else {
                 false
             };
+            on_read();
             match state
                 .store
                 .event_page(&session_id, run_id.as_deref(), after)
@@ -1747,7 +1780,16 @@ pub(super) fn subscribe(
                 Ok(events) if events.is_empty() => {
                     tokio::select! {
                         _ = send.closed() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = async {
+                            if let Some(subscription) = subscription.as_mut() {
+                                // A lagged notification still means the durable cursor needs draining.
+                                let _ = subscription.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {},
+                        // Reconcile external-process writes and terminal runs at a slow pace.
+                        _ = tokio::time::sleep(topics.as_ref().map(|topics| topics.keepalive()).unwrap_or(Duration::from_secs(30))) => {}
                     }
                 }
                 Ok(events) => {
@@ -1768,19 +1810,31 @@ pub(super) fn subscribe(
     tokio_stream::wrappers::ReceiverStream::new(receive)
 }
 
+mod message_events;
+
 fn sse(
+    state: AppState,
     stream: impl Stream<Item = Result<EventRecord, PersistError>> + Send + 'static,
+    message_deltas: bool,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    Sse::new(stream.filter_map(|item| async move {
-        // Closing on a storage error lets the client reconnect from the last delivered ID.
-        item.ok().map(|item| {
-            Ok(Event::default()
+    let interval = live_updates::session_interval(&state);
+    let state = Arc::new(state);
+    let events = stream.filter_map(move |item| {
+        let state = Arc::clone(&state);
+        async move {
+            // A storage error ends the stream. Reconnect from the last delivered ID.
+            let mut item = item.ok()?;
+            message_events::filter_metadata(&state, &mut item);
+            if message_deltas && item.event_type == "message.created" {
+                message_events::add_delta(&state, &mut item).await;
+            }
+            Some(Ok(Event::default()
                 .id(item.seq.to_string())
                 .event(item.event_type)
-                .data(item.data.to_string()))
-        })
-    }))
-    .keep_alive(KeepAlive::default())
+                .data(item.data.to_string())))
+        }
+    });
+    live_updates::sse(events, interval)
 }
 
 #[cfg(test)]
@@ -2028,3 +2082,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod live_tests;
