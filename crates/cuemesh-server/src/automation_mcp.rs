@@ -1304,10 +1304,11 @@ fn slugify_project_name(name: &str) -> String {
 }
 
 fn canonical_path_string(path: &std::path::Path) -> String {
-    std::fs::canonicalize(path)
+    let raw = std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
 #[derive(Debug, Default, Deserialize)]
