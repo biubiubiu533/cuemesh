@@ -387,8 +387,12 @@ impl AppState {
     }
 
     /// Configure the directory used to store isolated local accounts.
-    pub fn with_accounts_directory(self, directory: std::path::PathBuf) -> Self {
-        self.accounts.set_base_dir(directory);
+    pub fn with_accounts_directory(mut self, directory: std::path::PathBuf) -> Self {
+        // Never import credentials or cached account scopes from another home.
+        self.accounts = Arc::new(accounts::AccountRegistry::new(
+            Some(directory),
+            self.web_session_key,
+        ));
         self
     }
 

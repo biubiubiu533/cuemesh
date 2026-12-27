@@ -44,6 +44,13 @@ impl Home {
         self.root.join("workspace")
     }
 
+    pub fn accounts(&self) -> PathBuf {
+        std::env::var_os("CUEMESH_ACCOUNTS_DIR")
+            .filter(|value| !value.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root.join("accounts"))
+    }
+
     pub fn daemon_state(&self) -> PathBuf {
         self.run().join("cuemesh.daemon.json")
     }
