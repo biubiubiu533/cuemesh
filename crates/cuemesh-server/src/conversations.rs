@@ -682,7 +682,8 @@ async fn encode_turn(
             let opts = request
                 .options
                 .encode_with_skills(entrypoint, &allowed_skills)?;
-            // Bind task execution_dir to the session's configured worktree/project_dir when present on disk.
+            // Bind task execution_dir to the session's configured worktree/project_dir,
+            // falling back to the agent's active registered project when present on disk.
             let bound_project_dir =
                 super::load_session_threads_meta(state)
                     .await
@@ -697,6 +698,13 @@ async fn encode_turn(
                                 .map(str::to_owned)
                         })
                     });
+            let bound_project_dir = match bound_project_dir {
+                Some(dir) => Some(dir),
+                None => {
+                    crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id)
+                        .await
+                }
+            };
             let eff_model = request
                 .options
                 .model

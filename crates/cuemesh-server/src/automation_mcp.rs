@@ -1283,6 +1283,32 @@ fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerEr
         .map_err(|error| invalid(format!("Failed to parse projects store: {error}")))
 }
 
+pub(crate) async fn active_project_dir_for_agent(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<String> {
+    let root = workspace_root(state, agent_id);
+    let _guard = projects_lock().lock().await;
+    let store = load_projects_store(&root).ok()?;
+    let active_id = store.active_project_id.as_deref()?;
+    let project = store.projects.iter().find(|p| p.id == active_id)?;
+    let path = std::path::Path::new(&project.path);
+    if path.is_dir() {
+        Some(project.path.clone())
+    } else {
+        None
+    }
+}
+
+fn is_numeric_suffix_of(candidate: &str, base: &str) -> bool {
+    let Some((prefix, suffix)) = candidate.rsplit_once('-') else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(base)
+        && !suffix.is_empty()
+        && suffix.chars().all(|c| c.is_ascii_digit())
+}
+
 fn save_projects_store(root: &std::path::Path, store: &ProjectsStore) -> Result<(), ServerError> {
     std::fs::create_dir_all(root)
         .map_err(|e| invalid(format!("Failed to prepare workspace: {e}")))?;
@@ -1560,10 +1586,11 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         )));
     }
     let workspace = workspace_root(&scope.state, &scope.agent);
+    let resolved_ws = resolve_canonical_path(&workspace)?;
     let mut created = false;
     let mut reused = false;
 
-    let (target_name, target_path, source) = if let Some(attach_path) = request
+    let (target_name, target_path, source, pending_root) = if let Some(attach_path) = request
         .path
         .as_deref()
         .map(str::trim)
@@ -1575,34 +1602,36 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                 "Attach path does not exist or is not a directory: {attach_path}"
             )));
         }
-        (name.to_string(), canonical_path_string(p), "attached")
+        (name.to_string(), canonical_path_string(p), "attached", None)
     } else {
-        let default_root = workspace.join("projects");
-        let auth_root = if let Some(custom_root) = request
+        let raw_root = if let Some(custom_root) = request
             .root
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let candidate = std::path::PathBuf::from(custom_root);
-            let resolved_ws = resolve_canonical_path(&workspace)?;
-            let resolved_candidate = resolve_canonical_path(&candidate)?;
-            if !is_path_within(&resolved_candidate, &resolved_ws) {
-                return Err(invalid(
-                    "root must be within the authorized agent workspace",
-                ));
-            }
-            resolved_candidate
+            std::path::PathBuf::from(custom_root)
         } else {
-            default_root
+            workspace.join("projects")
         };
-        std::fs::create_dir_all(&auth_root)
-            .map_err(|e| invalid(format!("Failed to create projects root: {e}")))?;
-        let candidate_dir = auth_root.join(slugify_project_name(name));
+        let resolved_root = resolve_canonical_path(&raw_root)?;
+        if !is_path_within(&resolved_root, &resolved_ws) {
+            return Err(invalid(
+                "root must be within the authorized agent workspace",
+            ));
+        }
+        let candidate_dir = resolved_root.join(slugify_project_name(name));
+        let resolved_target = resolve_canonical_path(&candidate_dir)?;
+        if !is_path_within(&resolved_target, &resolved_ws) {
+            return Err(invalid(
+                "project directory must be within the authorized agent workspace",
+            ));
+        }
         (
             name.to_string(),
-            canonical_path_string(&candidate_dir),
+            resolved_target.to_string_lossy().into_owned(),
             "created",
+            Some(resolved_root),
         )
     };
 
@@ -1630,12 +1659,15 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     }
 
     // Prevent duplicate project IDs when the same canonical path is registered under a different name.
+    // On retry with on_collision='suffix', reuse the previously suffixed entry for the same path.
     if let Some(existing) = store
         .projects
         .iter()
         .find(|p| paths_equal(&p.path, &target_path))
     {
-        if on_collision == "reuse" {
+        if on_collision == "reuse"
+            || (on_collision == "suffix" && is_numeric_suffix_of(&existing.name, &target_name))
+        {
             let project = existing.clone();
             if request.select.unwrap_or(false) {
                 store.active_project_id = Some(project.id.clone());
@@ -1682,19 +1714,55 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                 let mut n = 2usize;
                 loop {
                     let cand_name = format!("{target_name}-{n}");
-                    if !store
+                    let cand_path = if source == "created" {
+                        if let Some(parent) = std::path::Path::new(&target_path).parent() {
+                            let raw_cand = parent.join(slugify_project_name(&cand_name));
+                            let resolved_cand = resolve_canonical_path(&raw_cand)?;
+                            if !is_path_within(&resolved_cand, &resolved_ws) {
+                                return Err(invalid(
+                                    "project directory must be within the authorized agent workspace",
+                                ));
+                            }
+                            resolved_cand.to_string_lossy().into_owned()
+                        } else {
+                            target_path.clone()
+                        }
+                    } else {
+                        target_path.clone()
+                    };
+                    // Idempotent retry: reuse an existing suffixed project created at the exact same path.
+                    if source == "created" {
+                        if let Some(prior) = store.projects.iter().find(|p| {
+                            p.name.eq_ignore_ascii_case(&cand_name)
+                                && paths_equal(&p.path, &cand_path)
+                                && p.source == "created"
+                        }) {
+                            let project = prior.clone();
+                            if request.select.unwrap_or(false) {
+                                store.active_project_id = Some(project.id.clone());
+                                save_projects_store(&workspace, &store)?;
+                            }
+                            return Ok(json!({
+                                "project": project,
+                                "created": false,
+                                "reused": true,
+                                "collision": true,
+                                "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+                            }));
+                        }
+                    }
+                    let name_taken = store
                         .projects
                         .iter()
-                        .any(|p| p.name.eq_ignore_ascii_case(&cand_name))
-                    {
+                        .any(|p| p.name.eq_ignore_ascii_case(&cand_name));
+                    let path_taken = source == "created"
+                        && store
+                            .projects
+                            .iter()
+                            .any(|p| paths_equal(&p.path, &cand_path));
+                    if !name_taken && !path_taken {
                         final_name = cand_name;
-                        if source == "created" {
-                            if let Some(parent) = std::path::Path::new(&target_path).parent() {
-                                final_path = canonical_path_string(
-                                    &parent.join(slugify_project_name(&final_name)),
-                                );
-                            }
-                        }
+                        final_path = cand_path;
                         break;
                     }
                     n += 1;
@@ -1710,12 +1778,28 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     }
 
     if source == "created" {
-        let dir = std::path::Path::new(&final_path);
-        if !dir.exists() {
-            std::fs::create_dir_all(dir)
+        if let Some(root_dir) = pending_root.as_deref() {
+            let resolved_root = resolve_canonical_path(root_dir)?;
+            if !is_path_within(&resolved_root, &resolved_ws) {
+                return Err(invalid(
+                    "root must be within the authorized agent workspace",
+                ));
+            }
+            std::fs::create_dir_all(&resolved_root)
+                .map_err(|e| invalid(format!("Failed to create projects root: {e}")))?;
+        }
+        let resolved_dir = resolve_canonical_path(std::path::Path::new(&final_path))?;
+        if !is_path_within(&resolved_dir, &resolved_ws) {
+            return Err(invalid(
+                "project directory must be within the authorized agent workspace",
+            ));
+        }
+        if !resolved_dir.exists() {
+            std::fs::create_dir_all(&resolved_dir)
                 .map_err(|e| invalid(format!("Failed to create project directory: {e}")))?;
             created = true;
         }
+        final_path = canonical_path_string(&resolved_dir);
     }
 
     let project = RegisteredProject {
@@ -1789,10 +1873,13 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     };
     store.active_project_id = Some(project.id.clone());
     save_projects_store(&workspace, &store)?;
+    let persisted = load_projects_store(&workspace)?;
+    let verified = persisted.active_project_id.as_deref() == Some(project.id.as_str())
+        && std::path::Path::new(&project.path).is_dir();
     Ok(json!({
         "project": project,
-        "verified": true,
-        "activeProjectId": store.active_project_id,
+        "verified": verified,
+        "activeProjectId": persisted.active_project_id,
         "activeProjectPath": project.path,
         "sessionId": scope.session_id,
     }))
@@ -3601,6 +3688,77 @@ mod tests {
         )
         .await;
         assert_eq!(by_path_resp["isError"], false);
+        let active_dir = active_project_dir_for_agent(&scope.state, &scope.agent).await;
+        assert_eq!(
+            active_dir.as_deref(),
+            attached["project"]["path"].as_str(),
+            "new conversations must inherit the selected project directory"
+        );
+
+        // Retrying suffix attach for the same path must reuse Lighting-2 instead of erroring or duplicating.
+        let attach_retry_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "path": external_dir.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(attach_retry_resp["isError"], false, "{}", attach_retry_resp);
+        let attach_retry: Value =
+            serde_json::from_str(attach_retry_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(attach_retry["reused"], true);
+        assert_eq!(attach_retry["created"], false);
+        assert_eq!(attach_retry["project"]["id"], attached["project"]["id"]);
+
+        // Retrying suffix create in another authorized root must reuse the first suffixed entry.
+        let alt_root = ws.join("alt-projects");
+        std::fs::create_dir_all(&alt_root).unwrap();
+        let suffix_create_1_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "root": alt_root.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            suffix_create_1_resp["isError"], false,
+            "{}",
+            suffix_create_1_resp
+        );
+        let suffix_create_1: Value =
+            serde_json::from_str(suffix_create_1_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(suffix_create_1["created"], true);
+        assert_eq!(suffix_create_1["project"]["name"], "Lighting-3");
+
+        let suffix_create_2_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "root": alt_root.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            suffix_create_2_resp["isError"], false,
+            "{}",
+            suffix_create_2_resp
+        );
+        let suffix_create_2: Value =
+            serde_json::from_str(suffix_create_2_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(suffix_create_2["created"], false);
+        assert_eq!(suffix_create_2["reused"], true);
+        assert_eq!(
+            suffix_create_2["project"]["id"],
+            suffix_create_1["project"]["id"]
+        );
 
         // Corrupted projects.json must error rather than being silently overwritten.
         let store_file = projects_store_path(&ws);
