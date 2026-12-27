@@ -22,9 +22,14 @@ RUST_FILES = {
     ".github/workflows/quality-gates.yml",
 }
 RUST_PREFIXES = ("crates/",)
-POSTGRES_FILES = RUST_FILES | {"tests/e2e/feed-postgres.ps1"}
+POSTGRES_FILES = RUST_FILES | {
+    "tests/e2e/feed-postgres.ps1",
+    "tests/e2e/hybrid-sync.py",
+    "tests/e2e/postgres.mjs",
+}
 POSTGRES_PREFIXES = (
     "crates/cuemesh-core/",
+    "crates/cuemesh-cli/",
     "crates/cuemesh-persist/",
     "crates/cuemesh-server/",
 )
