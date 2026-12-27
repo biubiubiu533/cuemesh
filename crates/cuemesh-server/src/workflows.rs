@@ -8,6 +8,7 @@ const MAX_STEPS: usize = 32;
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartRequest {
     pub(crate) instance_id: String,
+    pub(crate) notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default)]
     pub(crate) input: BTreeMap<String, Value>,
 }
@@ -191,13 +192,15 @@ pub(super) async fn view(state: &AppState, task: &TaskRecord) -> Result<Value, S
         json!({"id":step.id,"agent_id":step.agent_id,"label":step.label,"status":status,
             "result":result,"child_run_id":if active { checkpoint.child_run.as_deref() } else { None }})
     }).collect::<Vec<_>>();
-    Ok(
-        json!({"id":task.id,"workflow_id":submission.workflow.id,"name":submission.workflow.name,
+    let mut view = json!({"id":task.id,"workflow_id":submission.workflow.id,"name":submission.workflow.name,
         "app":submission.workflow.app,"instance_id":submission.instance_id,"status":task.status,
         "source":task.source,"bot_id":task.context.as_ref().and_then(|value| value.get("bot_id")),
         "schedule_id":task.context.as_ref().and_then(|value| value.get("schedule_id")),
-        "error":task.last_error,"steps":steps,"created_at":task.created_at,"updated_at":task.updated_at}),
-    )
+        "error":task.last_error,"steps":steps,"created_at":task.created_at,"updated_at":task.updated_at});
+    if let Some(policy) = task.notification() {
+        view["notification"] = json!(policy);
+    }
+    Ok(view)
 }
 
 pub(super) async fn list(State(state): State<AppState>) -> Json<Value> {
@@ -276,6 +279,7 @@ pub(crate) async fn submit(
         if saved.workflow.id != workflow_id
             || saved.instance_id != request.instance_id
             || saved.input != request.input
+            || record.notification() != request.notification
         {
             return Err(
                 PersistError::Conflict("team run key already used with different input").into(),
@@ -365,6 +369,13 @@ pub(super) fn make_task(
             context = with_fallback;
         }
     }
+    let mut options = serde_json::Map::new();
+    if let Some(ignore) = bot.and_then(|bot| bot.config.ignore_rate_limit_hold) {
+        options.insert("ignore_rate_limit_hold".into(), json!(ignore));
+    }
+    if let Some(policy) = &request.notification {
+        options.insert("notification".into(), json!(policy));
+    }
     TaskRecord {
         id: id.clone(),
         session_id: None,
@@ -378,9 +389,7 @@ pub(super) fn make_task(
         worker_id: None,
         execution_dir: None,
         prompt: workflow.name.clone(),
-        options_json: bot
-            .and_then(|bot| bot.config.ignore_rate_limit_hold)
-            .map(|ignore| json!({"ignore_rate_limit_hold": ignore}).to_string()),
+        options_json: (!options.is_empty()).then(|| Value::Object(options).to_string()),
         context: Some(context),
         status: "queued".into(),
         attempts: 0,
@@ -436,6 +445,7 @@ async fn prompt_child(
             source: "team-workflow",
             key: Some(&step.id),
             options: run_options::RunOptions {
+                notification: task.notification().map(|policy| policy.for_workflow_step()),
                 ignore_rate_limit_hold: rate_limit_hold::ignores_hold(&task.options_json)
                     .then_some(true),
                 ..Default::default()

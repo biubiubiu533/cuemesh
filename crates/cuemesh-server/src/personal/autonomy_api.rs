@@ -8,6 +8,7 @@ use crate::{
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use cuemesh_core::notification::NotificationPolicy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
@@ -25,13 +26,15 @@ pub(crate) async fn list_personal_schedules(
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SavePersonalScheduleRequest {
     id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_value")]
+    notification: Option<Option<NotificationPolicy>>,
     name: String,
     schedule_expr: String,
     prompt: String,
     target_dcc: Option<String>,
     /// Outer `None` means the field was omitted (preserve an existing timezone);
     /// `Some(None)` clears it back to host-local time.
-    #[serde(default, deserialize_with = "deserialize_optional_timezone")]
+    #[serde(default, deserialize_with = "deserialize_optional_value")]
     timezone: Option<Option<String>>,
     #[serde(default, alias = "ignoreRateLimitHold")]
     ignore_rate_limit_hold: Option<bool>,
@@ -46,13 +49,13 @@ pub(crate) struct SavePersonalScheduleRequest {
     enabled: bool,
 }
 
-fn deserialize_optional_timezone<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error>
+// Distinguish omitted fields (preserve on edit) from an explicit null (clear).
+fn deserialize_optional_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<String>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 pub(crate) async fn save_personal_schedule(
@@ -107,6 +110,9 @@ pub(crate) async fn save_personal_schedule(
         if req.ignore_rate_limit_hold.is_some() {
             existing.ignore_rate_limit_hold = req.ignore_rate_limit_hold;
         }
+        if let Some(policy) = req.notification {
+            existing.notification = policy;
+        }
         if let Some(updated_fallback) = normalized_fallback.take() {
             existing.runtime_fallback = updated_fallback;
         }
@@ -116,6 +122,7 @@ pub(crate) async fn save_personal_schedule(
             0,
             PersonalScheduleItem {
                 id: id.clone(),
+                notification: req.notification.flatten(),
                 name: req.name.trim().to_string(),
                 schedule_expr: req.schedule_expr.trim().to_string(),
                 prompt: req.prompt.trim().to_string(),
@@ -180,6 +187,7 @@ pub(crate) async fn run_personal_schedule_now(
             source: "schedule",
             key: None,
             options: crate::run_options::RunOptions {
+                notification: sched.notification.clone(),
                 ignore_rate_limit_hold: sched.ignore_rate_limit_hold,
                 ..Default::default()
             },
@@ -240,6 +248,8 @@ pub(crate) async fn list_autonomy_tasks(
 #[derive(Deserialize)]
 pub(crate) struct SaveAutonomyTaskRequest {
     id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_value")]
+    notification: Option<Option<NotificationPolicy>>,
     title: String,
     goal: String,
     trigger_kind: Option<String>,
@@ -295,6 +305,9 @@ pub(crate) async fn save_autonomy_task(
     }
     if let Some(existing) = existing {
         existing.title = req.title.trim().to_string();
+        if let Some(policy) = req.notification {
+            existing.notification = policy;
+        }
         existing.goal = req.goal.trim().to_string();
         if let Some(tk) = req.trigger_kind {
             existing.trigger_kind = tk;
@@ -322,6 +335,7 @@ pub(crate) async fn save_autonomy_task(
             0,
             AutonomousTaskItem {
                 id: id.clone(),
+                notification: req.notification.flatten(),
                 title: req.title.trim().to_string(),
                 goal: if req.goal.trim().is_empty() {
                     req.title.trim().to_string()
@@ -393,6 +407,8 @@ pub(crate) async fn get_proactive_config(
 #[derive(Deserialize)]
 pub(crate) struct PutProactiveRequest {
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_value")]
+    notification: Option<Option<NotificationPolicy>>,
     auto_on_delta: Option<bool>,
     target_dcc: Option<String>,
     silent_when_ok: Option<bool>,
@@ -426,6 +442,9 @@ pub(crate) async fn put_proactive_config(
     }
     if let Some(sw) = req.silent_when_ok {
         cfg.silent_when_ok = sw;
+    }
+    if let Some(policy) = req.notification {
+        cfg.notification = policy;
     }
     if let Some(iv) = req.interval_minutes {
         cfg.interval_minutes = iv.clamp(5, 1440);

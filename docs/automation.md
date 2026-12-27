@@ -44,6 +44,14 @@ following interval. Elapsed intervals after downtime coalesce into one.
 The bot's schedule is durable: a restart resumes from `next_run_at_unix`, and a
 long run cannot overlap itself.
 
+## Background notifications
+
+Set `"notification": "silent"` to keep successful results in run history
+and receive failures and requests for input or approval. Use
+[`on_condition` rules](notification-policy.md) to select cancellations,
+failures or matching result text. The setting is optional and is copied
+into each run at admission.
+
 ## Ordered runtime fallback
 
 Schedules, bots, delegations, and direct runs may declare an ordered

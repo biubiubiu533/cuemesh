@@ -259,6 +259,7 @@ async fn detail(
 struct Submit {
     session_id: String,
     content: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
 }
 
 fn receipt(task: &TaskRecord) -> Json<Value> {
@@ -285,7 +286,9 @@ async fn submit(
     if session.agent_id != id {
         return Err(ServerError::NotFound(body.session_id));
     }
-    let task = enqueue_prompt(&state, &session, &body.content, source(agent), Some(key)).await?;
+    let mut request = conversations::prompt_request(&body.content, source(agent), Some(key));
+    request.options.notification = body.notification;
+    let task = enqueue_turn(&state, &session, request).await?;
     Ok((StatusCode::ACCEPTED, receipt(&task)))
 }
 

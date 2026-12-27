@@ -2639,7 +2639,7 @@ mod image_tests {
             tier: None,
             permission_mode: None,
             skill_ids: None,
-            ignore_rate_limit_hold: None,
+            ..Default::default()
         };
         let (model, effort, enforce_sel_model, enforce_sel_effort) =
             resolve_effective_model_and_effort(Some(&stale), Some(&explicit), None);
@@ -2655,7 +2655,7 @@ mod image_tests {
             tier: None,
             permission_mode: None,
             skill_ids: None,
-            ignore_rate_limit_hold: None,
+            ..Default::default()
         };
         let (model, effort, enforce_sel_model, enforce_sel_effort) =
             resolve_effective_model_and_effort(
