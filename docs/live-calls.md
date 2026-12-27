@@ -47,6 +47,68 @@ ID returns the original `runId` without dispatching another turn. The server's
 Codex transcript pump uses the same path and applies a short text deduplication
 window to avoid duplicate speech dispatch.
 
+## Change the execution model during a call
+
+The owner can change the model that handles delegated tasks without a new
+offer, a new session or a change to `voice`, `voiceModel`, or the agent profile.
+Read `model` and `modelRevision` from the creation response or `live.connected`.
+Each call starts at revision 0. Send the last revision to prevent a stale
+client from undoing a voice change.
+
+```http
+PATCH /api/v1/live/sessions/{call_id}
+Content-Type: application/json
+
+{"model":"beta","expectedModelRevision":0}
+```
+
+For an agent that advertises `alpha` and `beta`, changing from `alpha` to
+`beta` returns `model: "beta"` and `modelRevision: 1`. Listen for
+`live.options.updated` on the call event stream. An unchanged model keeps
+its revision, including when only effort or permissions change. Send
+`"model":"default"` to select a known agent default. A model ID must match
+the catalog exactly. Use `GET /api/v1/agents/{agentId}/run-options` for
+declared choices. Native Codex also uses its model catalog when the
+entrypoint does not declare a list. If the advertised Codex model omits
+low reasoning effort, CueMesh uses the advertised default. An incompatible
+explicit effort is rejected. Model API and Claude CLI use the agent's
+advertised choices. Managed stdio ACP and native Pi RPC persist model changes
+for the session, so this call-only control rejects those changes.
+
+The same controls work on final user transcripts from the provider and
+from `POST /live/sessions/{call_id}/utterances`. Say “switch model to beta”
+or “把模型切换到 beta”. Spoken IDs can differ in case, spaces or hyphens
+when exactly one catalog entry matches. A standalone command returns `control: "model"` with
+the selection and revision, consumes no task and leaves pending approvals
+alone. Partial transcripts never change options. To select a model and
+submit a task together, send a final utterance with `model` and optionally
+`expectedModelRevision`. The change takes effect only if the task is
+admitted. Retrying a successful utterance ID returns its original receipt.
+
+Already admitted tasks, including queued tasks, keep their original model
+and revision. The next task response includes `runId`, `model` and
+`modelRevision`. Match these to the `live.run.model` event. Its `reportedModel`
+comes from the runtime's options receipt. Only an exact match in
+`prompt.options.accepted` has `status: "verified"`. A different ID gives
+`mismatch`, including provider aliases. Missing evidence gives `unverified`.
+For native Codex, a mismatched thread model stops the prompt before dispatch
+and produces `status: "rejected"`. Check the catalog and explicitly select
+another model before retrying.
+
+On reconnect, read `GET /api/v1/live/sessions/{call_id}` for the current
+selection, its `lastModelReceipt` (if available), and `lastSeq`. Follow
+`events?after={lastSeq}` and ignore older model revisions for the picker.
+The list route also carries the current selection. A late receipt for an
+older revision cannot change the current model.
+
+Rejected changes return `code`, `error`, and the unchanged `model` and
+`modelRevision` for a caller with access to this call. The
+`live.options.rejected` event carries the same error for voice requests.
+Use an owner principal for `403 forbidden`, refresh the call for
+`409 model_revision_conflict`, and choose an advertised ID for
+`422 unsupported_model`. No other model is substituted. Unauthenticated
+requests and calls outside the account scope disclose no call state.
+
 ## Interrupt and cleanup
 
 The interrupt endpoint cancels the first active or queued CueMesh run owned by
