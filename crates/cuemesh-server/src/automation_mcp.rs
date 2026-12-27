@@ -298,6 +298,7 @@ pub(crate) fn every_minutes(minutes: u32) -> Option<String> {
 struct CreateSchedule {
     name: String,
     prompt: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default)]
     every_minutes: Option<u32>,
     #[serde(default)]
@@ -530,6 +531,9 @@ fn schedule_view(item: &PersonalScheduleItem) -> Value {
     if let Some(ignore_hold) = item.ignore_rate_limit_hold {
         view["ignore_rate_limit_hold"] = json!(ignore_hold);
     }
+    if let Some(policy) = &item.notification {
+        view["notification"] = json!(policy);
+    }
     view
 }
 
@@ -609,6 +613,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         target_dcc: target_dcc.map(|dcc| redact_secrets(&dcc)),
         timezone,
         ignore_rate_limit_hold: request.ignore_rate_limit_hold,
+        notification: request.notification,
         runtime_fallback,
         enabled: true,
         created_at: now(),
@@ -1171,6 +1176,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"},
                     "timezone": {"type": "string", "description": "Optional IANA timezone for the cron expression, for example 'Asia/Tokyo'; omitted uses host local time"},
                     "ignore_rate_limit_hold": {"type": "boolean", "description": "Optional opt-out from the scheduler's quota rate-limit hold"},
+                    "notification": crate::notification::schema(),
                     "runtime_fallback": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -2977,13 +2983,14 @@ mod tests {
         let (err, text) = call(
             3,
             "create_schedule",
-            json!({"name": "dcc-check", "prompt": "check dcc-mcp", "every_minutes": 5}),
+            json!({"name": "dcc-check", "prompt": "check dcc-mcp", "every_minutes": 5, "notification":"silent"}),
         )
         .await;
         assert!(!err, "{text}");
         let created: Value = serde_json::from_str(&text).unwrap();
         let sched_id = created["schedule"]["id"].as_str().unwrap().to_owned();
         assert_eq!(created["schedule"]["cron"], "*/5 * * * *");
+        assert_eq!(created["schedule"]["notification"], "silent");
 
         // The scheduler reads the exact file this tool wrote.
         let stored = load_schedules(&workspace_root(&state, "buddy"));
@@ -3005,6 +3012,7 @@ mod tests {
             json!({"name": "x", "prompt": "y"}),
             json!({"name": "x", "prompt": "y", "every_minutes": 5, "cron": "*/5 * * * *"}),
             json!({"name": "x", "prompt": "y", "every_minutes": 7}),
+            json!({"name": "x", "prompt": "y", "every_minutes": 5, "notification":{"mode":"on_condition","conditions":[]}}),
             json!({"name": "x", "prompt": "y", "cron": "60 * * * *"}),
         ] {
             let (err, _) = call(5, "create_schedule", bad).await;
@@ -3016,6 +3024,10 @@ mod tests {
         assert!(err);
         let (err, text) = call(7, "list_schedules", json!({})).await;
         assert!(!err && text.contains(&sched_id));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["schedules"][0]["notification"],
+            "silent"
+        );
         let (err, _) = call(70, "list_plugins", json!({"agentId": "other"})).await;
         assert!(err, "list_plugins must reject caller-supplied agentId");
         let (err, text) = call(71, "list_plugins", json!({})).await;

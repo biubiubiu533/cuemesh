@@ -3597,7 +3597,7 @@ async fn build_voice_run_options(
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
-        ignore_rate_limit_hold: None,
+        ..Default::default()
     };
 
     if model_api::is_model_api_agent(agent) {
@@ -3657,7 +3657,7 @@ async fn build_voice_run_options(
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
-        ignore_rate_limit_hold: None,
+        ..Default::default()
     }
 }
 

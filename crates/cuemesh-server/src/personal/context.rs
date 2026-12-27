@@ -543,6 +543,7 @@ pub fn record_turn_diary(
                         0,
                         AutonomousTaskItem {
                             id: id.clone(),
+                            notification: None,
                             title: title.chars().take(120).collect(),
                             goal: goal.chars().take(500).collect(),
                             trigger_kind: "idle".to_string(),
@@ -647,6 +648,7 @@ pub fn record_turn_diary(
                     0,
                     AutonomousTaskItem {
                         id: id.clone(),
+                        notification: None,
                         title: title.clone(),
                         goal: clean_line.chars().take(360).collect(),
                         trigger_kind: "follow_up".to_string(),

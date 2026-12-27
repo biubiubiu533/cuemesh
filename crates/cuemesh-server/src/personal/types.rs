@@ -1,3 +1,4 @@
+use cuemesh_core::notification::NotificationPolicy;
 use serde::{Deserialize, Serialize};
 
 pub const MEMORY_MAX_LINES: usize = 200;
@@ -74,6 +75,8 @@ pub struct ContextAssemblyReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersonalScheduleItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationPolicy>,
     pub name: String,
     pub schedule_expr: String,
     pub prompt: String,
@@ -126,6 +129,8 @@ pub struct ScriptWatcherEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptWatcherItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationPolicy>,
     pub name: String,
     /// Program to execute (shell/Python/Node/CLI). Arguments are passed
     /// verbatim, never through a shell.
@@ -187,6 +192,8 @@ pub struct ScriptWatcherLastRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProactiveConfig {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationPolicy>,
     #[serde(default)]
     pub auto_on_delta: bool,
     /// Optional application to watch for an offline-to-online transition.
@@ -212,6 +219,7 @@ impl Default for ProactiveConfig {
             // Opt-in only: unattended background heartbeats must never burn tokens unless
             // explicitly enabled by the user.
             enabled: false,
+            notification: None,
             auto_on_delta: false,
             target_dcc: None,
             silent_when_ok: true,
@@ -242,6 +250,8 @@ mod proactive_default_tests {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousTaskItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationPolicy>,
     pub title: String,
     pub goal: String,
     #[serde(default = "default_trigger_kind")]

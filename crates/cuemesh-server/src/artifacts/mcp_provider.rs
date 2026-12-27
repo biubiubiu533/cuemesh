@@ -2030,6 +2030,8 @@ async fn call_super_dcc(
                 workflows::StartRequest {
                     instance_id: instance_id.to_owned(),
                     input,
+                    notification: args.get("notification").cloned().map(serde_json::from_value)
+                        .transpose().map_err(|_| ServerError::InvalidRequest("Invalid notification policy".into()))?,
                 },
                 idem,
                 None,
@@ -2664,6 +2666,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "capability": { "type": "string", "description": "Discovered capability/tool name or full slug for action='call'." },
                     "arguments": { "type": "object", "description": "JSON arguments for action='call'." },
                     "workflow_id": { "type": "string", "description": "Team workflow ID for action='run_workflow'." },
+                    "notification": crate::notification::schema(),
                     "input": { "type": "object", "description": "Workflow input parameters for action='run_workflow'." },
                     "approval_id": { "type": "string", "description": "Approved CueMesh approval_id when retrying a policy-gated call." },
                     "idempotency_key": { "type": "string" },

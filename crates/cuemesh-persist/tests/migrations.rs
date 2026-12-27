@@ -227,6 +227,7 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     }
     // Simulate a pre-0.15.1 database at user_version = 2 prior to waiting_reason.
     let raw = Connection::open(&path).unwrap();
+    let latest = number(&raw, "PRAGMA user_version");
     raw.execute_batch(
         "ALTER TABLE tasks DROP COLUMN waiting_reason;
          PRAGMA user_version = 2;",
@@ -244,7 +245,7 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     let upgraded = SqliteStore::open(&path).unwrap();
     upgraded.migrate().await.unwrap();
     let raw = Connection::open(&path).unwrap();
-    assert_eq!(number(&raw, "PRAGMA user_version"), 3);
+    assert_eq!(number(&raw, "PRAGMA user_version"), latest);
     assert_eq!(
         number(
             &raw,

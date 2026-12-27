@@ -473,7 +473,7 @@ async fn spawn_managed_child(
         tier: None,
         permission_mode: None,
         skill_ids: (!recipient.skill_ids.is_empty()).then(|| recipient.skill_ids.clone()),
-        ignore_rate_limit_hold: None,
+        ..Default::default()
     };
     if target.agent_type == AgentType::ModelApi {
         let resolved = directory
@@ -1427,7 +1427,7 @@ pub(crate) async fn send_subagent_followup(
         tier: None,
         permission_mode: None,
         skill_ids: (!meta.effective_skill_ids.is_empty()).then(|| meta.effective_skill_ids.clone()),
-        ignore_rate_limit_hold: None,
+        ..Default::default()
     };
 
     let effective_fallback = match meta.runtime_fallback.as_ref() {

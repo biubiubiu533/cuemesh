@@ -1,6 +1,7 @@
 use super::*;
 use chrono::{Datelike, NaiveTime, TimeZone};
 use chrono_tz::Tz;
+use cuemesh_core::notification::NotificationPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -8,6 +9,8 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct BotConfig {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationPolicy>,
     pub agent_id: String,
     pub workflow_id: String,
     pub instance_id: String,
@@ -66,6 +69,8 @@ pub struct Bot {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,7 +146,7 @@ pub struct BotSchedule {
 }
 
 const SCHEDULE_COLUMNS: &str = "id, bot_id, revision, interval_seconds, start_at, enabled,
-    next_run_at, last_run_id, last_error, calendar_json";
+    next_run_at, last_run_id, last_error, calendar_json, notification_json";
 
 pub(super) fn migrate(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -227,23 +232,31 @@ pub(super) fn save(connection: &mut Connection, bot: &Bot) -> Result<Bot, Persis
     Ok(saved)
 }
 
-fn schedule_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<BotSchedule> {
-    let calendar: Option<Value> = row.get(9)?;
-    let calendar = calendar
-        .map(serde_json::from_value)
+fn schedule_field<T: serde::de::DeserializeOwned>(
+    row: &db::Row<'_, '_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<Option<String>>(index)?
+        .as_deref()
+        .map(serde_json::from_str)
         .transpose()
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                9,
+                index,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
-        })?;
+        })
+}
+
+fn schedule_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<BotSchedule> {
+    let calendar = schedule_field(row, 9)?;
     Ok(BotSchedule {
         id: row.get(0)?,
         bot_id: row.get(1)?,
         revision: row.get(2)?,
         config: ScheduleConfig {
+            notification: schedule_field(row, 10)?,
             interval_seconds: if calendar.is_none() {
                 Some(row.get(3)?)
             } else {
@@ -290,20 +303,25 @@ pub(super) fn save_schedule(
         .map(serde_json::to_string)
         .transpose()?;
     let interval = config.interval_seconds.unwrap_or_default();
+    let notification = config
+        .notification
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let start = config.start_at_unix.unwrap_or_default();
     let changed = if schedule.revision == 0 {
         transaction.execute(
-            "INSERT INTO bot_schedules(id, bot_id, revision, interval_seconds, start_at, enabled, next_run_at, calendar_json)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(bot_id, id) DO NOTHING",
-            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar],
+            "INSERT INTO bot_schedules(id, bot_id, revision, interval_seconds, start_at, enabled, next_run_at, calendar_json, notification_json)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(bot_id, id) DO NOTHING",
+            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, notification],
         )?
     } else {
         transaction.execute(
             "UPDATE bot_schedules SET revision=revision+1,
              next_run_at=CASE WHEN interval_seconds=?3 AND start_at=?4 AND calendar_json IS NOT DISTINCT FROM ?7 THEN next_run_at ELSE ?6 END,
-             interval_seconds=?3, start_at=?4, enabled=?5, calendar_json=?7
-             WHERE id=?1 AND bot_id=?2 AND revision=?8",
-            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, schedule.revision],
+             interval_seconds=?3, start_at=?4, enabled=?5, calendar_json=?7, notification_json=?8
+             WHERE id=?1 AND bot_id=?2 AND revision=?9",
+            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, notification, schedule.revision],
         )?
     };
     if changed == 0 {
