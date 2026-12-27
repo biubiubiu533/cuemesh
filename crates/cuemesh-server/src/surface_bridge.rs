@@ -267,15 +267,20 @@ impl SurfaceBridgeRegistry {
         session_id: Option<String>,
     ) -> Result<(SurfaceActionEvent, usize), ServerError> {
         let validated_params = validate_surface_action(action, params)?;
+        let mut guard = self.history.lock().await;
         if action == "set_hotspot_like" {
             if let (Some(id), Some(liked)) = (
                 validated_params.get("id").and_then(Value::as_str),
                 validated_params.get("liked").and_then(Value::as_bool),
             ) {
-                self.set_hotspot_liked(id, liked).await;
+                let updated = self.set_hotspot_liked(id, liked).await;
+                if !updated && id.starts_with("feed_") {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "set_hotspot_like is not supported for native feed item '{id}'"
+                    )));
+                }
             }
         }
-        let mut guard = self.history.lock().await;
         guard.0 += 1;
         let ev = SurfaceActionEvent {
             seq: guard.0,
@@ -292,8 +297,8 @@ impl SurfaceBridgeRegistry {
             let drain = guard.1.len() - MAX_ACTION_HISTORY;
             guard.1.drain(0..drain);
         }
-        drop(guard);
         let delivered = self.tx.send(ev.clone()).unwrap_or(0);
+        drop(guard);
         Ok((ev, delivered))
     }
 }
@@ -485,7 +490,12 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 .or_else(|| obj.get("itemId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().count() <= 128
+                        && !s.chars().any(char::is_control)
+                        && !contains_credential_assignment(s)
+                })
                 .ok_or_else(|| {
                     ServerError::InvalidRequest("set_hotspot_like requires a valid `id`".into())
                 })?;
@@ -501,6 +511,13 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
             "Unsupported desktop UI action '{other}'"
         ))),
     }
+}
+
+fn contains_credential_assignment(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    ["token=", "api_key=", "apikey=", "secret=", "password="]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
@@ -1075,6 +1092,27 @@ mod tests {
             validate_surface_action("set_hotspot_like", json!({ "id": " ", "liked": true }))
                 .is_err()
         );
+        assert!(validate_surface_action(
+            "set_hotspot_like",
+            json!({ "id": "token=supersecret", "liked": true })
+        )
+        .is_err());
+        let unicode_128 = "项".repeat(128);
+        assert!(validate_surface_action(
+            "set_hotspot_like",
+            json!({ "id": unicode_128, "liked": true })
+        )
+        .is_ok());
+        assert!(bridge
+            .dispatch(
+                "set_hotspot_like",
+                json!({ "id": "feed_1", "liked": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err());
         let ok =
             validate_surface_action("set_hotspot_like", json!({ "id": "item-2", "liked": true }))
                 .unwrap();
@@ -1094,16 +1132,28 @@ mod tests {
 
         // Dispatch path must update the snapshot cache synchronously before broadcasting.
         let mut rx = bridge.tx.subscribe();
-        let (ev, delivered) = bridge
-            .dispatch(
-                "set_hotspot_like",
-                json!({ "id": "item-1", "liked": true }),
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        let snap_guard = bridge.snapshot.lock().await;
+        let bridge_for_task = bridge.clone();
+        let handle = tokio::spawn(async move {
+            bridge_for_task
+                .dispatch(
+                    "set_hotspot_like",
+                    json!({ "id": "item-1", "liked": true }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "broadcast must wait for snapshot update"
+        );
+        drop(snap_guard);
+        let (ev, delivered) = handle.await.unwrap().unwrap();
         assert_eq!(delivered, 1);
         assert_eq!(ev.action, "set_hotspot_like");
         let received = rx.recv().await.unwrap();
