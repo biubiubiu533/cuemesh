@@ -44,7 +44,10 @@ impl<'a> Caller<'a> {
             state,
             run,
             match signal {
-                Signal::ApprovalDecision(_) => self.approver(state)?,
+                Signal::ApprovalDecision(_)
+                | Signal::Answer { .. }
+                | Signal::Takeover {}
+                | Signal::HandBack {} => self.approver(state)?,
                 _ => self.actor(signal.needs_owner())?,
             },
             self.source,
@@ -240,6 +243,7 @@ pub(super) async fn submit_control(
     key: Option<&str>,
     signal: Signal,
 ) -> Result<Value, ServerError> {
+    let quota_subject = cuemesh_persist::quota::Subject::current();
     let turn = state
         .pending_run_approvals
         .controls()
@@ -251,7 +255,9 @@ pub(super) async fn submit_control(
     // commit, skip notification of a waiter or let the next control overtake it.
     tokio::spawn(async move {
         let _turn = turn;
-        dispatch(&state, control, key.as_deref(), signal).await
+        quota_subject
+            .scope(dispatch(&state, control, key.as_deref(), signal))
+            .await
     })
     .await
     .map_err(|_| ServerError::Unavailable("control dispatcher stopped".into()))?

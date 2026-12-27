@@ -405,7 +405,7 @@ impl ActiveCall {
             let _admission = self.enter(state).await?;
             let mut utterances = self.utterances.lock().await;
             if let Some(receipt) = utterances.get(utterance_id) {
-                return receipt.response(principal);
+                return receipt.response(state, principal);
             }
             let receipt = Utterance::model_control(&update.next);
             utterances.insert(utterance_id.to_owned(), Replay::Execution(receipt.clone()));
@@ -558,6 +558,7 @@ impl Replay {
 
     pub(super) fn response(
         &self,
+        state: &AppState,
         principal: &Principal,
     ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
         match self {
@@ -567,7 +568,12 @@ impl Replay {
             Self::Execution(_) => Err(LiveCallError::Forbidden),
             Self::Control { actor, response }
                 if actor == &principal.subject_id
-                    && (response["approvalResolved"] != true || principal.has_role("owner")) =>
+                    && (response["approvalResolved"] != true
+                        || crate::artifacts::mcp_provider::require_scoped_approver(
+                            state,
+                            Some(principal),
+                        )
+                        .is_ok()) =>
             {
                 Ok((StatusCode::ACCEPTED, Json(response.clone())))
             }

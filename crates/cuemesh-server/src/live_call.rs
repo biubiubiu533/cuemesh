@@ -2698,7 +2698,7 @@ pub(super) async fn post_utterance(
         return Ok((status, Json(response)));
     }
     if let Some(receipt) = call.utterances.lock().await.get(&req.utterance_id) {
-        return receipt.response(&principal);
+        return receipt.response(&state, &principal);
     }
 
     // Keep a stop available even if the host crashed. A replacement process
@@ -3143,7 +3143,7 @@ async fn submit_live_input(
     }
     let _admission = call.enter(&state).await?;
     if let Some(receipt) = call.utterances.lock().await.get(&req.utterance_id) {
-        return receipt.response(principal);
+        return receipt.response(&state, principal);
     }
     let (task, provenance) = prepared
         .with_registration(Some(registration))

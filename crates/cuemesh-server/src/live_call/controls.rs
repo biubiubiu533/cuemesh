@@ -51,24 +51,25 @@ impl<'a> Control<'a> {
         }
     }
 
-    fn checked(&self, receipt: Value) -> Result<Reply, LiveCallError> {
-        if (receipt["approvalId"].is_string() || receipt["control"] == "model")
-            && !self.principal.has_role("owner")
-        {
-            return Err(LiveCallError::Forbidden);
+    fn checked(&self, state: &AppState, receipt: Value) -> Result<Reply, LiveCallError> {
+        if receipt["approvalId"].is_string() {
+            crate::artifacts::mcp_provider::require_scoped_approver(state, Some(self.principal))
+                .map_err(|_| LiveCallError::Forbidden)?;
+        } else if receipt["control"] == "model" {
+            accounts::require_owner(self.principal).map_err(|_| LiveCallError::Forbidden)?;
         }
         Ok((StatusCode::ACCEPTED, Json(receipt)))
     }
 
     pub async fn replay(&self, state: &AppState) -> Result<Option<Reply>, LiveCallError> {
-        if self.principal.tenant_id != state.account_id {
+        if crate::identity::storage_account(self.principal) != Some(state.account_id.as_str()) {
             return Err(LiveCallError::Forbidden);
         }
         state
             .store
             .voice_control(self.event.clone(), ControlStep::Read)
             .await?
-            .map(|receipt| self.checked(receipt))
+            .map(|receipt| self.checked(state, receipt))
             .transpose()
     }
 
@@ -81,8 +82,14 @@ impl<'a> Control<'a> {
         kind: &str,
         operation: impl Future<Output = Result<Reply, LiveCallError>>,
     ) -> Result<Reply, LiveCallError> {
-        if self.principal.tenant_id != state.account_id
-            || (matches!(kind, "approval" | "model") && !self.principal.has_role("owner"))
+        if crate::identity::storage_account(self.principal) != Some(state.account_id.as_str())
+            || (kind == "model" && accounts::require_owner(self.principal).is_err())
+            || (kind == "approval"
+                && crate::artifacts::mcp_provider::require_scoped_approver(
+                    state,
+                    Some(self.principal),
+                )
+                .is_err())
         {
             return Err(LiveCallError::Forbidden);
         }
@@ -93,7 +100,7 @@ impl<'a> Control<'a> {
                 .voice_control(self.event.clone(), ControlStep::Reserve)
                 .await?
             {
-                return self.checked(prior);
+                return self.checked(state, prior);
             }
         }
         let (status, Json(mut result)) = operation.await?;

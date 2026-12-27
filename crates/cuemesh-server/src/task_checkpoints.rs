@@ -35,7 +35,7 @@ async fn scope(
     account: Option<&str>,
 ) -> Result<AppState, ServerError> {
     if account.is_some() {
-        accounts::require_owner(principal)?;
+        artifacts::mcp_provider::require_scoped_approver(state, Some(principal))?;
     }
     owner_approval_scope(state, account).await
 }
@@ -70,6 +70,7 @@ async fn rewind(
     headers: HeaderMap,
     Json(request): Json<RewindBody>,
 ) -> Result<(StatusCode, Json<RewindReceipt>), ServerError> {
+    artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let state = scope(&state, &principal, request.account_id.as_deref()).await?;
     identifier(&request.checkpoint_id, "checkpoint_id")?;
     if headers.get_all("idempotency-key").iter().count() > 1 {
@@ -125,7 +126,7 @@ async fn reconcile(
     Path(attempt): Path<String>,
     Json(request): Json<Decision>,
 ) -> Result<Json<RewindReceipt>, ServerError> {
-    artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     // A replacement decision can clear a prompt fence. Use the same explicit
     // owner boundary as POST /sessions/{id}/reconciliations/{run}.
     if state.token.as_deref().is_none_or(str::is_empty) {

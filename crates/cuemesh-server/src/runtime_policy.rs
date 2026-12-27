@@ -1219,7 +1219,7 @@ pub(super) async fn get_policy_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+        crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
         crate::owner_approval_scope(&state, Some(aid)).await?
     } else {
         state.clone()
@@ -1288,7 +1288,7 @@ pub(super) async fn update_policy_handler(
     Path(id): Path<String>,
     Json(input): Json<UpdatePolicyRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let actor = crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
     if let Some(ref body_sid) = input.session_id {
         if body_sid.trim() != id {
@@ -1407,7 +1407,7 @@ pub(super) async fn revoke_policy_handler(
     Path(id): Path<String>,
     Json(input): Json<RevokePolicyRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let actor = crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
     if let Some(ref body_sid) = input.session_id {
         if body_sid.trim() != id {
