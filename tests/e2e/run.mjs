@@ -73,7 +73,7 @@ async function json(base, path, {method = "GET", body, headers, status} = {}) {
     } catch {
       throw new Error("HTTP " + response.status + " returned invalid JSON from " + response.url);
     }
-  } else if (response.status !== 204) {
+  } else if (response.status !== 204 && status === undefined) {
     throw new Error("HTTP " + response.status + " returned an empty response from " + response.url);
   }
   assert(status === undefined ? response.ok : response.status === status,
