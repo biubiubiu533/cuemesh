@@ -65,7 +65,17 @@ async function json(base, path, {method = "GET", body, headers, status} = {}) {
     method, headers: {"Content-Type": "application/json", ...headers}, signal: AbortSignal.timeout(10000),
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = response.status === 204 ? null : await response.json();
+  const raw = response.status === 204 ? "" : await response.text();
+  let data = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error("HTTP " + response.status + " returned invalid JSON from " + response.url);
+    }
+  } else if (response.status !== 204) {
+    throw new Error("HTTP " + response.status + " returned an empty response from " + response.url);
+  }
   assert(status === undefined ? response.ok : response.status === status,
     `${method} ${path}: HTTP ${response.status} ${JSON.stringify(data)}`);
   return data;
