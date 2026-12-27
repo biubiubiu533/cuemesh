@@ -138,6 +138,9 @@ pub enum MeshDispatchMode {
     McpTool,
     /// Invoke a DCC-MCP action on the target node's live DCC gateway.
     DccAction,
+    /// Explicit, operator-authorized worktree operations over the node protocol.
+    /// Never interpreted as an agent prompt or a local built-in tool.
+    Execution,
 }
 
 /// Request to execute a task on a specific node in the mesh (`PC8`, `PC3`, `local`, etc.).

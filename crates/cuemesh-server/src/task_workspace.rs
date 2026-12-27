@@ -169,7 +169,7 @@ async fn runtime_capable(state: &AppState, entrypoint: &cuemesh_manifest::Entryp
     crate::session_runtime::managed_stdio(entrypoint)
 }
 
-async fn load_record(state: &AppState, task: &TaskRecord) -> Option<Map<String, Value>> {
+pub(super) async fn load_record(state: &AppState, task: &TaskRecord) -> Option<Map<String, Value>> {
     let (_, stored) = state.store.settings(&setting_key(&task.id)).await.ok()?;
     Some(stored.get(CONTEXT_KEY)?.as_object()?.clone())
 }
@@ -383,6 +383,42 @@ pub(super) async fn prepare(
         )
         .await;
     }
+    prepare_worktree(state, task, checkout, class, details).await
+}
+
+/// The node worker owns its process cwd directly, without an ACP entrypoint.
+/// Keep checkout ownership, base pinning and the no-fallback write contract
+/// identical to a repository task launched by the scheduler.
+pub(super) async fn prepare_node(
+    state: &AppState,
+    task: &TaskRecord,
+    checkout: &Path,
+) -> Result<PathBuf, ServerError> {
+    // Git searches parent directories. A missing repository at the bound
+    // path must not create a worktree from an unrelated enclosing checkout.
+    let exact = git_in(checkout, &["rev-parse", "--show-toplevel"])
+        .is_ok_and(|root| crate::worktree_reclaim::same_path(Path::new(&root), checkout));
+    if !exact {
+        return Err(ServerError::Unavailable(
+            "execution node requires an exact repository root".into(),
+        ));
+    }
+    let class = TaskClass::RepositoryWrite;
+    let mut details = Map::new();
+    details.insert("class".into(), json!(class.label()));
+    details.insert("checkout".into(), json!(checkout));
+    prepare_worktree(state, task, checkout, class, details)
+        .await?
+        .ok_or_else(|| ServerError::Unavailable("node requires a Git worktree".into()))
+}
+
+async fn prepare_worktree(
+    state: &AppState,
+    task: &TaskRecord,
+    checkout: &Path,
+    class: TaskClass,
+    mut details: Map<String, Value>,
+) -> Result<Option<PathBuf>, ServerError> {
     let target = worktree_path(state, task, checkout);
     let Some(base) = base_commit(checkout) else {
         return handle_unavailable(

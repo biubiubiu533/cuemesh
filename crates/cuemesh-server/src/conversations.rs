@@ -140,6 +140,9 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
     if let Some(policy) = task.notification() {
         run["notification"] = json!(policy);
     }
+    if task.kind == crate::execution_nodes::TASK_KIND {
+        run["kind"] = json!(task.kind);
+    }
     if let Some(context) = &task.context {
         run["context"] = context.clone();
         if let Some(workspace) = context.get("workspace") {

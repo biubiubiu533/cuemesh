@@ -81,6 +81,10 @@ for newly installed or removed binaries, and supports `GET /api/v1/runtimes?refr
 A remote runner must advertise its own host;
 the Desktop PATH is not evidence that a remote CueMesh process can launch it.
 
+For owner-authorized commands, file reads and scoped MCP calls in task-owned
+Git worktrees, see [execution nodes](execution-nodes.md). Local, OpenSSH and
+Windows Sandbox workers use the same Mesh dispatch and run receipts.
+
 Durable tasks, event cursors and lease fencing stay provider-independent.
 Future scheduling adapters should enqueue through these admission contracts;
 they must not hold a database connection for a provider turn. MCP Apps and the

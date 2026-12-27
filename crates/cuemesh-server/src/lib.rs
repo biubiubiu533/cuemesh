@@ -18,6 +18,7 @@ mod conversations;
 mod custom_agents;
 mod dcc_context;
 mod evolution_engine;
+pub mod execution_nodes;
 mod external_import;
 mod external_sessions;
 mod federation;
@@ -152,6 +153,7 @@ pub struct AppState {
     audio: Arc<audio::Registry>,
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
+    execution_nodes_file: Option<std::path::PathBuf>,
     pub(crate) web_dir: Option<std::path::PathBuf>,
     pub(crate) web_enabled_override: Option<bool>,
     registry_client: reqwest::Client,
@@ -300,6 +302,13 @@ impl AppState {
 
     pub fn with_manifest_directory(mut self, directory: std::path::PathBuf) -> Self {
         self.manifest_dir = Some(directory);
+        self
+    }
+
+    /// Opt in to operator-configured execution targets. The registry is
+    /// re-read at admission so removal takes effect on the next request.
+    pub fn with_execution_nodes_file(mut self, path: std::path::PathBuf) -> Self {
+        self.execution_nodes_file = Some(path);
         self
     }
 
@@ -544,6 +553,9 @@ impl AppState {
             audio: Arc::default(),
             backup_dir: None,
             manifest_dir: None,
+            execution_nodes_file: std::env::var_os("CUEMESH_EXECUTION_NODES_FILE")
+                .filter(|path| !path.is_empty())
+                .map(Into::into),
             web_dir: None,
             web_enabled_override: web_chat::parse_web_enabled_env(),
             registry_client: reqwest::Client::new(),

@@ -205,6 +205,34 @@ pub(super) async fn has_owned_worktree(
     Ok(false)
 }
 
+/// Reconnect only to the exact recorded checkout and linked worktree. Return
+/// whether a delivery has already been recorded so retries never replace it.
+pub(super) async fn registered_delivery(
+    state: &AppState,
+    task_id: &str,
+    checkout: &Path,
+    worktree: &Path,
+) -> Result<bool, ServerError> {
+    let (_, entries) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
+    let mismatch = || ServerError::InvalidRequest("task worktree ownership changed".into());
+    let mut matches = entries
+        .as_object()
+        .ok_or_else(mismatch)?
+        .iter()
+        .filter(|(_, entry)| entry.get("task_id").and_then(Value::as_str) == Some(task_id));
+    let (key, raw) = matches.next().ok_or_else(mismatch)?;
+    let owned = Ownership::from_json(raw).ok_or_else(mismatch)?;
+    if matches.next().is_some()
+        || path_key(worktree).as_ref() != Some(key)
+        || !same_path(&owned.checkout, checkout)
+        || !same_path(&owned.worktree, worktree)
+        || (!raw["delivery"].is_null() && owned.delivery.is_none())
+    {
+        return Err(mismatch());
+    }
+    Ok(owned.delivery.is_some())
+}
+
 /// Result of evaluating one owned worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReclaimDecision {
@@ -673,11 +701,9 @@ fn confirm_worktree_ownership(checkout: &Path, worktree: &Path, admin: &Path) ->
     None
 }
 
-/// Return a deferral reason when the worktree is not a clean linked worktree or
-/// holds an ignored designated report whose only copy is inside the checkout.
-fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
-    let checkout = &ownership.checkout;
-    let worktree = &ownership.worktree;
+/// Check the registered link independently of dirtiness. A node reconnect
+/// may legitimately find pending edits, but must never adopt a replacement.
+pub(super) fn link_error(checkout: &Path, worktree: &Path) -> Option<String> {
     let git_dir = match git_output(checkout, &["rev-parse", "--git-common-dir"]) {
         Ok(output) => PathBuf::from(output.trim()),
         Err(_) => return Some("original checkout is not a Git repository".into()),
@@ -695,7 +721,14 @@ fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
     if !admin.is_dir() {
         return Some("checkout has no managed linked worktrees".into());
     }
-    if let Some(reason) = confirm_worktree_ownership(checkout, worktree, &admin) {
+    confirm_worktree_ownership(checkout, worktree, &admin)
+}
+
+/// Return a deferral reason when the worktree is not a clean linked worktree or
+/// holds an ignored designated report whose only copy is inside the checkout.
+fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
+    let worktree = &ownership.worktree;
+    if let Some(reason) = link_error(&ownership.checkout, worktree) {
         return Some(reason);
     }
     let status = match git_output(
