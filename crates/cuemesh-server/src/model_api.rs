@@ -477,7 +477,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, ModelApiError> {
         .map_err(|msg| ModelApiError::NetworkBlocked(msg.clone()))
 }
 
-fn validate_gemini_model_path(model: &str) -> Result<&str, ModelApiError> {
+pub(super) fn validate_gemini_model_path(model: &str) -> Result<&str, ModelApiError> {
     let trimmed = model.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')

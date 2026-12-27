@@ -134,7 +134,7 @@ async fn hangup_or_replacement_during_turn_preparation_does_not_enqueue() {
     for change in ["hangup", "replace", "pid"] {
         let (state, call, _, guard_registry) = fixture().await;
         let mut events = call.events_tx.subscribe();
-        let guard = call.run_permission_mode.lock().await;
+        let guard = call.execution.lock().await;
         let mut input = Box::pin(say(&state, &call, "delayed", "inspect geometry"));
         // Poll only until the final transcript has passed the first pin check.
         tokio::select! {

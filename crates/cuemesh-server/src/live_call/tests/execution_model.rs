@@ -1,0 +1,909 @@
+//! Exercise real Live Call HTTP handlers, admission, execution and runtime
+//! receipts. The external speech and HTTP model providers are local fixtures.
+use super::dcc_target::{request, Transcripts};
+use super::*;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+const CALLS: &str = "/api/v1/live/sessions";
+const LIMIT: Duration = Duration::from_secs(10);
+
+async fn open(state: &AppState) -> (String, Arc<ActiveCall>) {
+    let (status, initial) = request(
+        state,
+        "POST",
+        CALLS,
+        json!({"sdp":"v=0\r\n","voice":"coral","voiceModel":"speech-model"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["modelRevision"], 0);
+    let id = initial["callId"].as_str().unwrap();
+    let call = state.live_calls.calls.lock().await[id].clone();
+    (format!("{CALLS}/{id}"), call)
+}
+
+async fn next_event(events: &mut broadcast::Receiver<LiveEvent>, name: &str) -> Value {
+    timeout(LIMIT, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.event == name {
+                return event.data;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {name}"))
+}
+
+async fn say(state: &AppState, path: &str, id: &str, text: &str) -> Value {
+    let (status, data) = request(
+        state,
+        "POST",
+        &format!("{path}/utterances"),
+        json!({"text":text,"utteranceId":id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{data}");
+    data
+}
+
+async fn claim(state: &AppState, run: &Value) -> TaskRecord {
+    let task = state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(60), &state.instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.id, run["runId"]);
+    assert_eq!(
+        task.context.as_ref().unwrap()["attrs"]["model_revision"],
+        run["modelRevision"]
+    );
+    task
+}
+
+async fn fixture_state(
+    dir: &std::path::Path,
+    backend: Arc<dyn LiveCallBackend>,
+    manifest: &str,
+) -> AppState {
+    std::fs::write(dir.join("team.cuemesh.yaml"), manifest).unwrap();
+    let directory = Directory::new(ManifestSet::load(dir).unwrap());
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+    let mut state = AppState::new(directory, store, "local", "127.0.0.1:0", None).unwrap();
+    Arc::get_mut(&mut state.scope).unwrap().live_calls = LiveCallRegistry::with_backend(backend);
+    state
+}
+
+struct Provider {
+    requests: mpsc::UnboundedReceiver<(Value, oneshot::Sender<Value>)>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+impl Provider {
+    async fn start(backend: Arc<dyn LiveCallBackend>) -> (Self, AppState) {
+        let (tx, requests) = mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    let (reply, rx) = oneshot::channel();
+                    tx.send((body, reply)).unwrap();
+                    Json(rx.await.unwrap())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider = Self { requests, worker };
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture_state(
+            dir.path(),
+            backend,
+            &format!(
+                r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{ name: local }}
+agents:
+  - id: local-model
+    type: model-api
+    name: Local
+    model: alpha
+    entrypoints:
+      model:
+        protocol: chat
+        base_url: http://{addr}/v1
+        allow_private_base_url: true
+        models: [alpha, beta, gamma-2]
+        stream: false
+    capabilities:
+      sessions: supported
+"#
+            ),
+        )
+        .await;
+        (provider, state)
+    }
+
+    async fn receive(&mut self) -> (Value, oneshot::Sender<Value>) {
+        timeout(LIMIT, self.requests.recv())
+            .await
+            .expect("no provider request")
+            .unwrap()
+    }
+
+    fn reply(tx: oneshot::Sender<Value>, model: Option<&str>, text: &str) {
+        tx.send(json!({
+            "model": model, "choices":[{"message":{"role":"assistant","content":text}}],
+            "usage":{"prompt_tokens":12,"completion_tokens":4}
+        }))
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_codex_checks_catalog_and_thread_without_changing_saved_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("peer.cjs");
+    let capture = dir.path().join("requests.jsonl");
+    std::fs::write(&script, r#"
+const fs = require("node:fs");
+const send = message => console.log(JSON.stringify(message));
+require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+    const {method, id, params} = JSON.parse(line);
+    const result = body => send({id, result:body});
+    const effort = params?.effort ?? params?.config?.model_reasoning_effort;
+    fs.appendFileSync(process.argv[2], JSON.stringify({method, model:params?.model, effort}) + "\n");
+    if (method === "initialize") result({userAgent:"local-fixture"});
+    if (method === "model/list") {
+        result({data:["alpha","beta","wrong","hidden"].map(model => ({
+            model, displayName:model, isDefault:model === "alpha", hidden:model === "hidden",
+            defaultReasoningEffort:"medium",
+            supportedReasoningEfforts:model === "wrong" ? [] : [{reasoningEffort:"medium"}]
+        })), nextCursor:null});
+    }
+    if (method === "thread/start") {
+        result({thread:{id:"t"}, model:params.model === "wrong" ? "alpha" : params.model,
+            reasoningEffort:params.config?.model_reasoning_effort,
+            sandbox:params.sandbox, approvalPolicy:params.approvalPolicy});
+    }
+    if (method === "turn/start") {
+        result({turn:{id:"r"}});
+        send({method:"item/agentMessage/delta", params:{threadId:"t",turnId:"r",delta:"done"}});
+        send({method:"turn/completed", params:{threadId:"t",turn:{id:"r",status:"completed"}}});
+    }
+});
+"#).unwrap();
+    let state = fixture_state(
+        dir.path(),
+        StubBackend::ok("v=0\r\n").0,
+        &format!(
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{name: local}}
+agents:
+  - id: fixture-codex
+    type: generic
+    model: alpha
+    entrypoints:
+      acp:
+        command: ["node", {script:?}, {capture:?}]
+        automation_tools: false
+        protocol: codex-app-server
+"#,
+        ),
+    )
+    .await;
+    let (path, call) = open(&state).await;
+    let mut events = call.events_tx.subscribe();
+    let saved_key = format!("session:{}:codex", call.session_id);
+    let saved = json!({"selection":{"model":"alpha","effort":"medium"}});
+    state
+        .store
+        .merge_settings(&saved_key, 0, saved.clone())
+        .await
+        .unwrap();
+
+    for (model, effort, expected) in [
+        ("hidden", "medium", "unsupported_model"),
+        ("beta", "ultra", "unsupported_effort"),
+    ] {
+        let (status, error) = request(
+            &state,
+            "PATCH",
+            &path,
+            json!({"model":model, "effort":effort}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+        assert_eq!(error["code"], expected);
+        assert_eq!(error["model"], "alpha");
+        assert_eq!(error["modelRevision"], 0);
+    }
+    for model in ["beta", "wrong"] {
+        let (status, patch) = request(&state, "PATCH", &path, json!({"model":model})).await;
+        assert_eq!(status, StatusCode::OK, "{patch}");
+        let turn = say(&state, &path, model, &format!("do work on {model}")).await;
+        let task = claim(&state, &turn).await;
+        // A native turn includes CLI startup and disposal of the previous
+        // process, in addition to the HTTP fixture's in-process work.
+        if timeout(
+            Duration::from_secs(45),
+            conversations::execute_task(&state, task),
+        )
+        .await
+        .is_err()
+        {
+            let methods = std::fs::read_to_string(&capture).unwrap_or_default();
+            let phases = state
+                .store
+                .list_events(&call.session_id, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|ev| ev.event_type)
+                .collect::<Vec<_>>();
+            panic!("native {model} turn stalled at {phases:?} after {methods}");
+        }
+        let task = state
+            .store
+            .get_task(turn["runId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        if model == "beta" {
+            assert_eq!(task.status, "completed", "{:?}", task.last_error);
+            let receipt = next_event(&mut events, "live.run.model").await;
+            assert_eq!(receipt["reportedModel"], "beta");
+            assert_eq!(receipt["status"], "verified");
+        } else {
+            assert_eq!(task.status, "failed", "{:?}", task.last_error);
+            assert!(task
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("did not confirm"));
+            let receipt = next_event(&mut events, "live.run.model").await;
+            assert_eq!(receipt["status"], "rejected");
+            assert_eq!(receipt["reportedModel"], "alpha");
+            assert_eq!(receipt["model"], "wrong");
+        }
+    }
+    state.live_calls.stop_all().await;
+    state.codex_warm.close_all().await;
+    let calls: Vec<Value> = std::fs::read_to_string(capture)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        calls.iter().filter(|m| m["method"] == "model/list").count(),
+        1
+    );
+    let starts = calls
+        .iter()
+        .filter(|m| m["method"] == "thread/start")
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["effort"], "medium");
+    assert!(
+        starts[1].get("effort").is_none(),
+        "stale session effort leaked into the turn"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|m| m["method"] == "turn/start")
+            .collect::<Vec<_>>(),
+        vec![&json!({"method":"turn/start", "model":"beta", "effort":"medium"})]
+    );
+    assert_eq!(state.store.settings(&saved_key).await.unwrap().1, saved);
+}
+
+#[tokio::test]
+async fn a_switch_during_execution_pins_both_turns_and_preserves_history_and_audio() {
+    let (inner, spoken, stopped) = StubBackend::ok("v=0\r\n");
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (mut provider, state) = Provider::start(Arc::new(Transcripts {
+        inner,
+        input: Mutex::new(Some(rx)),
+    }))
+    .await;
+    let (path, call) = open(&state).await;
+    let (other_path, other) = open(&state).await;
+    let mut events = call.events_tx.subscribe();
+    let first = say(&state, &path, "one", "Remember the amber cube").await;
+    assert_eq!(first["model"], "alpha");
+    assert_eq!(first["modelRevision"], 0);
+
+    let task = claim(&state, &first).await;
+    let first_run = conversations::execute_task(&state, task);
+    tokio::pin!(first_run);
+    // Wait until the shipping model adapter actually sends the first HTTP
+    // request. Hold its response until both the switch and queueing finish.
+    let (wire, reply) = tokio::select! {
+        _ = &mut first_run => panic!("run finished before reaching the model"),
+        request = provider.receive() => request,
+    };
+    assert_eq!(wire["model"], "alpha");
+    let (status, patch) = request(
+        &state,
+        "PATCH",
+        &path,
+        json!({"model":"beta","expectedModelRevision":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patch}");
+    assert_eq!(patch["model"], "beta");
+    assert_eq!(patch["modelRevision"], 1);
+    assert_eq!(
+        next_event(&mut events, "live.options.updated").await["source"],
+        "client"
+    );
+
+    let second = say(&state, &path, "two", "What color was it?").await;
+    assert_eq!(second["model"], "beta");
+    assert_eq!(second["modelRevision"], 1);
+    // A later provider transcript must not rewrite either accepted task.
+    tx.send("请把执行模型切换到 Gamma 2。".into()).unwrap();
+    let selected = next_event(&mut events, "live.options.updated").await;
+    assert_eq!(selected["source"], "voice");
+    assert_eq!(selected["model"], "gamma-2");
+    assert_eq!(selected["modelRevision"], 2);
+    assert_eq!(state.store.list_tasks().await.unwrap().len(), 2);
+    Provider::reply(reply, Some("alpha"), "I remember the amber cube.");
+    timeout(LIMIT, first_run).await.unwrap();
+    let receipt = next_event(&mut events, "live.run.model").await;
+    assert_eq!(receipt["runId"], first["runId"]);
+    assert_eq!(receipt["modelRevision"], 0);
+    assert_eq!(receipt["reportedModel"], "alpha");
+    assert_eq!(receipt["status"], "verified");
+
+    let third = say(&state, &path, "three", "Describe the cube again").await;
+    for (turn, model, revision) in [(&second, "beta", 1), (&third, "gamma-2", 2)] {
+        let task = claim(&state, turn).await;
+        assert_eq!(task.session_id.as_deref(), Some(call.session_id.as_str()));
+        let run = conversations::execute_task(&state, task);
+        let verify = async {
+            let (wire, reply) = provider.receive().await;
+            assert_eq!(wire["model"], model);
+            let messages = wire["messages"].as_array().unwrap();
+            assert!(messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "Remember the amber cube"));
+            assert!(messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "I remember the amber cube."));
+            assert!(!wire.to_string().contains("切换到"));
+            Provider::reply(reply, Some(model), "Amber.");
+        };
+        timeout(LIMIT, async {
+            tokio::join!(run, verify);
+        })
+        .await
+        .unwrap();
+        let receipt = next_event(&mut events, "live.run.model").await;
+        assert_eq!(receipt["runId"], turn["runId"]);
+        assert_eq!(receipt["modelRevision"], revision);
+        assert_eq!(receipt["reportedModel"], model);
+        assert_eq!(receipt["status"], "verified");
+        assert_eq!(
+            state
+                .store
+                .get_task(turn["runId"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+    }
+    // Roll the model change out of both replay windows.
+    for _ in 0..260 {
+        call.emit("live.transcript.delta", json!({"delta":"x"}))
+            .await;
+    }
+    let (_, recovered) = request(&state, "GET", &path, json!({})).await;
+    assert_eq!(recovered["model"], "gamma-2");
+    assert_eq!(recovered["modelRevision"], 2);
+    assert_eq!(recovered["lastModelReceipt"]["runId"], third["runId"]);
+    assert_eq!(recovered["lastModelReceipt"]["status"], "verified");
+    assert_eq!(recovered["voice"], "coral");
+    assert_eq!(recovered["voiceModel"], "speech-model");
+    assert_eq!(recovered["sessionId"], call.session_id);
+    assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(spoken.lock().await.iter().any(|s| s.contains("gamma-2")));
+    assert_eq!(
+        say(&state, &path, "two", "What color was it?").await,
+        second
+    );
+    let (_, untouched) = request(&state, "GET", &other_path, json!({})).await;
+    assert_eq!(untouched["model"], "alpha");
+    assert_eq!(untouched["modelRevision"], 0);
+    assert_ne!(other.session_id, call.session_id);
+    assert_eq!(
+        load_live_config(&state).await.unwrap(),
+        LiveConfig::default()
+    );
+    assert_eq!(
+        resolve_agent_default_model(&state, &call.agent_id)
+            .await
+            .as_deref(),
+        Some("alpha")
+    );
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn invalid_requests_do_not_fall_back_or_mutate_any_options() {
+    let (backend, spoken, _) = StubBackend::ok("v=0\r\n");
+    let (_provider, state) = Provider::start(backend).await;
+    let (path, call) = open(&state).await;
+    let mut events = call.events_tx.subscribe();
+    let (status, data) = request(
+        &state,
+        "PATCH",
+        &path,
+        json!({"model":"beta","effort":"medium","permissionMode":"read-only"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    for (invalid, expected) in [
+        (json!(""), "invalid_model"),
+        (Value::Null, "invalid_model"),
+        (json!(42), "invalid_model"),
+        (json!("x".repeat(129)), "invalid_model"),
+        (json!("alpha\n"), "invalid_model"),
+        (json!("not-advertised"), "unsupported_model"),
+        (json!("Beta"), "unsupported_model"),
+    ] {
+        let (status, err) = request(
+            &state,
+            "PATCH",
+            &path,
+            json!({
+                "model":invalid,"effort":"high","permissionMode":"auto"
+            }),
+        )
+        .await;
+        assert!(status.is_client_error(), "{err}");
+        assert_eq!(err["code"], expected);
+        assert!(err["error"].as_str().unwrap().len() > 12);
+        assert_eq!(err["model"], "beta");
+        assert_eq!(err["modelRevision"], 1);
+    }
+    let utterances = format!("{path}/utterances");
+    for input in [
+        json!({"text":"switch model to unknown","utteranceId":"bad-command"}),
+        json!({"text":"inspect it","model":"not-allowed","utteranceId":"bad-inline"}),
+        json!({"text":"switch model to alpha","model":"beta","utteranceId":"conflict"}),
+    ] {
+        let (status, err) = request(&state, "POST", &utterances, input).await;
+        assert!(status.is_client_error(), "{err}");
+        assert_eq!(err["model"], "beta");
+        assert_eq!(err["modelRevision"], 1);
+    }
+    let (_, current) = request(&state, "GET", &path, json!({})).await;
+    assert_eq!(current["effort"], "medium");
+    assert_eq!(current["permissionMode"], "read-only");
+    assert_eq!(current["model"], "beta");
+    assert_eq!(current["modelRevision"], 1);
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    assert!(spoken
+        .lock()
+        .await
+        .iter()
+        .any(|s| s.contains("failed") && s.contains("beta")));
+    let mut updated = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.event == "live.options.updated" {
+            updated += 1;
+        }
+    }
+    assert_eq!(updated, 1);
+    // Failed requests release their reservation, so the user can correct the selection.
+    let (status, admitted) = request(
+        &state,
+        "POST",
+        &utterances,
+        json!({
+            "text":"inspect it","model":"alpha","utteranceId":"bad-inline","expectedModelRevision":1
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(admitted["model"], "alpha");
+    assert_eq!(admitted["modelRevision"], 2);
+    assert_eq!(
+        next_event(&mut events, "live.options.updated").await["source"],
+        "utterance"
+    );
+    assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn voice_controls_are_final_only_idempotent_and_independent_of_approval() {
+    let (backend, _, _) = StubBackend::ok("v=0\r\n");
+    let state = test_state(backend).await;
+    let (path, call) = open(&state).await;
+    let _pending = state
+        .pending_run_approvals
+        .register_test_approval_for_call("pending", "approval", Some(&call.session_id), None)
+        .await;
+    let text = "Please switch the execution model to GPT 5.4!";
+    let (_, partial) = request(
+        &state,
+        "POST",
+        &format!("{path}/utterances"),
+        json!({
+            "utteranceId":"model-one","text":text,"final":false
+        }),
+    )
+    .await;
+    assert_eq!(partial["buffered"], true);
+    assert_eq!(call.execution.lock().await.revision, 0);
+    let receipt = say(&state, &path, "model-one", text).await;
+    assert_eq!(receipt["control"], "model");
+    assert!(receipt.get("runId").is_none());
+    assert_eq!(receipt["model"], "gpt-5.4");
+    assert_eq!(receipt["modelRevision"], 1);
+    let (_, repeated) = request(&state, "PATCH", &path, json!({"model":"gpt-5.4"})).await;
+    assert_eq!(repeated["modelRevision"], 1);
+    let (_, reset) = request(&state, "PATCH", &path, json!({"model":"default"})).await;
+    assert_eq!(reset["model"], "gpt-5");
+    assert_eq!(reset["modelRevision"], 2);
+    assert_eq!(say(&state, &path, "model-one", text).await, receipt);
+    let (status, err) = request(
+        &state,
+        "PATCH",
+        &path,
+        json!({
+            "model":"gpt-5.4","expectedModelRevision":1
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "model_revision_conflict");
+    assert_eq!(err["model"], "gpt-5");
+    assert_eq!(err["modelRevision"], 2);
+    let fresh = say(&state, &path, "model-again", text).await;
+    assert_eq!(fresh["model"], "gpt-5.4");
+    assert_eq!(fresh["modelRevision"], 3);
+    assert_eq!(say(&state, &path, "echo", text).await, fresh);
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    assert_eq!(
+        state
+            .pending_run_approvals
+            .peek_for_call(&call.session_id, None)
+            .await
+            .unwrap()
+            .approval_id,
+        "approval"
+    );
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn only_owners_may_change_the_model_on_any_route() {
+    let (inner, _, _) = StubBackend::ok("v=0\r\n");
+    let (tx, rx) = mpsc::unbounded_channel();
+    let state = test_state(Arc::new(Transcripts {
+        inner,
+        input: Mutex::new(Some(rx)),
+    }))
+    .await;
+    let mut viewer = cuemesh_core::platform::Principal::local_owner();
+    viewer.roles.clear();
+    let scope = || accounts::ScopedState(state.clone());
+    let principal = || axum::Extension(viewer.clone());
+    let input = serde_json::from_value(json!({"sdp":"v=0\r\n"})).unwrap();
+    let Json(body) = create_session(scope(), principal(), Json(input))
+        .await
+        .unwrap();
+    let id = body["callId"].as_str().unwrap();
+    let call = state.live_calls.calls.lock().await[id].clone();
+    let mut events = call.events_tx.subscribe();
+    let patch = Json(serde_json::from_value(json!({"model":"gpt-5.4"})).unwrap());
+    let error = patch_session(scope(), principal(), Path(id.to_owned()), patch)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error.payload()["model"], "gpt-5");
+    assert_eq!(error.payload()["modelRevision"], 0);
+    for value in [
+        json!({"text":"switch model to gpt-5.4","utteranceId":"voice"}),
+        json!({"text":"read the mesh","model":"gpt-5.4","utteranceId":"inline"}),
+    ] {
+        let error = post_utterance(
+            scope(),
+            principal(),
+            Path(id.to_owned()),
+            Json(serde_json::from_value(value).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "forbidden");
+        assert_eq!(error.payload()["model"], "gpt-5");
+        assert_eq!(error.payload()["modelRevision"], 0);
+    }
+    while events.try_recv().is_ok() {}
+    tx.send("切换模型到 gpt-5.4".into()).unwrap();
+    let server_error = next_event(&mut events, "live.options.rejected").await;
+    assert_eq!(server_error["code"], "forbidden");
+    assert!(server_error["utteranceId"]
+        .as_str()
+        .unwrap()
+        .starts_with("srv_"));
+    assert_eq!(server_error["model"], "gpt-5");
+    assert_eq!(server_error["modelRevision"], 0);
+    assert_eq!(call.execution.lock().await.revision, 0);
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_missing_or_different_runtime_receipt_never_confirms_the_requested_model() {
+    let (mut provider, state) = Provider::start(StubBackend::ok("v=0\r\n").0).await;
+    let (path, call) = open(&state).await;
+    let mut events = call.events_tx.subscribe();
+    let update = say(&state, &path, "select", "switch model to beta").await;
+    assert_eq!(update["modelRevision"], 1);
+    for (actual, status) in [(Some("alpha"), "mismatch"), (None, "unverified")] {
+        let turn = say(&state, &path, status, &format!("Test {status}")).await;
+        let task = claim(&state, &turn).await;
+        let run = conversations::execute_task(&state, task);
+        let verify = async {
+            let (wire, reply) = provider.receive().await;
+            assert_eq!(wire["model"], "beta");
+            Provider::reply(reply, actual, "Provider reply.");
+        };
+        timeout(LIMIT, async {
+            tokio::join!(run, verify);
+        })
+        .await
+        .unwrap();
+        let receipt = next_event(&mut events, "live.run.model").await;
+        assert_eq!(receipt["status"], status);
+        assert_eq!(receipt["model"], "beta");
+        assert_eq!(receipt["reportedModel"], json!(actual));
+        assert_eq!(receipt["modelRevision"], 1);
+        assert_eq!(receipt["runId"], turn["runId"]);
+    }
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn concurrent_client_requests_are_fenced_and_replay_the_winning_revision() {
+    let state = test_state(StubBackend::ok("v=0\r\n").0).await;
+    let (path, call) = open(&state).await;
+    let patch = |model: &'static str| {
+        request(
+            &state,
+            "PATCH",
+            &path,
+            json!({
+                "model":model,"expectedModelRevision":0
+            }),
+        )
+    };
+    let (a, b) = tokio::join!(patch("gpt-5.4"), patch("provider-a/reasoning-1"));
+    let (winner, stale) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    assert_eq!(winner.1["model"], stale.1["model"]);
+    assert_eq!(stale.1["modelRevision"], 1);
+    let (_, list) = request(&state, "GET", CALLS, json!({})).await;
+    assert_eq!(list["sessions"][0]["model"], winner.1["model"]);
+    assert_eq!(list["sessions"][0]["modelRevision"], 1);
+
+    let response = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("{path}/events?after=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        request(&state, "DELETE", &path, json!({})).await.0,
+        StatusCode::OK
+    );
+    let data = timeout(LIMIT, axum::body::to_bytes(response.into_body(), 65536))
+        .await
+        .unwrap()
+        .unwrap();
+    let sse = std::str::from_utf8(&data).unwrap();
+    let updates = sse
+        .lines()
+        .filter(|l| l.starts_with("event: live.options.updated"))
+        .count();
+    assert_eq!(updates, 1, "{sse}");
+    let event: Value =
+        serde_json::from_str(sse.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+    assert_eq!(event["callId"], call.call_id);
+    assert_eq!(event["model"], winner.1["model"]);
+    assert_eq!(event["modelRevision"], 1);
+
+    // Starting a new call on the same conversation resets only the live selection.
+    let (_, reopened) = request(
+        &state,
+        "POST",
+        CALLS,
+        json!({
+            "sessionId":call.session_id,"sdp":"v=0\r\n"
+        }),
+    )
+    .await;
+    assert_ne!(reopened["callId"], call.call_id);
+    assert_eq!(reopened["sessionId"], call.session_id);
+    assert_eq!(reopened["model"], "gpt-5");
+    assert_eq!(reopened["modelRevision"], 0);
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn session_only_agents_reject_overrides_and_keep_the_live_session_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _, stopped) = StubBackend::ok("v=0\r\n");
+    let state = fixture_state(
+        dir.path(),
+        backend,
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: local}
+agents:
+  - id: managed
+    type: generic
+    entrypoints:
+      acp:
+        command: [echo]
+"#,
+    )
+    .await;
+    let (path, call) = open(&state).await;
+    for (method, route, input) in [
+        ("PATCH", path.clone(), json!({"model":"other"})),
+        (
+            "POST",
+            format!("{path}/utterances"),
+            json!({"utteranceId":"switch","text":"switch model to other"}),
+        ),
+        (
+            "POST",
+            CALLS.into(),
+            json!({"sdp":"v=0\r\n","sessionId":call.session_id,"replaceExisting":true,"model":"other"}),
+        ),
+    ] {
+        let (status, err) = request(&state, method, &route, input).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(err["code"], "unsupported_model");
+        assert!(err["model"].is_null());
+        assert_eq!(err["modelRevision"], 0);
+    }
+    assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let reply = say(&state, &path, "regular", "inspect the scene").await;
+    assert!(reply["runId"].is_string());
+    assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn failed_admission_and_revocation_leave_the_call_at_its_previous_revision() {
+    let state = test_state(StubBackend::ok("v=0\r\n").0).await;
+    let (path, call) = open(&state).await;
+
+    // This model is valid, but the prompt fails the ordinary admission gate.
+    let (status, _) = request(
+        &state,
+        "POST",
+        &format!("{path}/utterances"),
+        json!({
+            "text":"x".repeat(256 * 1024 + 1), "utteranceId":"oversize", "model":"gpt-5.4",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, grant) = request(
+        &state,
+        "POST",
+        &format!("/api/v1/sessions/{}/policy/revoke", call.session_id),
+        json!({"expected_revision":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+
+    for (method, url, payload) in [
+        ("PATCH", path.clone(), json!({"model":"gpt-5.4"})),
+        (
+            "POST",
+            format!("{path}/utterances"),
+            json!({"utteranceId":"switch", "text":"change model to gpt-5.4"}),
+        ),
+    ] {
+        let (status, err) = request(&state, method, &url, payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+        assert_eq!(err["code"], "forbidden");
+        assert_eq!(err["model"], "gpt-5");
+        assert_eq!(err["modelRevision"], 0);
+    }
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    assert!(!call
+        .history
+        .lock()
+        .await
+        .1
+        .iter()
+        .any(|ev| ev.event == "live.options.updated"));
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn an_existing_codex_selection_is_visible_without_an_agent_default() {
+    let state = test_state(StubBackend::ok("v=0\r\n").0).await;
+    let session = open_session_for_agent(&state, "voxy").await.unwrap();
+    state
+        .store
+        .merge_settings("agent:voxy", 0, json!({"model":""}))
+        .await
+        .unwrap();
+    let key = format!("session:{}:codex", session.id);
+    let saved = json!({"selection":{"model":"gpt-5.4","effort":"medium"}});
+    state
+        .store
+        .merge_settings(&key, 0, saved.clone())
+        .await
+        .unwrap();
+    let (status, created) = request(
+        &state,
+        "POST",
+        CALLS,
+        json!({
+            "sdp":"v=0\r\n", "sessionId":session.id
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["model"], "gpt-5.4");
+    assert_eq!(created["modelRevision"], 0);
+    let path = format!("{CALLS}/{}", created["callId"].as_str().unwrap());
+    let (status, changed) = request(&state, "PATCH", &path, json!({"model":"gpt-5"})).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["modelRevision"], 1);
+    state.live_calls.stop_all().await;
+    assert_eq!(state.store.settings(&key).await.unwrap().1, saved);
+}
+
+#[test]
+fn voice_commands_do_not_match_negation_or_ordinary_scene_tasks() {
+    for text in [
+        "Do not switch model to beta",
+        "How can I switch model to beta?",
+        "Switch the camera to 24mm",
+        "Tell me about this 3D model",
+        "不要切换模型到 beta",
+        "解释一下切换模型到 beta 的意思",
+        "把模型移动到原点",
+    ] {
+        assert_eq!(execution::voice_model(text), None, "{text}");
+    }
+}

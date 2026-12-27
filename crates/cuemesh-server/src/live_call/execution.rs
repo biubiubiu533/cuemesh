@@ -1,0 +1,662 @@
+//! One selection per live call. Only the immutable turn options reach the scheduler.
+//! In particular, never write the agent profile or the managed ACP session picker.
+use super::*;
+use cuemesh_core::platform::Principal;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Changes {
+    #[serde(default, deserialize_with = "model_field")]
+    pub model: Option<String>,
+    pub expected_model_revision: Option<u64>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+}
+
+// Missing means keep the current selection. An explicit null or non-string is
+// invalid and must go through the same error path as an empty model ID.
+fn model_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Some(
+        Value::deserialize(deserializer)?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    ))
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.expected_model_revision.is_none()
+            && self.effort.is_none()
+            && self.permission_mode.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Execution {
+    pub model: Option<String>,
+    pub revision: u64,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub last_model_receipt: Option<Value>,
+    per_turn: bool,
+    implicit_effort: Option<String>,
+}
+
+impl Execution {
+    pub async fn initial(
+        state: &AppState,
+        session: &SessionRecord,
+        principal: &Principal,
+        req: &CreateLiveSessionRequest,
+        config: &LiveConfig,
+    ) -> Result<Self, LiveCallError> {
+        let directory = custom_agents::for_agent(state, &session.agent_id).await?;
+        let agent = directory.agent(&session.agent_id)?;
+        // A session-only switch would mutate the conversation after hang-up.
+        let per_turn = model_api::is_model_api_agent(agent)
+            || agent
+                .entrypoints
+                .get("acp")
+                .is_some_and(|entry| codex_app_server::matches(entry) || is_claude_cli(entry));
+        let mut initial = Self {
+            model: if per_turn {
+                default_model(state, &session.agent_id).await
+            } else {
+                None
+            },
+            revision: 0,
+            effort: normalize_optional_effort(req.effort.as_deref())
+                .or_else(|| normalize_optional_effort(config.execution_effort.as_deref())),
+            permission_mode: normalize_optional_permission_mode(req.permission_mode.as_deref()),
+            last_model_receipt: None,
+            per_turn,
+            implicit_effort: per_turn.then(|| "low".into()),
+        };
+        if initial.model.is_none()
+            && agent
+                .entrypoints
+                .get("acp")
+                .is_some_and(codex_app_server::matches)
+        {
+            let (_, saved) = codex_app_server::selection(state, &session.id).await?;
+            initial.model =
+                saved.and_then(|selection| normalize_optional_model(Some(&selection.model)));
+        }
+        if let Some(raw) = req.model.as_deref().or(config.execution_model.as_deref()) {
+            if req.model.is_some() {
+                initial.authorize(principal)?;
+                initial.check_grant(state, &session.id).await?;
+            }
+            let (model, implicit_effort) = initial
+                .resolve(
+                    state,
+                    &session.agent_id,
+                    raw,
+                    initial.effort.as_deref(),
+                    false,
+                )
+                .await?;
+            initial.model = Some(model);
+            initial.implicit_effort = implicit_effort;
+        }
+        Ok(initial)
+    }
+
+    fn error(
+        &self,
+        status: StatusCode,
+        code: &'static str,
+        message: &'static str,
+    ) -> LiveCallError {
+        LiveCallError::ModelSelection {
+            status,
+            code,
+            message,
+            model: self.model.clone(),
+            revision: self.revision,
+        }
+    }
+
+    fn unsupported(&self) -> LiveCallError {
+        self.error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_model",
+            "Choose a model supported by this agent's run options or Codex model catalog. Session-only runtimes cannot switch models for one call.",
+        )
+    }
+
+    fn authorize(&self, principal: &Principal) -> Result<(), LiveCallError> {
+        accounts::require_owner(principal).map_err(|_| {
+            self.error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Ask the owner to change the execution model for this call.",
+            )
+        })
+    }
+
+    async fn check_grant(&self, state: &AppState, session_id: &str) -> Result<(), LiveCallError> {
+        match runtime_policy::ensure_session_not_revoked(
+            state.store.as_ref(), session_id, &state.scope.account_id,
+        ).await {
+            Ok(_) => Ok(()),
+            Err(ServerError::Forbidden | ServerError::Unauthorized | ServerError::Conflict(_)) => Err(self.error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Confirm the session's execution policy before changing its model.",
+            )),
+            Err(_) => Err(self.error(StatusCode::SERVICE_UNAVAILABLE, "policy_unavailable",
+                "Could not verify this session's execution policy. Retry when the service is available.")),
+        }
+    }
+
+    fn stale(&self) -> LiveCallError {
+        self.error(
+            StatusCode::CONFLICT,
+            "model_revision_conflict",
+            "The call options changed. Refresh this call and retry with the current modelRevision.",
+        )
+    }
+
+    async fn resolve(
+        &self,
+        state: &AppState,
+        agent_id: &str,
+        raw: &str,
+        effort: Option<&str>,
+        spoken: bool,
+    ) -> Result<(String, Option<String>), LiveCallError> {
+        let requested = raw.trim();
+        if requested.is_empty() || requested.len() > 128 || raw.chars().any(char::is_control) {
+            return Err(self.error(
+                StatusCode::BAD_REQUEST,
+                "invalid_model",
+                "Supply one model ID of 1 to 128 bytes, or 'default' to restore the agent model.",
+            ));
+        }
+        if !self.per_turn {
+            return Err(self.unsupported());
+        }
+        let reset =
+            requested.eq_ignore_ascii_case("default") || requested.eq_ignore_ascii_case("auto");
+        let requested = if reset {
+            default_model(state, agent_id)
+                .await
+                .ok_or_else(|| self.unsupported())?
+        } else {
+            requested.to_owned()
+        };
+        let directory = custom_agents::for_agent(state, agent_id).await?;
+        let agent = directory.agent(agent_id)?;
+        let entry = agent.entrypoints.get("acp");
+        let mut implicit_effort = Some("low".to_owned());
+        let model = if let Some(codex) =
+            entry.filter(|e| codex_app_server::matches(e) && !e.extra.contains_key("models"))
+        {
+            let models = state.codex_catalogs.models(codex).await.map_err(|_| {
+                self.error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "model_catalog_unavailable",
+                    "Refresh the Codex model catalog and retry when it is available.",
+                )
+            })?;
+            let model = match_model(&requested, spoken, models.iter().map(|m| m.model.as_str()))
+                .ok_or_else(|| self.unsupported())?;
+            let choice = models
+                .iter()
+                .find(|m| m.model == model)
+                .ok_or_else(|| self.unsupported())?;
+            if effort.is_some_and(|level| !choice.supports(level)) {
+                return Err(self.error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unsupported_effort",
+                    "Choose a reasoning effort advertised for this model.",
+                ));
+            }
+            // Do not inject the usual live-call low effort on a model that
+            // advertises only other levels (or no reasoning control at all).
+            if !choice.supports("low") {
+                implicit_effort = choice.default_effort();
+            }
+            model
+        } else {
+            let catalog = run_options::catalog_in_team(directory.team(), agent);
+            match_model(
+                &requested,
+                spoken,
+                catalog["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .ok_or_else(|| self.unsupported())?
+        };
+        let options = run_options::RunOptions {
+            model: Some(model.clone()),
+            effort: effort
+                .map(str::to_owned)
+                .or_else(|| implicit_effort.clone()),
+            ..Default::default()
+        };
+        if model_api::is_model_api_agent(agent) {
+            let resolved = directory
+                .team()
+                .resolve_model_api(agent)
+                .map_err(|_| self.unsupported())?;
+            if resolved.protocol == cuemesh_manifest::ModelApiProtocol::Gemini
+                && model_api::validate_gemini_model_path(&model).is_err()
+            {
+                return Err(self.unsupported());
+            }
+            options
+                .encode_for_model_api(&resolved, &[])
+                .map_err(|_| self.unsupported())?;
+            if !model_api::is_available(directory.team(), agent, &state.scope) {
+                return Err(self.error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "model_unavailable",
+                    "Configure the model provider for this account and try again.",
+                ));
+            }
+        } else {
+            options
+                .encode_with_skills(entry.ok_or_else(|| self.unsupported())?, &[])
+                .map_err(|_| self.unsupported())?;
+        }
+        Ok((model, implicit_effort))
+    }
+
+    pub fn run_options(&self, default_permission: &str) -> run_options::RunOptions {
+        run_options::RunOptions {
+            model: self.model.clone(),
+            effort: if self.per_turn {
+                self.effort.clone().or_else(|| self.implicit_effort.clone())
+            } else {
+                None
+            },
+            permission_mode: Some(
+                self.permission_mode
+                    .clone()
+                    .unwrap_or_else(|| default_permission.to_owned()),
+            ),
+            ..Default::default()
+        }
+    }
+
+    pub fn payload(&self, call: &ActiveCall) -> Value {
+        json!({
+            "callId": call.call_id,
+            "sessionId": call.session_id,
+            "agentId": call.agent_id,
+            "provider": call.provider,
+            "model": self.model,
+            "modelRevision": self.revision,
+            "effort": self.effort,
+            "permissionMode": self.permission_mode,
+        })
+    }
+}
+
+async fn default_model(state: &AppState, agent_id: &str) -> Option<String> {
+    if let Some(model) = resolve_agent_default_model(state, agent_id).await {
+        return Some(model);
+    }
+    let directory = custom_agents::for_agent(state, agent_id).await.ok()?;
+    let agent = directory.agent(agent_id).ok()?;
+    let resolved = directory.team().resolve_model_api(agent).ok()?;
+    resolved
+        .model
+        .or_else(|| resolved.allowed_models.first().cloned())
+}
+
+// Spoken punctuation and spacing are accepted only for a unique match in the
+// advertised catalog. Client IDs must match exactly.
+fn match_model<'a>(
+    requested: &str,
+    spoken: bool,
+    models: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let key = |s: &str| {
+        s.chars()
+            .filter(|c| !matches!(c, ' ' | '-'))
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let spoken_key = spoken.then(|| key(requested));
+    let mut candidate = None;
+    let mut ambiguous = false;
+    for model in models {
+        if model == requested {
+            return Some(model.to_owned());
+        }
+        if spoken_key.as_ref().is_some_and(|q| *q == key(model)) {
+            if candidate.is_some_and(|last| last != model) {
+                ambiguous = true;
+            }
+            candidate = Some(model);
+        }
+    }
+    candidate.filter(|_| !ambiguous).map(str::to_owned)
+}
+
+/// Serializes changes with the relatively short preparation of a turn, never
+/// its execution. Dropping a staged change on any error leaves the call intact.
+pub(super) struct Update<'a> {
+    pub current: tokio::sync::MutexGuard<'a, Execution>,
+    pub next: Execution,
+}
+
+impl Update<'_> {
+    // Callers hold the call's admission guard while committing.
+    pub async fn commit(
+        mut self,
+        call: &ActiveCall,
+        source: &str,
+        utterance_id: Option<&str>,
+    ) -> Value {
+        let mut data = self.next.payload(call);
+        if *self.current != self.next {
+            *self.current = self.next;
+            data["source"] = json!(source);
+            if let Some(id) = utterance_id {
+                data["utteranceId"] = json!(id);
+            }
+            call.emit("live.options.updated", data.clone()).await;
+        }
+        data
+    }
+}
+
+impl ActiveCall {
+    pub(super) async fn apply_voice_model(
+        &self,
+        state: &AppState,
+        update: Update<'_>,
+        utterance_id: &str,
+    ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+        let changed = update.current.revision != update.next.revision;
+        let receipt = {
+            let _admission = self.enter(state).await?;
+            let mut utterances = self.utterances.lock().await;
+            if let Some(receipt) = utterances.get(utterance_id) {
+                return Ok(receipt.response());
+            }
+            let receipt = Utterance::new(&update.next, None);
+            utterances.insert(utterance_id.to_owned(), receipt.clone());
+            update.commit(self, "voice", Some(utterance_id)).await;
+            receipt
+        };
+        if let Some(model) = receipt.model.as_ref().filter(|_| changed) {
+            self.upstream.append_speech(format!(
+                "[CueMesh Model] Confirm that this call's next task will use {model}. Running tasks keep their original model."
+            )).await;
+        }
+        Ok(receipt.response())
+    }
+
+    pub(super) async fn stage_execution(
+        &self,
+        state: &AppState,
+        principal: &Principal,
+        changes: &Changes,
+        spoken: Option<&str>,
+    ) -> Result<Update<'_>, LiveCallError> {
+        let mut current = self.execution.lock().await;
+        let requested = spoken.or(changes.model.as_deref());
+        if requested.is_some() {
+            current.authorize(principal)?;
+            current.check_grant(state, &self.session_id).await?;
+        }
+        if changes
+            .expected_model_revision
+            .is_some_and(|revision| revision != current.revision)
+        {
+            return Err(current.stale());
+        }
+        let mut next = current.clone();
+        if let Some(raw) = changes.effort.as_deref() {
+            next.effort = normalize_optional_effort(Some(raw));
+            if next.effort.is_none() && !raw.is_empty() && raw != "default" {
+                return Err(current.error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_effort",
+                    "Choose a supported reasoning effort or 'default'.",
+                ));
+            }
+        }
+        if let Some(raw) = changes.permission_mode.as_deref() {
+            next.permission_mode = normalize_optional_permission_mode(Some(raw));
+            if next.permission_mode.is_none() && !raw.is_empty() && raw != "default" {
+                return Err(current.error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_permission_mode",
+                    "Choose a supported permission mode or 'default'.",
+                ));
+            }
+        }
+        if let Some(raw) = requested {
+            // Loading a native catalog can start a CLI process. Do not block
+            // current run receipts, reads, or a different call on its startup.
+            let snapshot = current.clone();
+            drop(current);
+            let selection = snapshot
+                .resolve(
+                    state,
+                    &self.agent_id,
+                    raw,
+                    next.effort.as_deref(),
+                    spoken.is_some(),
+                )
+                .await;
+            current = self.execution.lock().await;
+            if current.revision != snapshot.revision
+                || current.effort != snapshot.effort
+                || current.permission_mode != snapshot.permission_mode
+            {
+                return Err(current.stale());
+            }
+            let (model, implicit_effort) = selection?;
+            current.check_grant(state, &self.session_id).await?;
+            next.last_model_receipt
+                .clone_from(&current.last_model_receipt);
+            if spoken.is_some()
+                && changes
+                    .model
+                    .as_deref()
+                    .is_some_and(|id| id.trim() != model)
+            {
+                return Err(current.error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_model",
+                    "The transcript and model field disagree. Send one selection.",
+                ));
+            }
+            next.implicit_effort = implicit_effort;
+            if current.model.as_ref() != Some(&model) {
+                next.model = Some(model);
+                next.revision += 1;
+                next.last_model_receipt = None;
+            }
+        }
+        Ok(Update { current, next })
+    }
+
+    pub(super) async fn report_rejection(
+        &self,
+        err: &LiveCallError,
+        utterance: Option<&str>,
+        spoken: bool,
+    ) {
+        let LiveCallError::ModelSelection { model, .. } = err else {
+            return;
+        };
+        let mut payload = err.payload();
+        payload["callId"] = json!(self.call_id);
+        payload["sessionId"] = json!(self.session_id);
+        if let Some(id) = utterance {
+            payload["utteranceId"] = json!(id);
+        }
+        self.emit("live.options.rejected", payload).await;
+        if spoken {
+            self.upstream
+                .append_speech(format!(
+                    "[CueMesh Model] Tell the caller the change failed. {} The model remains {}.",
+                    err.message(),
+                    model.as_deref().unwrap_or("the runtime default")
+                ))
+                .await;
+        }
+    }
+}
+
+/// The receipt stays tied to the original utterance even after later switches.
+#[derive(Clone)]
+pub(super) struct Utterance {
+    pub run_id: Option<String>,
+    pub model: Option<String>,
+    pub revision: u64,
+}
+
+impl Utterance {
+    pub fn new(execution: &Execution, run_id: Option<String>) -> Self {
+        Self {
+            run_id,
+            model: execution.model.clone(),
+            revision: execution.revision,
+        }
+    }
+
+    pub fn response(&self) -> (StatusCode, Json<Value>) {
+        let mut data =
+            json!({"accepted": true, "model": self.model, "modelRevision": self.revision});
+        if let Some(run_id) = &self.run_id {
+            data["runId"] = json!(run_id);
+        } else {
+            data["control"] = json!("model");
+        }
+        (StatusCode::ACCEPTED, Json(data))
+    }
+
+    // Only prompt.options.accepted carries runtime evidence. The selected
+    // model, queued task and usage estimates cannot prove what actually ran.
+    pub async fn report_model(
+        &self,
+        call: &ActiveCall,
+        receipt: Option<&cuemesh_core::EventRecord>,
+    ) {
+        let reported = receipt
+            .and_then(|ev| ev.data["model"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control));
+        let status = match (self.model.as_deref(), reported) {
+            _ if receipt.is_some_and(|ev| ev.event_type == "prompt.options.rejected") => "rejected",
+            (Some(expected), Some(actual)) if expected == actual => "verified",
+            (Some(_), Some(_)) => "mismatch",
+            _ => "unverified",
+        };
+        let mut data = json!({
+            "callId": call.call_id,
+            "sessionId": call.session_id,
+            "runId": self.run_id,
+            "model": self.model,
+            "modelRevision": self.revision,
+            "reportedModel": reported,
+            "status": status,
+        });
+        if status == "rejected" {
+            data["error"] = json!("The runtime did not confirm the selected model. No prompt was sent. Refresh the model catalog and choose another model.");
+        } else if status == "mismatch" {
+            data["error"] = json!("The provider reported a different model. Check the runtime and its model aliases before continuing.");
+        }
+        {
+            let mut execution = call.execution.lock().await;
+            if execution.revision == self.revision {
+                execution.last_model_receipt = Some(data.clone());
+            }
+            call.emit("live.run.model", data).await;
+        }
+        if status == "mismatch" {
+            call.upstream.append_speech(
+                "[CueMesh Model] Warn the caller that the runtime reported a different execution model. Ask them to check the provider configuration.".into()
+            ).await;
+        }
+    }
+}
+
+/// Recognize complete, explicit model commands. In particular "switch the
+/// camera", quoted instructions and descriptions of 3D models are normal turns.
+pub(super) fn voice_model(text: &str) -> Option<&str> {
+    let text = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim();
+    let lower = text.to_ascii_lowercase();
+    let offset = ["please ", "请帮我", "帮我", "请"]
+        .iter()
+        .find(|prefix| lower.starts_with(**prefix))
+        .map_or(0, |prefix| prefix.len());
+    let command = lower[offset..].trim_start();
+    let strip = |prefix: &str| {
+        let tail = command.strip_prefix(prefix)?;
+        Some(text[text.len() - tail.len()..].trim())
+    };
+    for verb in ["switch", "change", "set"] {
+        for target in [
+            "the execution model",
+            "execution model",
+            "the model",
+            "model",
+        ] {
+            let prefix = format!("{verb} {target} to ");
+            if let Some(model) = strip(&prefix) {
+                return Some(model);
+            }
+        }
+    }
+    for prefix in [
+        "switch to model ",
+        "use model ",
+        "把执行模型切换到",
+        "把执行模型切换成",
+        "将执行模型切换到",
+        "把模型切换到",
+        "把模型切换成",
+        "将模型切换到",
+        "把模型换成",
+        "执行模型切换到",
+        "模型切换到",
+        "模型切换为",
+        "模型换成",
+        "切换执行模型到",
+        "切换执行模型为",
+        "切换模型到",
+        "切换模型为",
+        "切换模型 ",
+        "切换到模型",
+        "更换模型为",
+        "使用模型 ",
+    ] {
+        if let Some(model) = strip(prefix) {
+            return Some(model);
+        }
+    }
+    for (prefix, suffix) in [
+        ("switch to ", " model"),
+        ("切换到", "模型"),
+        ("换成", "模型"),
+    ] {
+        if command.ends_with(suffix) {
+            if let Some(tail) = strip(prefix) {
+                return tail
+                    .get(..tail.len().checked_sub(suffix.len())?)
+                    .map(str::trim);
+            }
+        }
+    }
+    None
+}
