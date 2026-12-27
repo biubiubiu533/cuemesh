@@ -956,14 +956,11 @@ pub(super) async fn query_plugin_availability(
 ) -> Result<Value, ServerError> {
     let installed = installed_map(state).await?;
     let directory = state.directory.clone();
-    let overrides = state
-        .store
-        .plugin_overrides(agent_id)
-        .await
-        .unwrap_or_default();
+    let overrides = state.store.plugin_overrides(agent_id).await?;
     let agent = directory.agent(agent_id).ok();
     let snap = state.surface_bridge.snapshot().await;
 
+    let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
     let host_filter = host.map(str::trim).filter(|s| !s.is_empty());
     let host_offline = host_filter.is_some_and(|target| match &snap {
         Some(s) => !s.online_dccs.iter().any(|d| {
@@ -979,11 +976,23 @@ pub(super) async fn query_plugin_availability(
     let mut authorized_count = 0usize;
     let mut disabled_count = 0usize;
     let mut failed_count = 0usize;
+    let mut offline_host_count = 0usize;
     let mut unavailable_count = 0usize;
 
     let mut seen_ids = std::collections::BTreeSet::new();
     for entry in &directory.set().team.catalogs.mcp_servers {
         seen_ids.insert(entry.id.clone());
+        let entry_project = entry
+            .extra
+            .get("workspace")
+            .or_else(|| entry.extra.get("project"))
+            .and_then(Value::as_str);
+        if let Some(target_project) = project_filter {
+            let matches = entry_project.is_some_and(|w| w.eq_ignore_ascii_case(target_project));
+            if !matches {
+                continue;
+            }
+        }
         let is_installed = installed.contains_key(&entry.id);
         let version = installed
             .get(&entry.id)
@@ -1032,7 +1041,8 @@ pub(super) async fn query_plugin_availability(
             "ready" => ready_count += 1,
             "authorized" => authorized_count += 1,
             "disabled" => disabled_count += 1,
-            "failed" | "offline_host" => failed_count += 1,
+            "offline_host" => offline_host_count += 1,
+            "failed" => failed_count += 1,
             _ => unavailable_count += 1,
         }
 
@@ -1043,7 +1053,7 @@ pub(super) async fn query_plugin_availability(
             "source": entry.source.as_deref().unwrap_or(if is_installed { "installed" } else { "catalog" }),
             "transport": entry.transport,
             "agentId": agent_id,
-            "project": project,
+            "project": entry_project,
             "host": host_filter,
             "installed": is_installed,
             "enabled": enabled,
@@ -1058,33 +1068,46 @@ pub(super) async fn query_plugin_availability(
         if seen_ids.contains(id) {
             continue;
         }
-        let enabled = overrides.get(id).copied().unwrap_or(true);
+        if project_filter.is_some() {
+            continue;
+        }
+        let synth_entry = McpServerEntry {
+            id: id.clone(),
+            name: Some(id.clone()),
+            transport: REMOTE_TRANSPORT.to_string(),
+            command: None,
+            args: Vec::new(),
+            url: None,
+            env: std::collections::BTreeMap::new(),
+            source: Some("installed".to_string()),
+            extra: std::collections::BTreeMap::new(),
+        };
+        let transport_supported =
+            crate::plugin_capability::transport_supported(&directory, agent_id, &synth_entry);
+        let enabled = crate::plugin_capability::effective_enabled(&overrides, None, id);
+        let connectable = crate::plugin_capability::connectable(&synth_entry);
+        let observed_callable =
+            crate::plugin_capability::observed_callable(&state.mcp_apps, agent_id, id).await;
+        let cap = crate::plugin_capability::effective_capability(
+            crate::plugin_capability::CapabilityGates {
+                transport_supported,
+                enabled,
+                connectable,
+                observed_callable,
+            },
+        );
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(cap, transport_supported, connectable, host_offline);
         if !include_disabled && !enabled {
             continue;
         }
-        let (readiness, reason, remediation) = if !enabled {
-            (
-                "disabled",
-                Some("disabled: plugin is installed but disabled for this agent"),
-                Some("Enable the plugin for this agent in the Plugins view before using it."),
-            )
-        } else if host_offline {
-            (
-                "offline_host",
-                Some("offline_host: requested host is currently offline"),
-                Some("Start or reconnect the target host application and retry inspection."),
-            )
-        } else {
-            (
-                "authorized",
-                Some("not_activated: plugin is installed but not yet loaded into the active catalog"),
-                Some("Reload the plugin registry or open the Plugins view to inspect activation status."),
-            )
-        };
         match readiness {
+            "ready" => ready_count += 1,
+            "authorized" => authorized_count += 1,
             "disabled" => disabled_count += 1,
-            "failed" | "offline_host" => failed_count += 1,
-            _ => authorized_count += 1,
+            "offline_host" => offline_host_count += 1,
+            "failed" => failed_count += 1,
+            _ => unavailable_count += 1,
         }
         entries.push(json!({
             "id": id,
@@ -1093,11 +1116,11 @@ pub(super) async fn query_plugin_availability(
             "source": "installed",
             "transport": REMOTE_TRANSPORT,
             "agentId": agent_id,
-            "project": project,
+            "project": Value::Null,
             "host": host_filter,
             "installed": true,
             "enabled": enabled,
-            "capability": if !enabled { "disabled" } else { "authorized" },
+            "capability": cap,
             "readiness": readiness,
             "reason": reason,
             "remediation": remediation,
@@ -1106,7 +1129,7 @@ pub(super) async fn query_plugin_availability(
 
     Ok(json!({
         "agentId": agent_id,
-        "project": project,
+        "project": project_filter,
         "host": host_filter,
         "hostOffline": host_offline,
         "readOnly": true,
@@ -1116,6 +1139,7 @@ pub(super) async fn query_plugin_availability(
             "authorized": authorized_count,
             "disabled": disabled_count,
             "failed": failed_count,
+            "offlineHost": offline_host_count,
             "unavailable": unavailable_count,
         },
         "plugins": entries,

@@ -815,9 +815,8 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListPluginsArgs {
-    agent_id: Option<String>,
     project: Option<String>,
     host: Option<String>,
     include_disabled: Option<bool>,
@@ -829,15 +828,9 @@ async fn list_plugins_tool(scope: &Scope, args: Value) -> Result<Value, ServerEr
     if !scope.active.load(Ordering::SeqCst) {
         return Err(invalid("Automation session has ended"));
     }
-    let agent_id = request
-        .agent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&scope.agent);
     crate::plugins::query_plugin_availability(
         &scope.state,
-        agent_id,
+        &scope.agent,
         request.project.as_deref(),
         request.host.as_deref(),
         request.include_disabled.unwrap_or(true),
@@ -1041,8 +1034,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agentId": {"type": "string", "description": "Optional target agent ID (defaults to current session agent)"},
-                    "project": {"type": "string", "description": "Optional project filter or context label"},
+                    "project": {"type": "string", "description": "Optional project/workspace filter"},
                     "host": {"type": "string", "description": "Optional target DCC host name to check live online readiness"},
                     "includeDisabled": {"type": "boolean", "description": "Include disabled plugins in the inventory (default true)"}
                 },
