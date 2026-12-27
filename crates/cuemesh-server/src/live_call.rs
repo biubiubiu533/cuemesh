@@ -1495,7 +1495,12 @@ impl LiveCallRegistry {
         let Some(call) = self.calls.lock().await.get(&id).cloned() else {
             return false;
         };
-        let admitted = call.utterances.lock().await.values().any(|id| id == run);
+        let admitted = call
+            .utterances
+            .lock()
+            .await
+            .values()
+            .any(|utterance| utterance.run_id.as_deref() == Some(run));
         admitted
             && call.session_id == session
             && !call.closed.load(std::sync::atomic::Ordering::SeqCst)
