@@ -888,6 +888,14 @@ async fn child_view(
         (Some(req), Some(act)) => Some(models_match(req, act)),
         _ => None,
     };
+    let questions = if status.as_deref() == Some("running") {
+        state
+            .store
+            .pending_questions(Some(&child.run_id), 1)
+            .await?
+    } else {
+        Vec::new()
+    };
     let mut effective_status = status;
     let mut model_verification_error: Option<String> = None;
     if child.strict_model
@@ -933,6 +941,7 @@ async fn child_view(
         "effective_skill_ids": child.effective_skill_ids,
         "dcc_read_scope": child.dcc_read_scope,
         "pending_approvals": approvals,
+        "pending_input_requests": questions,
     }))
 }
 
@@ -1558,6 +1567,8 @@ pub(crate) async fn send_subagent_followup(
 pub(crate) async fn cancel_subagent(
     state: &AppState,
     child_session_id: &str,
+    caller: run_control::Caller<'_>,
+    key: Option<&str>,
 ) -> Result<Value, ServerError> {
     let meta = load_child_metadata(state, child_session_id)
         .await?
@@ -1602,7 +1613,7 @@ pub(crate) async fn cancel_subagent(
     let mut cancelled_run_ids = Vec::new();
     let mut primary_status = String::new();
     for rid in &target_run_ids {
-        match conversations::request_cancel(state, rid).await {
+        match run_control::cancel(state, rid, caller, key).await {
             Ok(t) => {
                 cancelled_run_ids.push(t.id.clone());
                 if rid == &primary || primary_status.is_empty() {
@@ -1685,6 +1696,8 @@ pub(super) async fn send_message_handler(
 
 pub(super) async fn cancel_handler(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    headers: HeaderMap,
     Path((parent_id, child_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &parent_id).await?;
@@ -1694,7 +1707,15 @@ pub(super) async fn cancel_handler(
         .ok_or_else(|| {
             ServerError::NotFound(format!("subagent '{child_id}' under session '{parent_id}'"))
         })?;
-    Ok(Json(cancel_subagent(&state, &child_id).await?))
+    Ok(Json(
+        cancel_subagent(
+            &state,
+            &child_id,
+            run_control::Caller::new(&principal, "subagent"),
+            request_key(&headers)?,
+        )
+        .await?,
+    ))
 }
 
 pub(super) async fn fork_session(

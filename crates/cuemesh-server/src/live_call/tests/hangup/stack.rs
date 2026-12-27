@@ -58,6 +58,95 @@ async fn next(events: &mut broadcast::Receiver<LiveEvent>, name: &str) -> Value 
 }
 
 #[tokio::test]
+async fn interrupt_retry_cannot_target_the_next_run() {
+    let (backend, spoken, _) = StubBackend::ok("v=0\r\n");
+    let state = test_state(backend).await;
+    let (session, id, _) = open_call(&state).await;
+    let app = router(state.clone());
+    let first = admit_voice_turn(&app, &id, "first", "First request").await;
+    let second = admit_voice_turn(&app, &id, "second", "Second request").await;
+    let key = [("idempotency-key", "interrupt-one")];
+    let path = format!("/api/v1/live/sessions/{id}/interrupt");
+    let (status, stopped) = json_request(&app, "POST", &path, None, &key).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{stopped}");
+    assert_eq!(stopped["runId"], first);
+    assert_eq!(
+        json_request(&app, "POST", &path, None, &key).await.1,
+        stopped
+    );
+    let replacement = replace(&app, &session).await;
+    let path = format!(
+        "/api/v1/live/sessions/{}/interrupt",
+        replacement["callId"].as_str().unwrap()
+    );
+    let (_, replay) = json_request(&app, "POST", &path, None, &key).await;
+    assert_eq!(replay["runId"], first);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(
+        state.store.get_task(&second).await.unwrap().unwrap().status,
+        "queued"
+    );
+    assert!(
+        state.store.control_page(&second, 0, 10).await.unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(spoken.lock().await.is_empty());
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn pending_form_remains_explicit_and_visible_on_reconnect() {
+    let (backend, spoken, _) = StubBackend::ok("v=0\r\n");
+    let state = test_state(backend).await;
+    let (session, id, call) = open_call(&state).await;
+    let app = router(state.clone());
+    let first = admit_voice_turn(&app, &id, "request", "Review the current settings").await;
+    let task = claim_and_start(&state, &session, &first).await;
+    let mut events = call.events_tx.subscribe();
+    let question = cuemesh_persist::run_control::Question {
+        request_id: "form-1".into(),
+        run_id: first.clone(),
+        session_id: session.clone(),
+        attempt: task.attempts,
+        question: "Choose a version".into(),
+        requested_schema: json!({"type":"object","properties":{"version":{"type":"string"}}}),
+        created_at: now(),
+        expires_at: timestamp_after_seconds(60),
+    };
+    state.store.ask_question(&task, question).await.unwrap();
+    let requested = next(&mut events, "live.input.requested").await;
+    assert_eq!(requested["request_id"], "form-1");
+    let answer = call_input(
+        &app,
+        &id,
+        json!({"text":"yes","utteranceId":"not-an-answer"}),
+    )
+    .await;
+    assert!(answer.get("runId").is_none());
+    let next_call = replace(&app, &session).await;
+    assert_eq!(next_call["recovery"]["can_offer_resume"], false);
+    assert_eq!(next_call["recovery"]["waiting_for_input"], true);
+    assert_eq!(
+        next_call["recovery"]["pending_inputs"][0]["request_id"],
+        "form-1"
+    );
+    assert_eq!(
+        state
+            .store
+            .pending_questions(Some(&first), 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
+    assert!(spoken.lock().await.is_empty());
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
 async fn controls_have_receipts_without_dispatch_speech_or_grants_on_reconnect() {
     let (backend, spoken, _) = StubBackend::ok("v=0\r\n");
     let state = test_state(backend).await;

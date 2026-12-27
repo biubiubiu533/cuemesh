@@ -324,6 +324,8 @@ pub(crate) fn on_activity(
         "prompt.tool.failed" => "failed",
         "prompt.approval.requested" => "approval_required",
         "prompt.approval.resolved" => "approval_resolved",
+        "prompt.input.requested" => "input_required",
+        "prompt.input.resolved" => "input_resolved",
         _ => return Ok(()),
     };
     let Some(mut task) = query::by_run(db, &run.id)? else {

@@ -188,6 +188,8 @@ async fn either_stop_path_releases_a_pending_run_even_with_a_stale_pin() {
         } else {
             interrupt(
                 accounts::ScopedState(state.clone()),
+                axum::Extension(cuemesh_core::platform::Principal::local_owner()),
+                HeaderMap::new(),
                 Path(call.call_id.clone()),
             )
             .await

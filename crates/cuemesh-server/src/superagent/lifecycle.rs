@@ -136,7 +136,11 @@ pub(super) async fn receipt(
     timeout_secs: u64,
 ) -> Result<(StatusCode, Value), ServerError> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    while wait && !terminal(&record.status) && Instant::now() < deadline {
+    while wait
+        && !terminal(&record.status)
+        && Instant::now() < deadline
+        && !waiting_for_input(state, &record).await?
+    {
         tokio::time::sleep(Duration::from_millis(120)).await;
         record = load_super_run(state, &record.id).await?;
     }
@@ -157,7 +161,7 @@ pub(crate) async fn on_task_finished(state: &AppState, task: &TaskRecord) {
     else {
         return;
     };
-    if let Err(err) = reconcile(state, id, Some(&task.id), false).await {
+    if let Err(err) = reconcile(state, id, Some(&task.id), None).await {
         eprintln!("CueMesh could not reconcile super run: {err}");
     }
 }
@@ -166,14 +170,16 @@ pub(crate) async fn load_super_run(
     state: &AppState,
     id: &str,
 ) -> Result<SuperRunRecord, ServerError> {
-    reconcile(state, id, None, false).await
+    reconcile(state, id, None, None).await
 }
 
 pub(crate) async fn cancel_super_run_internal(
     state: &AppState,
     id: &str,
+    caller: run_control::Caller<'_>,
+    key: Option<&str>,
 ) -> Result<Value, ServerError> {
-    let record = reconcile(state, id, None, true).await?;
+    let record = reconcile(state, id, None, Some((caller, key))).await?;
     Ok(super_run_receipt(state, &record).await)
 }
 
@@ -181,8 +187,9 @@ async fn reconcile(
     state: &AppState,
     id: &str,
     completed_child: Option<&str>,
-    cancel: bool,
+    cancellation: Option<(run_control::Caller<'_>, Option<&str>)>,
 ) -> Result<SuperRunRecord, ServerError> {
+    let cancel = cancellation.is_some();
     for _ in 0..5 {
         let (revision, data) = state.store.settings(&super_run_key(id)).await?;
         if revision == 0 {
@@ -201,8 +208,8 @@ async fn reconcile(
                 continue;
             }
             let task =
-                if cancel {
-                    request_cancel(state, child).await?
+                if let Some((caller, key)) = cancellation {
+                    run_control::cancel(state, child, caller, key).await?
                 } else {
                     state.store.get_task(child).await?.ok_or_else(|| {
                         ServerError::NotFound(format!("super run child '{child}'"))
@@ -219,7 +226,9 @@ async fn reconcile(
             ));
         };
         let failure = tasks.iter().find(|t| t.status == "failed");
-        let cancelled = tasks.iter().any(|t| t.status == "cancelled");
+        let cancelled = tasks
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "cancelled" | "cancel_requested"));
         let mut next = Batch::default();
         if record.record_evidence && state.harness.kernel.is_enabled("evolution-engine") {
             for task in &tasks {

@@ -55,6 +55,7 @@ mod plugins;
 mod rate_limit_hold;
 pub mod relay;
 mod run_approvals;
+mod run_control;
 mod run_options;
 mod runtime_discovery;
 mod runtime_fallback;
@@ -994,6 +995,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/inputs", post(steer::post_input))
+        .route(
+            "/api/v1/runs/{id}/control",
+            get(run_control::list).post(run_control::post),
+        )
+        .route(
+            "/api/v1/channels/{channel}/runs/{run}/control",
+            post(run_control::channel),
+        )
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route(
             "/api/v1/runs/{id}/commands",
@@ -1063,6 +1072,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/live/sessions/{call_id}/interrupt",
             post(live_call::interrupt),
+        )
+        .route(
+            "/api/v1/live/sessions/{call_id}/runs/{run_id}/control",
+            post(live_call::post_control),
         )
         .route(
             "/api/v1/live/sessions/{call_id}/events",
@@ -2867,9 +2880,19 @@ async fn get_task(
 
 async fn cancel_task(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<TaskRecord>, ServerError> {
-    Ok(Json(request_cancel(&state, &id).await?))
+    Ok(Json(
+        run_control::cancel(
+            &state,
+            &id,
+            run_control::Caller::new(&principal, "http"),
+            request_key(&headers)?,
+        )
+        .await?,
+    ))
 }
 
 fn timestamp_after_seconds(seconds: i64) -> String {
@@ -2926,13 +2949,21 @@ impl DeltaSink<'_> {
     /// Freshly fence the claim after potentially slow preflight, immediately before a prompt send.
     async fn mark_dispatch(self, user: &MessageRecord) -> Result<(), ServerError> {
         let mut marker = user.clone();
-        marker.created_at = now();
-        if !self.store.start_prompt_attempt(self.task, &marker).await? {
-            return Err(ServerError::InvalidRequest(
-                "run stopped before dispatch".into(),
-            ));
+        loop {
+            marker.created_at = now();
+            match self.store.start_prompt_attempt(self.task, &marker).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(ServerError::InvalidRequest(
+                        "run stopped before dispatch".into(),
+                    ))
+                }
+                Err(PersistError::Conflict(cuemesh_persist::run_control::TAKEN_OVER)) => {
+                    run_control::wait_for_runtime(self.store, self.task).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok(())
     }
 }
 
@@ -3376,6 +3407,10 @@ async fn get_run(
 ) -> Result<Json<Value>, ServerError> {
     if let Some(task) = state.store.get_task(&id).await? {
         let mut run = prompt_run(&task);
+        run["taken_over"] = json!(state.store.taken_over(&id).await?);
+        if task.waiting_reason.as_deref() == Some("waiting_for_input") {
+            run["questions"] = json!(state.store.pending_questions(Some(&id), 1).await?);
+        }
         run["steer"] = json!(if task.kind == "prompt" {
             steer::capability(&state, &task.agent_id).await
         } else {
@@ -3418,6 +3453,7 @@ async fn run_children(
             "on_parent_cancel": link.on_parent_cancel,
             "linked_at": link.created_at,
             "status": child.as_ref().map(|task| task.status.clone()),
+            "waiting_reason": child.as_ref().and_then(|task| task.waiting_reason.clone()),
             "agent_id": child.as_ref().map(|task| task.agent_id.clone()),
             "session_id": child.and_then(|task| task.session_id),
         }));
@@ -3496,6 +3532,7 @@ async fn list_approvals(
 #[derive(Deserialize)]
 struct DecideApprovalRequest {
     decision: String,
+    idempotency_key: Option<String>,
     account_id: Option<String>,
 }
 
@@ -3526,36 +3563,24 @@ async fn decide_approval(
     accounts::ScopedState(state): accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
     crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
     let target = owner_approval_scope(&state, request.account_id.as_deref()).await?;
-    if request.decision != "allow" && request.decision != "deny" {
-        return Err(ServerError::InvalidRequest(
-            "decision must be allow or deny".to_string(),
-        ));
-    }
-    let mut approval = target
-        .store
-        .get_approval(&id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
-    if approval.status != "pending" {
-        return Err(ServerError::InvalidRequest(
-            "approval is already decided".to_string(),
-        ));
-    }
-    approval.status = if request.decision == "allow" {
-        "approved".into()
-    } else {
-        "denied".into()
-    };
-    approval.decided_at = Some(now());
-    approval.decided_by = Some(principal.subject_id.clone());
-    if !target.store.decide_pending_approval(&approval).await? {
-        return Err(ServerError::Conflict("approval already decided".into()));
-    }
-    Ok(Json(approval))
+    Ok(Json(
+        run_control::decide_durable(
+            &target,
+            run_control::Caller::new(&principal, "http"),
+            &id,
+            &request.decision,
+            request
+                .idempotency_key
+                .as_deref()
+                .or(request_key(&headers)?),
+        )
+        .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4383,6 +4408,7 @@ async fn spawn_agent_process_with_resume(
             "--output-format",
             "stream-json",
             "--include-partial-messages",
+            "--replay-user-messages",
         ]);
         if let Some(resume_id) = resume_session_id {
             process.args(["--resume", resume_id]);
@@ -5121,8 +5147,9 @@ async fn claude_cli_send_prompt(
             let mut streamed = false;
             let mut streamed_thinking = false;
             let mut active_tool_ids: Vec<String> = Vec::new();
-            let mut inbox = steer::Inbox::new();
+            let mut inbox = steer::Inbox::new(account_id);
             let mut awaiting: Option<String> = None;
+            let mut replayed = false;
             loop {
                 let ready = active_tool_ids.is_empty() && awaiting.is_none();
                 let response = match inbox.read(process, delta_sink, ready).await {
@@ -5150,6 +5177,7 @@ async fn claude_cli_send_prompt(
                             ));
                         }
                         awaiting = Some(input.id);
+                        replayed = false;
                         continue;
                     }
                     Err(error) => {
@@ -5351,6 +5379,12 @@ async fn claude_cli_send_prompt(
 
                 // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
                 if kind == Some("user") {
+                    if let Some(id) = awaiting.as_deref() {
+                        // Some stream-json versions place the UUID only on
+                        // the acknowledged user message, not on the result.
+                        replayed |=
+                            steer::claude_replay(&response, id, native_session_id.as_deref());
+                    }
                     if let Some(items) = response
                         .pointer("/message/content")
                         .and_then(Value::as_array)
@@ -5576,7 +5610,21 @@ async fn claude_cli_send_prompt(
                     continue;
                 }
                 if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
-                    let matched = claude_acknowledges_input(&response, id);
+                    if let (Some(expected), Some(actual)) = (
+                        native_session_id.as_deref(),
+                        response["session_id"].as_str(),
+                    ) {
+                        if actual != expected {
+                            return Err(ServerError::BadGateway(
+                                "Claude CLI input result belongs to another session".into(),
+                            ));
+                        }
+                    }
+                    let matched = claude_acknowledges_input(&response, id)
+                        || (replayed
+                            && response["is_error"] != true
+                            && response.get("user_message_uuids").is_none()
+                            && response.get("user_message_uuid").is_none());
                     if !matched && response["is_error"] != true {
                         // The result does not confirm the buffered step. Withdraw
                         // the previous reply before streaming its replacement.
@@ -6600,6 +6648,12 @@ async fn acp_reply_to_agent(
         } else {
             json!({"outcome":"cancelled"})
         };
+        if outcome["outcome"] == "selected" {
+            if let Some(sink) = delta_sink {
+                let _wait = activity.begin_waiting();
+                run_control::wait_for_runtime(sink.store, sink.task).await?;
+            }
+        }
         json!({
             "jsonrpc": "2.0",
             "id": request.get("id").cloned().unwrap_or(Value::Null),
@@ -6634,6 +6688,7 @@ struct A2aRequest {
 
 async fn a2a_message(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(request): Json<A2aRequest>,
 ) -> Response {
     let id = request.id.clone();
@@ -6681,7 +6736,17 @@ async fn a2a_message(
             Err(error) => a2a_failure(&id, error),
         },
         "tasks/cancel" => match a2a_task_id(&request.params) {
-            Ok(task_id) => match request_cancel(&state, &task_id).await {
+            Ok(task_id) => match run_control::cancel(
+                &state,
+                &task_id,
+                run_control::Caller::new(&principal, "a2a"),
+                request
+                    .params
+                    .get("idempotency_key")
+                    .and_then(Value::as_str),
+            )
+            .await
+            {
                 Ok(task) => a2a_result(&id, a2a_task(&state, &task).await),
                 Err(error) => a2a_failure(&id, error),
             },
@@ -7153,6 +7218,10 @@ fn agui_tool_event(
         "prompt.tool.completed" | "prompt.tool.failed" => {
             Some(("TOOL_CALL_END", json!({ "toolCallId": tool_call_id() })))
         }
+        kind @ ("prompt.input.requested" | "prompt.input.resolved" | "prompt.control") => Some((
+            "CUSTOM",
+            json!({ "name": kind.replacen("prompt.", "cuemesh.", 1), "value": data }),
+        )),
         "prompt.approval.requested" => Some((
             "CUSTOM",
             json!({ "name": "cuemesh.approval.requested", "value": data }),

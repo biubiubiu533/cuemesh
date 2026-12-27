@@ -593,6 +593,13 @@ async fn promoted_corrections_share_the_pair_limit_and_return_once_after_restart
     assert_eq!(replay["reason"], "round_trip_limit");
     assert!(replay["next_run_id"].is_null());
     let id = replay["handoff_id"].as_str().unwrap();
+    let inbox = api(&state, &format!("runs/{}/control", original.id), None).await;
+    assert_eq!(inbox["events"].as_array().unwrap().len(), 3);
+    assert_eq!(inbox["events"][2], last["control"]);
+    assert_eq!(inbox["deliveries"][2]["outcome"], "refused");
+    assert_eq!(inbox["deliveries"][2]["reason"], "round_trip_limit");
+    assert_eq!(inbox["deliveries"][2]["handoff_id"], id);
+    assert!(inbox["deliveries"][2]["next_run_id"].is_null());
     let item = api(&state, &format!("handoffs/{id}"), None).await;
     assert_eq!(item["returned_to"], parent);
     assert_eq!(item["audit"][0]["return_reason"], "round_trip_limit");

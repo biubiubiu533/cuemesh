@@ -1,8 +1,9 @@
 import { visibleMessages, visibleRefresh, whenVisible } from "./visible-refresh";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, captureContext, embeddedDccHost, errorMessage, watchRun, watchSession, type Agent, type Message, type RunOptions, type Session, type SourceContext } from "./api";
+import { applyRunControl, type RunControlState, type RunSignal } from "./run-control";
 
-export interface PendingTurn {
+export interface PendingTurn extends RunControlState {
   id: string;
   content: string;
   reply: string;
@@ -244,6 +245,8 @@ export function useWorkspace(searchHistory: boolean) {
       updateThread(sessionId, (current) => ({ ...current, pending, error: undefined, loading: false }));
 
       const run = await api.createRun(sessionId, content, pending.id, options, pending.context);
+      updateThread(sessionId, (current) => current.pending?.id === pending.id
+        ? { ...current, pending: { ...current.pending, runId: run.id } } : current);
       await watchRun(run.id, abort.signal, (text, connected, reset) => {
         updateThread(sessionId, (current) => {
           const turn = current.pending;
@@ -252,6 +255,13 @@ export function useWorkspace(searchHistory: boolean) {
           }
           const reply = reset ? "" : turn.reply + text;
           return { ...current, pending: { ...turn, connected, reply } };
+        });
+      }, (event) => {
+        updateThread(sessionId, (current) => {
+          const turn = current.pending;
+          if (!turn || turn.runId !== run.id) return current;
+          const next = applyRunControl(turn, event);
+          return next === turn ? current : { ...current, pending: next };
         });
       });
 
@@ -325,5 +335,7 @@ export function useWorkspace(searchHistory: boolean) {
     running: Object.values(threads).some((item) => Boolean(item.pending)),
     retry: () => setRefresh((value) => value + 1),
     openSession, selectAgent, createSession, send,
+    control: (runId: string, signal: RunSignal, key: string) =>
+      api.control(runId, signal, key, host ? "desktop" : "web-chat"),
   };
 }

@@ -154,6 +154,24 @@ async fn report_prompt(
     );
     for item in items {
         let mut row = report_row(item, children)?;
+        if item.status == "needs_input" && !item.target_run_id.is_empty() {
+            if let Some(question) = state
+                .store
+                .pending_questions(Some(&item.target_run_id), 1)
+                .await?
+                .first()
+            {
+                // Keep the notification bounded. The run view owns the full
+                // schema, and no private answer may enter the parent prompt.
+                row["request_id"] = json!(question.request_id);
+                row["question"] = json!(question
+                    .question
+                    .chars()
+                    .take(512.min(16000 / items.len()))
+                    .collect::<String>());
+                row["expires_at"] = json!(question.expires_at);
+            }
+        }
         if row["status"] == "completed" {
             if let Some(text) = state
                 .store

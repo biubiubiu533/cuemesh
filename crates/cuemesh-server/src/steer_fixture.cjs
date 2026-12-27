@@ -52,6 +52,22 @@ createInterface({input:process.stdin}).on('line', line => {
     started = true
     scenario = JSON.stringify(msg.params.input)
     send({id,result:{turn:{id:'turn'}}})
+    if (scenario.includes('form-fixture')) {
+      send({id:81,method:'mcpServer/elicitation/request',params:{
+        ...params,mode:'form',serverName:'fixture',message:'Where should the result go?',
+        timeoutMs:scenario.includes('expire') ? 250 : 30000,
+        requestedSchema:{type:'object',required:['project','frames','overwrite'],
+          properties:{
+            project:{type:'string',minLength:2,default:'private-prefill'},
+            frames:{type:'integer',minimum:1,maximum:20},
+            overwrite:{type:'boolean'},
+            quality:{type:'string',oneOf:[{const:'high',title:'High quality'},{const:'low',title:'Low quality'}]},
+            views:{type:'array',items:{enum:['left','right'],type:'string'},uniqueItems:true}
+          }
+        }
+      }})
+      return
+    }
     if (scenario.includes('approval-fixture')) {
       send({id:80,method:'item/commandExecution/requestApproval',params:{...params,command:'fixture'}})
       return
@@ -62,6 +78,29 @@ createInterface({input:process.stdin}).on('line', line => {
       busy = false
       send({method:'item/completed',params:{...params,item}})
     }, 350)
+    return
+  }
+  if (id === 81) {
+    if (scenario.includes('expire')) {
+      assert.deepEqual(msg.result,{action:'decline',content:null,_meta:null})
+      send({method:'item/agentMessage/delta',params:{...params,delta:'expired without an answer'}})
+      finish()
+      return
+    }
+    assert.deepEqual(msg.result,{action:'accept',content:{
+      project:'private-project',frames:4,overwrite:false,quality:'high',views:['left','right']
+    },_meta:null})
+    if (scenario.includes('chain')) {
+      send({id:82,method:'item/commandExecution/requestApproval',params:{...params,command:'fixture'}})
+      return
+    }
+    send({method:'item/agentMessage/delta',params:{...params,delta:'form accepted'}})
+    finish()
+    return
+  }
+  if (id === 82) {
+    assert.equal(msg.result.decision,'accept')
+    send({method:'item/agentMessage/delta',params:{...params,delta:'permission returned after hand-back'}})
     return
   }
   if (id === 80) {

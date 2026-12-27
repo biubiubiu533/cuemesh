@@ -139,7 +139,7 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "id": task.id, "session_id": task.session_id, "agent_id": task.agent_id,
         "kind": task.kind, "source": task.source, "status": task.status,
         "attempts": task.attempts, "max_attempts": task.max_attempts,
-        "run_after": task.run_after,
+        "run_after": task.run_after, "waiting_reason": task.waiting_reason,
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at, "error": task.last_error,
         // This run's original outcome is immutable. GET session /resume reports
@@ -969,39 +969,57 @@ pub(super) fn message_record(session_id: &str, role: &str, content: &str) -> Mes
 
 pub(super) async fn cancel_run(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(prompt_run(&request_cancel(&state, &id).await?)))
+    let caller = run_control::Caller::new(&principal, "http");
+    let receipt = run_control::submit(
+        &state,
+        &id,
+        caller,
+        request_key(&headers)?,
+        run_control::Signal::Cancel {},
+    )
+    .await?;
+    let task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id))?;
+    let mut result = prompt_run(&task);
+    result["control"] = receipt;
+    Ok(Json(result))
 }
 
 pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRecord, ServerError> {
-    let task = state
-        .store
-        .cancel_task(id, &now())
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.into()))?;
-    state.pending_run_approvals.cancel_for_run(id).await;
-    if matches!(task.status.as_str(), "cancel_requested" | "cancelled") {
-        user_tasks::interrupt_actions(state, &task).await?;
-    }
+    run_control::cancel(state, id, run_control::Caller::internal("scheduler"), None).await
+}
+
+pub(super) async fn release_cancelled_approvals(
+    state: &AppState,
+    id: &str,
+) -> Result<(), ServerError> {
     // The store cancelled request_cancel descendants in the same transaction;
     // release any approval prompt they were waiting on as well.
     let mut stack = vec![id.to_owned()];
     let mut visited = 0usize;
     while let Some(parent) = stack.pop() {
+        state.pending_run_approvals.cancel_for_run(&parent).await;
+        if let Some(task) = state.store.get_task(&parent).await? {
+            if matches!(task.status.as_str(), "cancel_requested" | "cancelled") {
+                user_tasks::interrupt_actions(state, &task).await?;
+            }
+        }
         for link in state.store.run_children(&parent).await? {
             if link.on_parent_cancel != cuemesh_persist::REQUEST_CANCEL || visited >= 1000 {
                 continue;
             }
             visited += 1;
-            state
-                .pending_run_approvals
-                .cancel_for_run(&link.run_id)
-                .await;
             stack.push(link.run_id);
         }
     }
-    Ok(task)
+    Ok(())
 }
 
 pub(super) fn terminal(status: &str) -> bool {
@@ -1090,7 +1108,22 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .get("acp")
             .filter(|_| !model_api::is_model_api_agent(agent))
         {
-            Some(entrypoint) => task_workspace::prepare(state, &task, entrypoint).await,
+            Some(entrypoint) => {
+                if state.store.taken_over(&task.id).await? {
+                    let session = task
+                        .session_id
+                        .as_deref()
+                        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+                    run_execution_with_receipt_finalization(
+                        state,
+                        &task,
+                        session,
+                        run_control::wait_for_runtime(state.store.as_ref(), &task),
+                    )
+                    .await?;
+                }
+                task_workspace::prepare(state, &task, entrypoint).await
+            }
             None => Ok(None),
         }
     }
@@ -1295,6 +1328,8 @@ pub(super) async fn fallback_decision(
                     | "openmausbot.needs_approval"
                     | "prompt.approval.requested"
                     | "prompt.approval.resolved"
+                    | "prompt.input.requested"
+                    | "prompt.input.resolved"
             )
     });
     let owns_worktree = worktree_reclaim::has_owned_worktree(state, &task.id).await;
@@ -1649,12 +1684,14 @@ pub(super) async fn work_attempt(
         ));
     }
     let mut media = images::publication::Turn::default();
-    let (output, usage) = run_execution_with_receipt_finalization(
-        state,
-        task,
-        session_id,
-        prompt_acp_session(state, task, session_id, &user, &mut media),
-    )
+    let (output, usage) = run_execution_with_receipt_finalization(state, task, session_id, async {
+        run_control::wait_for_runtime(state.store.as_ref(), task).await?;
+        let output = prompt_acp_session(state, task, session_id, &user, &mut media).await?;
+        // An autonomous provider may finish while held. Keep the lease alive
+        // until hand-back before publishing or admitting downstream work.
+        run_control::wait_for_runtime(state.store.as_ref(), task).await?;
+        Ok(output)
+    })
     .await?;
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
@@ -1762,14 +1799,18 @@ pub(super) async fn run_events(
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
-    let task = state
-        .store
-        .get_task(&id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
-    let session_id = task
-        .session_id
-        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    let session_id = match state.store.get_task(&id).await? {
+        Some(task) => task.session_id,
+        None => {
+            state
+                .store
+                .get_run(&id)
+                .await?
+                .ok_or_else(|| ServerError::NotFound(id.clone()))?
+                .session_id
+        }
+    }
+    .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     let stream = subscribe(
         state.clone(),
         session_id,
@@ -1850,7 +1891,16 @@ fn subscribe_with_reads(
             }
             let finished = if let Some(id) = &run_id {
                 match state.store.get_task(id).await {
-                    Ok(task) => task.is_none_or(|task| terminal(&task.status)),
+                    Ok(Some(task)) => terminal(&task.status),
+                    Ok(None) => match state.store.get_run(id).await {
+                        Ok(run) => {
+                            run.is_none_or(|r| r.finished_at.is_some() || r.status != "running")
+                        }
+                        Err(error) => {
+                            let _ = send.send(Err(error)).await;
+                            break;
+                        }
+                    },
                     Err(error) => {
                         let _ = send.send(Err(error)).await;
                         break;

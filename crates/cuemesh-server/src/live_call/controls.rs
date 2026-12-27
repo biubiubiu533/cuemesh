@@ -1,32 +1,75 @@
 //! Controls have no prompt, task or permission to speak through the model.
 //! Keep the compact receipt separate so replay cannot act on the next run.
 use super::*;
+use cuemesh_core::platform::{Principal, DEFAULT_TENANT_ID, LOCAL_OWNER_SUBJECT};
 use cuemesh_persist::user_tasks::{ControlEvent, ControlStep};
 
 pub(super) type Reply = (StatusCode, Json<Value>);
 
-pub(super) struct Control {
+pub(super) struct Control<'a> {
     event: ControlEvent,
+    principal: &'a Principal,
 }
 
-impl Control {
-    pub fn new(call: &ActiveCall, req: &UtteranceRequest) -> Self {
+impl<'a> Control<'a> {
+    /// The run ledger deduplicates per run. Bind the HTTP interrupt to the
+    /// conversation too, before selecting the active run, so a retry cannot
+    /// interrupt the next queued request.
+    pub fn interrupt(call: &ActiveCall, key: &str, principal: &'a Principal) -> Self {
         Self {
+            principal,
             event: ControlEvent {
                 session_id: call.session_id.clone(),
                 call_id: call.call_id.clone(),
-                event_id: req.utterance_id.clone(),
-                digest: reconnect::digest(req),
+                event_id: format!("interrupt_{}", conversations::digest(&json!(key))),
+                digest: conversations::digest(&json!(["interrupt", principal.subject_id, key])),
             },
         }
     }
 
+    pub fn new(call: &ActiveCall, req: &UtteranceRequest, principal: &'a Principal) -> Self {
+        // The legacy receipt was already isolated by account. Preserve its
+        // fingerprint for the canonical principal of each account. Distinct
+        // subjects inside that scope must never replay one another's controls.
+        let canonical = if principal.tenant_id == DEFAULT_TENANT_ID {
+            principal.subject_id == LOCAL_OWNER_SUBJECT
+        } else {
+            principal.subject_id == format!("account:{}", principal.tenant_id)
+        };
+        let mut digest = reconnect::digest(req);
+        if !canonical {
+            digest = conversations::digest(&json!([principal.subject_id, digest]));
+        }
+        Self {
+            principal,
+            event: ControlEvent {
+                session_id: call.session_id.clone(),
+                call_id: call.call_id.clone(),
+                event_id: req.utterance_id.clone(),
+                digest,
+            },
+        }
+    }
+
+    fn checked(&self, receipt: Value) -> Result<Reply, LiveCallError> {
+        if (receipt["approvalId"].is_string() || receipt["control"] == "model")
+            && !self.principal.has_role("owner")
+        {
+            return Err(LiveCallError::Forbidden);
+        }
+        Ok((StatusCode::ACCEPTED, Json(receipt)))
+    }
+
     pub async fn replay(&self, state: &AppState) -> Result<Option<Reply>, LiveCallError> {
-        Ok(state
+        if self.principal.tenant_id != state.account_id {
+            return Err(LiveCallError::Forbidden);
+        }
+        state
             .store
             .voice_control(self.event.clone(), ControlStep::Read)
             .await?
-            .map(|receipt| (StatusCode::ACCEPTED, Json(receipt))))
+            .map(|receipt| self.checked(receipt))
+            .transpose()
     }
 
     /// Reserve before a model change, approval or stop. If a process dies
@@ -38,6 +81,11 @@ impl Control {
         kind: &str,
         operation: impl Future<Output = Result<Reply, LiveCallError>>,
     ) -> Result<Reply, LiveCallError> {
+        if self.principal.tenant_id != state.account_id
+            || (matches!(kind, "approval" | "model") && !self.principal.has_role("owner"))
+        {
+            return Err(LiveCallError::Forbidden);
+        }
         {
             let _guard = call.enter(state).await?;
             if let Some(prior) = state
@@ -45,7 +93,7 @@ impl Control {
                 .voice_control(self.event.clone(), ControlStep::Reserve)
                 .await?
             {
-                return Ok((StatusCode::ACCEPTED, Json(prior)));
+                return self.checked(prior);
             }
         }
         let (status, Json(mut result)) = operation.await?;
@@ -77,7 +125,7 @@ pub(super) fn kind(req: &UtteranceRequest) -> Option<&'static str> {
     let text = req.text.trim();
     if is_live_cancel_intent(text) {
         Some("stop")
-    } else if standalone_approval(text) != VoiceApprovalIntent::Other {
+    } else if parse_voice_approval_intent(text) != VoiceApprovalIntent::Other {
         Some("approval")
     } else if req.user_task.is_none() && is_live_progress_query(text) {
         Some("status")

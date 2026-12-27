@@ -162,7 +162,14 @@ impl ActiveCall {
                 self.queued_runs.lock().await.push_back(observed);
             }
             drop(active);
-            let receipt = execution::Utterance::from_run(&run, None);
+            let task_id = state
+                .store
+                .task_for_run(&run.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|t| t.id);
+            let receipt = execution::Utterance::from_run(&run, task_id);
             spawn_reply_follower(
                 state.clone(),
                 self.clone(),
@@ -213,6 +220,57 @@ pub(super) fn digest(req: &UtteranceRequest) -> String {
             .push(json!({"notification":policy}));
     }
     conversations::digest(&data)
+}
+
+/// Project current questions and takeover state from the scoped run ledger.
+/// Reattach observers only. Answers still require an explicit run control.
+pub(super) async fn snapshot(
+    state: &AppState,
+    session: &str,
+    verify_host: bool,
+) -> Result<Value, ServerError> {
+    let mut recovery = if verify_host {
+        user_tasks::recover(state, session).await?
+    } else {
+        user_tasks::local_snapshot(state, session).await?
+    };
+    let mut pending = Vec::new();
+    let mut held = false;
+    if let Some(runs) = recovery["active_runs"].as_array_mut() {
+        for run in runs {
+            let Some(id) = run["id"].as_str() else {
+                continue;
+            };
+            let taken = state.store.taken_over(id).await?;
+            let questions = state.store.pending_questions(Some(id), 1).await?;
+            let question = questions
+                .into_iter()
+                .find(|q| q.session_id == session && q.run_id == id);
+            held |= taken;
+            run["taken_over"] = json!(taken);
+            if let Some(question) = question {
+                run["waiting_reason"] = json!("waiting_for_input");
+                pending.push(question);
+            }
+        }
+    }
+    let approvals = state.pending_run_approvals.for_session(session).await;
+    if held || !pending.is_empty() || !approvals.is_empty() {
+        recovery["can_offer_resume"] = json!(false);
+    }
+    if let Some(ids) = recovery["pending_approval_ids"].as_array_mut() {
+        for approval in approvals {
+            if !ids
+                .iter()
+                .any(|id| id.as_str() == Some(approval.approval_id.as_str()))
+            {
+                ids.push(json!(approval.approval_id));
+            }
+        }
+    }
+    recovery["waiting_for_input"] = json!(!pending.is_empty());
+    recovery["pending_inputs"] = json!(pending);
+    Ok(recovery)
 }
 
 fn spoken_task(recovery: &Value) -> Option<&Value> {

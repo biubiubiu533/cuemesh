@@ -192,6 +192,7 @@ pub(crate) fn record_progress(
         .as_str()
         .or_else(|| event.data["tool_call_id"].as_str())
         .or_else(|| event.data["approval_id"].as_str())
+        .or_else(|| event.data["request_id"].as_str())
         .or_else(|| event.data["tool"].as_str())
         .unwrap_or(&event.event_type);
     let mut cp = new_checkpoint(db, task, &event.created_at, name, step)?;

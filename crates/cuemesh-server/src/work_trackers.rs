@@ -149,6 +149,13 @@ async fn reconcile_session_state(
     }
     if let Some(super_id) = &session.super_run_id {
         if let Ok(rec) = superagent::load_super_run(state, super_id).await {
+            if superagent::waiting_for_input(state, &rec)
+                .await
+                .unwrap_or(false)
+            {
+                next.state = AgentSessionState::NeedsInput;
+                return next;
+            }
             next.state = match rec.status.as_str() {
                 "completed" => AgentSessionState::Completed,
                 "failed" | "cancelled" => AgentSessionState::Failed,
@@ -2577,6 +2584,19 @@ pub(crate) async fn needs_you_inbox(state: &AppState, limit: usize) -> Result<Va
     let mut failed_run_count = 0usize;
     let mut tracker_attention_count = 0usize;
 
+    let questions = state.store.pending_questions(None, 100).await?;
+    let input_count = questions.len();
+    for question in questions {
+        let ts = parse_ts_ms(Some(&question.created_at));
+        let mut entry = serde_json::to_value(&question)?;
+        entry["id"] = json!(question.request_id);
+        entry["kind"] = json!("input_request");
+        entry["priority"] = json!("urgent");
+        entry["title"] = json!(question.question);
+        entry["ts_ms"] = json!(ts);
+        entries.push((0, ts, entry));
+    }
+
     // 1. Pending durable PolicyGuard / tool approvals.
     if let Ok(approvals) = state.store.list_approvals().await {
         for apr in approvals.into_iter().filter(|a| a.status == "pending") {
@@ -2666,6 +2686,7 @@ pub(crate) async fn needs_you_inbox(state: &AppState, limit: usize) -> Result<Va
         "total": items.len(),
         "counts": {
             "approvals": approval_count,
+            "input_requests": input_count,
             "tracker_attention": tracker_attention_count,
             "failed_runs": failed_run_count,
         },

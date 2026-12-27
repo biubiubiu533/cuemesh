@@ -32,8 +32,12 @@ impl Window {
         state: &AppState,
         call: &ActiveCall,
         req: &UtteranceRequest,
+        principal: &cuemesh_core::platform::Principal,
     ) -> Result<Admission, LiveCallError> {
-        let hash = conversations::digest(&json!(req.text.trim().to_lowercase()));
+        let hash = conversations::digest(&json!([
+            principal.subject_id,
+            req.text.trim().to_lowercase()
+        ]));
         let digest = reconnect::digest(req);
         let (mut result, same_key) = {
             let mut entries = self.0.lock().await;
@@ -88,7 +92,7 @@ impl Window {
         } else if let Some(kind) = response["control"].as_str().filter(|_| !same_key) {
             // Remember the second transport ID too. Replaying a peer's echo
             // on a replacement call must not stop or approve unrelated work.
-            let (_, Json(mut duplicate)) = controls::Control::new(call, req)
+            let (_, Json(mut duplicate)) = controls::Control::new(call, req, principal)
                 .apply(state, call, kind, async {
                     Ok((StatusCode::ACCEPTED, Json(response.clone())))
                 })

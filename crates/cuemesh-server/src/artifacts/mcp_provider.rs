@@ -7,8 +7,8 @@ use super::store::ArtifactStoreError;
 use super::types::*;
 use crate::accounts::ScopedState;
 use crate::{
-    context_recall, conversations, evolution_engine, mcp_skills, superagent, surface_bridge,
-    workflows, AppState, ServerError,
+    context_recall, conversations, evolution_engine, mcp_skills, run_control, superagent,
+    surface_bridge, workflows, AppState, ServerError,
 };
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -312,7 +312,7 @@ pub(crate) async fn dispatch_tool(
         "cuemesh_delegate" => call_super_delegate(state, principal, headers, &args)
             .await
             .map_err(|e| e.to_string()),
-        "cuemesh_subagent" => call_super_subagent(state, &args)
+        "cuemesh_subagent" => call_super_subagent(state, principal, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_tracker" => call_super_tracker(state, principal, headers, &args)
@@ -321,7 +321,7 @@ pub(crate) async fn dispatch_tool(
         "cuemesh_status" => call_super_status(state, &args)
             .await
             .map_err(|e| e.to_string()),
-        "cuemesh_cancel" => call_super_cancel(state, &args)
+        "cuemesh_cancel" => call_super_cancel(state, principal, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_approve" => call_super_approve(state, principal, &args)
@@ -804,7 +804,11 @@ async fn call_super_delegate(
     Ok(receipt)
 }
 
-async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+async fn call_super_subagent(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Value,
+) -> Result<Value, ServerError> {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "spawn" => {
@@ -957,7 +961,16 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                         "cuemesh_subagent cancel requires 'child_session_id'".into(),
                     )
                 })?;
-            crate::subagents::cancel_subagent(state, child_session_id).await
+            crate::subagents::cancel_subagent(
+                state,
+                child_session_id,
+                run_control::Caller {
+                    principal,
+                    source: "mcp",
+                },
+                args["idempotency_key"].as_str(),
+            )
+            .await
         }
         other => Err(ServerError::InvalidRequest(format!(
             "unknown subagent action '{other}' (use spawn, list, inspect, send, or cancel)"
@@ -1160,7 +1173,10 @@ async fn call_super_status(state: &AppState, args: &Value) -> Result<Value, Serv
     loop {
         if id.starts_with("super_") {
             let rec = superagent::load_super_run(state, id).await?;
-            if conversations::terminal(&rec.status) || tokio::time::Instant::now() >= deadline {
+            if conversations::terminal(&rec.status)
+                || tokio::time::Instant::now() >= deadline
+                || superagent::waiting_for_input(state, &rec).await?
+            {
                 return Ok(superagent::super_run_receipt(state, &rec).await);
             }
         } else {
@@ -1169,8 +1185,13 @@ async fn call_super_status(state: &AppState, args: &Value) -> Result<Value, Serv
                 .get_task(id)
                 .await?
                 .ok_or_else(|| ServerError::NotFound(id.into()))?;
-            if conversations::terminal(&task.status) || tokio::time::Instant::now() >= deadline {
+            if conversations::terminal(&task.status)
+                || task.waiting_reason.as_deref() == Some("waiting_for_input")
+                || tokio::time::Instant::now() >= deadline
+            {
                 let mut view = conversations::prompt_run(&task);
+                view["taken_over"] = json!(state.store.taken_over(id).await?);
+                view["questions"] = json!(state.store.pending_questions(Some(id), 1).await?);
                 if task.status == "completed" {
                     view["output"] = json!(conversations::run_output(state, &task).await?);
                 }
@@ -1181,16 +1202,33 @@ async fn call_super_status(state: &AppState, args: &Value) -> Result<Value, Serv
     }
 }
 
-async fn call_super_cancel(state: &AppState, args: &Value) -> Result<Value, ServerError> {
-    let id = args
-        .get("id")
-        .and_then(Value::as_str)
+async fn call_super_cancel(
+    state: &AppState,
+    principal: Option<&Principal>,
+    args: &Value,
+) -> Result<Value, ServerError> {
+    let id = args["id"]
+        .as_str()
+        .or_else(|| args["run_id"].as_str())
         .ok_or_else(|| ServerError::InvalidRequest("cuemesh_cancel requires 'id'".into()))?;
+    let caller = run_control::Caller {
+        principal,
+        source: "mcp",
+    };
+    let key = args["idempotency_key"].as_str();
     if id.starts_with("super_") {
-        return superagent::cancel_super_run_internal(state, id).await;
+        return superagent::cancel_super_run_internal(state, id, caller, key).await;
     }
-    let cancelled = conversations::request_cancel(state, id).await?;
-    Ok(conversations::prompt_run(&cancelled))
+    let receipt =
+        run_control::submit(state, id, caller, key, run_control::Signal::Cancel {}).await?;
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.into()))?;
+    let mut result = conversations::prompt_run(&task);
+    result["control"] = receipt;
+    Ok(result)
 }
 
 pub(crate) fn require_human_approval_actor(
@@ -1211,7 +1249,9 @@ async fn call_super_approve(
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "list" => {
-            require_human_approval_actor(principal)?;
+            if args.get("account_id").is_some() {
+                require_human_approval_actor(principal)?;
+            }
             let target =
                 crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
                     .await?;
@@ -1246,61 +1286,42 @@ async fn call_super_approve(
                     ServerError::InvalidRequest("approval_id is required for decide".into())
                 })?;
             let decision = args.get("decision").and_then(Value::as_str);
-            if let Some(dec) = decision {
-                if dec != "allow" && dec != "deny" {
-                    return Err(ServerError::InvalidRequest(
-                        "decision must be allow or deny".into(),
-                    ));
-                }
-            }
-            if let Some(run_id) = args.get("run_id").and_then(Value::as_str) {
-                let option_id = args.get("option_id").and_then(Value::as_str);
-                if let Some(chosen_option) = target
-                    .pending_run_approvals
-                    .resolve_pending_with_decision(
-                        &target,
-                        run_id,
-                        approval_id,
-                        option_id,
-                        decision,
-                        "mcp",
-                        &actor,
-                    )
-                    .await?
-                {
-                    return Ok(json!({
-                        "resolved": true,
-                        "run_id": run_id,
-                        "approval_id": approval_id,
-                        "option_id": chosen_option,
-                        "decided_by": actor,
-                    }));
-                }
-            }
-            let decision = decision.ok_or_else(|| {
-                ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
-            })?;
-            let mut approval = target
-                .store
-                .get_approval(approval_id)
-                .await?
-                .ok_or_else(|| ServerError::NotFound(approval_id.into()))?;
-            if approval.status != "pending" {
-                return Err(ServerError::InvalidRequest(format!(
-                    "approval '{approval_id}' is already decided (status: {})",
-                    approval.status
-                )));
-            }
-            approval.status = if decision == "allow" {
-                "approved".into()
-            } else {
-                "denied".into()
+            let caller = run_control::Caller {
+                principal,
+                source: "mcp",
             };
-            approval.decided_by = Some(actor);
-            approval.decided_at = Some(crate::now());
-            if !target.store.decide_pending_approval(&approval).await? {
-                return Err(ServerError::Conflict("approval already decided".into()));
+            let key = args["idempotency_key"].as_str();
+            if let Some(run_id) = args["run_id"].as_str() {
+                let receipt = run_control::submit(
+                    &target,
+                    run_id,
+                    caller,
+                    key,
+                    run_control::Signal::ApprovalDecision(run_control::Decision {
+                        approval_id: approval_id.into(),
+                        decision: decision.map(str::to_owned),
+                        option_id: args["option_id"].as_str().map(str::to_owned),
+                        value: args["value"].as_str().map(str::to_owned),
+                    }),
+                )
+                .await?;
+                return match receipt["outcome"].as_str() {
+                    Some("resolved") => Ok(json!({
+                        "resolved":true, "run_id":run_id,"approval_id":approval_id,
+                        "option_id":receipt["option_id"], "decided_by":actor, "control":receipt,
+                    })),
+                    Some("approved" | "denied") => Ok(json!({
+                        "approval":target.store.get_approval(approval_id).await?, "control":receipt,
+                    })),
+                    _ => Err(ServerError::Conflict(
+                        "approval is not pending on this run".into(),
+                    )),
+                };
             }
+            let decision =
+                decision.ok_or_else(|| ServerError::InvalidRequest("decision required".into()))?;
+            let approval =
+                run_control::decide_durable(&target, caller, approval_id, decision, key).await?;
             Ok(json!({ "approval": approval }))
         }
         other => Err(ServerError::InvalidRequest(format!(
@@ -2598,7 +2619,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
-                "properties": { "id": { "type": "string" } },
+                "properties": { "id": { "type": "string" }, "idempotency_key": { "type": "string" } },
                 "additionalProperties": false
             }
         }),
@@ -2613,6 +2634,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "session_id": { "type": "string" },
                     "approval_id": { "type": "string" },
                     "option_id": { "type": "string" },
+                    "idempotency_key": { "type": "string" },
+                    "value": { "type": "string" },
                     "decision": { "type": "string", "enum": ["allow", "deny"] },
                     "account_id": { "type": "string", "description": "Isolated account scope to resolve after owner authentication." }
                 },

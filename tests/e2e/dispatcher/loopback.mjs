@@ -53,6 +53,7 @@ agents:
 function environment(root, token) {
   const env = {
     CUEMESH_HOME: root, CUEMESH_TOKEN: token, CUEMESH_AUTO_UPGRADE: 'off',
+    CUEMESH_ACCOUNTS_DIR: join(root, 'accounts'), CUEMESH_PERSONAL_DIR: join(root, 'personal'),
     HOME: root, USERPROFILE: root, LOCALAPPDATA: root, APPDATA: root,
     TMP: root, TEMP: root, TMPDIR: root, PATH: '', TOKIO_WORKER_THREADS: '2',
   }

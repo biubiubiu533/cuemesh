@@ -205,6 +205,7 @@ async fn check_rewind(db: &dyn Store) {
 
 #[tokio::test]
 async fn sqlite_scheduler_upgrade_and_rewind() {
+    const LATEST: i64 = 8;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scheduler.sqlite");
     let db = SqliteStore::open(&path).unwrap();
@@ -216,7 +217,7 @@ async fn sqlite_scheduler_upgrade_and_rewind() {
         raw.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap()
     };
-    assert_eq!(version(), 6);
+    assert_eq!(version(), LATEST);
     raw.execute_batch(REMOVE_CHECKPOINTS).unwrap();
     raw.execute_batch(
         "DROP TABLE external_event_receipts; DROP TABLE external_bindings;
@@ -225,13 +226,13 @@ async fn sqlite_scheduler_upgrade_and_rewind() {
     .unwrap();
     let db = SqliteStore::open(&path).unwrap();
     db.migrate().await.unwrap();
-    assert_eq!(version(), 6);
+    assert_eq!(version(), LATEST);
     seed_wake(&db).await;
     drop(db);
     raw.execute_batch(REMOVE_CHECKPOINTS).unwrap();
     raw.execute_batch("PRAGMA user_version=5;").unwrap();
     check_rewind(&SqliteStore::open(&path).unwrap()).await;
-    assert_eq!(version(), 6);
+    assert_eq!(version(), LATEST);
 }
 
 #[test]
@@ -258,7 +259,7 @@ fn postgres_scheduler_upgrade_and_rewind() {
             rows.iter()
                 .map(|row| row.get::<_, i64>(0))
                 .collect::<Vec<_>>(),
-            (1..=20).collect::<Vec<_>>()
+            (1..=22).collect::<Vec<_>>()
         );
     };
     let connect =

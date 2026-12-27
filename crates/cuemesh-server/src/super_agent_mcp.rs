@@ -511,6 +511,7 @@ async fn handle_sa_run(
         .and_then(Value::as_str)
         .unwrap_or("status");
     match action {
+        "control" | "controls" => crate::run_control::mcp(state,principal,args).await.map_err(|e|e.to_string()),
         "status" => {
             dispatch_legacy_tool(
                 state,
@@ -568,7 +569,7 @@ async fn handle_sa_run(
             .await
         }
         other => Err(format!(
-            "unknown sa_run action '{other}' (use status, cancel, needs_you, approvals, approve, or deny)"
+            "unknown sa_run action '{other}' (use status, control, controls, cancel, needs_you, approvals, approve, or deny)"
         )),
     }
 }
@@ -1340,11 +1341,15 @@ pub(crate) fn super_agent_tool_descriptors_for(state: &AppState) -> Vec<Value> {
         }),
         json!({
             "name": "sa_run",
-            "description": "Inspect/poll or cascade-cancel runs, read the Orca-style Needs You inbox, and approve or deny PolicyGuard / ACP approvals.",
+            "description": "Inspect or cancel runs, read Needs You and decide approvals. Use control with run_id, kind, idempotency_key and payload, or controls to page receipts and open questions. Answer with request_id and nonempty content. Only the owner can answer, decide, take over or hand back.",
             "inputSchema": {
                 "type": "object",
                 "properties": props(&[
-                    ("action", s_enum(&["status", "cancel", "needs_you", "approvals", "approve", "deny"], Some("status"))),
+                    ("action", s_enum(&["status", "control", "controls", "cancel", "needs_you", "approvals", "approve", "deny"], Some("status"))),
+                    ("kind",s_enum(&["steer","answer","approval_decision","takeover","hand_back","cancel"],None)),
+                    ("idempotency_key",s_str()),
+                    ("payload",s_obj()),
+                    ("after",json!({"type":"integer","minimum":0})),
                     ("id", s_str()),
                     ("wait_secs", json!({ "type": "integer", "minimum": 0, "maximum": 120 })),
                     ("run_id", s_str()),

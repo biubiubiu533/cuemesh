@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test tests/live.test.mjs",
+    "test": "node --experimental-strip-types --test tests/live.test.mjs tests/run-control.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },

@@ -253,6 +253,7 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
         ),
         1
     );
+    assert_eq!(number(&raw, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('run_controls','run_takeovers','run_questions')"), 3);
     assert_eq!(
         number(
             &raw,

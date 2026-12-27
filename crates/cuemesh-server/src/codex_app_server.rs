@@ -5,6 +5,8 @@ use sha2::Digest;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
+mod steering;
+
 const DEFAULT_WARM_IDLE_SECS: u64 = 300;
 const MAX_WARM_SESSIONS: usize = 8;
 
@@ -1109,7 +1111,6 @@ pub(super) async fn prompt<'a>(
 
     let mut turn_params = json!({
         "threadId": &thread_id,
-        "input": input,
     });
     if !was_resumed {
         turn_params["approvalPolicy"] = json!(approval_policy);
@@ -1122,6 +1123,8 @@ pub(super) async fn prompt<'a>(
     if let Some(effort) = effective_effort {
         turn_params["effort"] = json!(effort);
     }
+    let turn_options = turn_params.clone();
+    turn_params["input"] = Value::Array(input);
     let turn_rpc_id = next_rpc_id;
     next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
     // An ephemeral thread without a turn is preflight, not a submitted prompt.
@@ -1160,7 +1163,7 @@ pub(super) async fn prompt<'a>(
             return Err(err);
         }
     };
-    let turn_id = match turn["turn"]["id"].as_str() {
+    let mut turn_id = match turn["turn"]["id"].as_str() {
         Some(id) => id.to_owned(),
         None => {
             process.terminate().await;
@@ -1244,6 +1247,7 @@ pub(super) async fn prompt<'a>(
     let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut active_commands = command_receipts::CommandTracker::default();
     let agent_id_owned = sink.task.agent_id.clone();
+    let mut reusable = true;
     let turn_result = {
         let active_commands = &mut active_commands;
         let turn_future = async {
@@ -1251,11 +1255,19 @@ pub(super) async fn prompt<'a>(
             let mut last_turn_error: Option<String> = None;
             let mut last_error_info: Value = Value::Null;
             let mut retry_error: Option<String> = None;
-            let mut inbox = steer::Inbox::new();
+            let mut inbox = steer::Inbox::new(account_id);
             let mut pending: Option<(u32, String)> = None;
+            let mut rejected = None;
+            let mut tool_calls = steering::Calls::default();
+            let continuation = steering::Continuation {
+                account: account_id,
+                policy_revision: effective_policy_rev,
+                options: &turn_options,
+            };
             loop {
-                let ready =
-                    pending.is_none() && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0;
+                let ready = pending.is_none()
+                    && rejected.is_none()
+                    && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0;
                 let value = match inbox.read(&mut process, Some(sink), ready).await? {
                     steer::Frame::Input(input) => {
                         let rpc = next_rpc_id;
@@ -1273,24 +1285,35 @@ pub(super) async fn prompt<'a>(
                 // Keep consuming deltas, tool events and approval requests while
                 // waiting for the RPC response; exchange() would discard them.
                 if let Some((rpc, id)) = &pending {
-                    if value["id"] == *rpc && value.get("method").is_none() {
-                        let accepted = value["error"].is_null()
-                            && value["result"].is_object()
-                            && value["result"].get("turnId").is_none_or(|v| v == &turn_id);
+                    if let Some(accepted) = steering::reply(&value, *rpc, &turn_id) {
                         sink.store.resolve_input(sink.task, id, accepted).await?;
+                        if !accepted {
+                            rejected = Some(id.clone());
+                        }
                         pending = None;
+                        progress.notify_one();
                         continue;
                     }
                 }
+                let request_matches = value["params"]["threadId"]
+                    .as_str()
+                    .is_none_or(|id| id == thread_id)
+                    && value["params"]["turnId"]
+                        .as_str()
+                        .is_none_or(|id| id == turn_id);
                 handle_approval(
                     &mut process,
                     &value,
-                    Some(sink),
+                    request_matches.then_some(sink),
                     Some(&open_tools),
                     Some(&progress),
                 )
                 .await?;
-                if !session_id_owned.is_empty() {
+                // Form defaults and examples can contain credentials. Only the
+                // projected question belongs in the durable event ledger.
+                if !session_id_owned.is_empty()
+                    && value["method"] != "mcpServer/elicitation/request"
+                {
                     if let Ok(raw) = serde_json::to_string(&value) {
                         context_budget::append_wire_frame(&session_id_owned, "rx", &raw);
                     }
@@ -1333,6 +1356,16 @@ pub(super) async fn prompt<'a>(
                 }
                 if event["threadId"] != thread_id {
                     continue;
+                }
+                if event["turnId"] == turn_id
+                    && matches!(
+                        value["method"].as_str(),
+                        Some("item/started" | "item/completed")
+                    )
+                {
+                    let count =
+                        tool_calls.observe(&event["item"], value["method"] == "item/started");
+                    open_tools.store(count, std::sync::atomic::Ordering::SeqCst);
                 }
                 match value["method"].as_str() {
                     Some("thread/tokenUsage/updated") => {
@@ -1390,7 +1423,6 @@ pub(super) async fn prompt<'a>(
                         let item = &event["item"];
                         let item_type = item["type"].as_str().unwrap_or("");
                         if let Some(kind) = ToolKind::codex(item) {
-                            open_tools.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             if !output.trim().is_empty() {
                                 emit_reply_promote_to_thought(Some(sink), &output).await?;
                                 output.clear();
@@ -1453,11 +1485,6 @@ pub(super) async fn prompt<'a>(
                             let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
                         }
                         if let Some(kind) = ToolKind::codex(item) {
-                            let _ = open_tools.fetch_update(
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::SeqCst,
-                                |open| open.checked_sub(1),
-                            );
                             let tid = item["id"].as_str().unwrap_or("codex_tool");
                             let failed = item["status"].as_str() == Some("failed")
                                 || item.get("error").is_some_and(|e| !e.is_null());
@@ -1514,11 +1541,52 @@ pub(super) async fn prompt<'a>(
                         }
                     }
                     Some("turn/completed") if event["turn"]["id"] == turn_id => {
-                        if let Some((_, id)) = pending.take() {
-                            sink.store.resolve_input(sink.task, &id, false).await?;
+                        if let Some((rpc, id)) = pending.take() {
+                            let reply =
+                                steering::final_reply(&mut inbox, &mut process, rpc, &turn_id)
+                                    .await;
+                            if let Some(accepted) = reply {
+                                sink.store.resolve_input(sink.task, &id, accepted).await?;
+                                if !accepted {
+                                    rejected = Some(id);
+                                }
+                            } else {
+                                // Completion alone cannot tell us whether the
+                                // write landed. Settle it as unconfirmed and
+                                // discard any partially read RPC response.
+                                reusable = false;
+                            }
                         }
                         let status = event["turn"]["status"].as_str().unwrap_or("failed");
                         if status == "completed" {
+                            // A turn-scoped automation grant cannot be reused by
+                            // a new run. Keep its continuation on this lease and
+                            // thread. Stable contracts use the normal scheduler.
+                            if reusable
+                                && automation_mcp::enabled(entry)
+                                && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0
+                            {
+                                if let Some(next) = continuation
+                                    .start(
+                                        &mut process,
+                                        sink,
+                                        rejected.as_deref(),
+                                        &turn_id,
+                                        &mut next_rpc_id,
+                                    )
+                                    .await?
+                                {
+                                    emit_reply_promote_to_thought(Some(sink), &output).await?;
+                                    output.clear();
+                                    last_turn_error = None;
+                                    last_error_info = Value::Null;
+                                    retry_error = None;
+                                    rejected = None;
+                                    turn_id = next;
+                                    progress.notify_one();
+                                    continue;
+                                }
+                            }
                             if policy_readback_committed {
                                 let _ = runtime_policy::record_native_readback(
                                     sink.store,
@@ -1588,7 +1656,7 @@ pub(super) async fn prompt<'a>(
 
     match turn_result {
         Ok(output) => {
-            if let Some((pool, lane)) = warm {
+            if let Some((pool, lane)) = warm.filter(|_| reusable) {
                 pool.put(
                     lane,
                     WarmCodexEntry {
@@ -1903,21 +1971,8 @@ fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
                     ]
                 }));
             }
-            // Binary Allow/Decline cards cannot supply form inputs; decline schemas that request fields.
-            let requests_form_fields = params
-                .get("requestedSchema")
-                .and_then(Value::as_object)
-                .is_some_and(|schema| {
-                    schema
-                        .get("required")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| !arr.is_empty())
-                        || schema
-                            .get("properties")
-                            .and_then(Value::as_object)
-                            .is_some_and(|props| !props.is_empty())
-                });
-            if requests_form_fields {
+            // Structured forms use their own durable waiter, never a binary approval.
+            if mode != "form" || run_control::form_request(params) {
                 return None;
             }
             Some(json!({
@@ -1969,7 +2024,7 @@ fn format_codex_approval_reply(
             }),
         },
         "mcpServer/elicitation/request" => match selected_option {
-            Some("accept") => {
+            Some("accept") if !run_control::form_request(params) => {
                 let is_url = params.get("mode").and_then(Value::as_str) == Some("url");
                 json!({
                     "id": id,
@@ -2016,17 +2071,27 @@ async fn handle_approval(
 ) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
-        let reply = if let (Some(delta_sink), Some(approval_req)) =
-            (sink, build_codex_approval_request(method, params))
-        {
+        let form = method == "mcpServer/elicitation/request" && run_control::form_request(params);
+        let approval = build_codex_approval_request(method, params);
+        let reply = if let Some(delta_sink) = sink.filter(|_| form || approval.is_some()) {
             if let Some(open) = open_tools {
                 open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             if let Some(p) = progress {
                 p.notify_one();
             }
-            let outcome =
-                run_approvals::request_acp_permission(delta_sink, &approval_req, None).await;
+            let reply = if let Some(request) = approval {
+                let outcome =
+                    run_approvals::request_acp_permission(delta_sink, &request, None).await?;
+                let selected = outcome
+                    .as_ref()
+                    .filter(|v| v["outcome"] == "selected")
+                    .and_then(|v| v["optionId"].as_str());
+                format_codex_approval_reply(id, method, params, selected)
+            } else {
+                json!({"id":id,"result":run_control::request_form(delta_sink, params).await?})
+            };
+            run_control::wait_for_runtime(delta_sink.store, delta_sink.task).await?;
             if let Some(open) = open_tools {
                 let _ = open.fetch_update(
                     std::sync::atomic::Ordering::SeqCst,
@@ -2037,12 +2102,7 @@ async fn handle_approval(
             if let Some(p) = progress {
                 p.notify_one();
             }
-            let selected = outcome.ok().flatten().and_then(|v| {
-                (v.get("outcome").and_then(Value::as_str) == Some("selected"))
-                    .then(|| v.get("optionId").and_then(Value::as_str).map(str::to_owned))
-                    .flatten()
-            });
-            format_codex_approval_reply(id, method, params, selected.as_deref())
+            reply
         } else {
             format_codex_approval_reply(id, method, params, None)
         };
@@ -2774,7 +2834,7 @@ mod image_tests {
         );
         assert!(
             form_with_fields.is_none(),
-            "form elicitation requiring fields must decline cleanly instead of sending empty content"
+            "a structured question must never be offered as a binary approval"
         );
     }
 

@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("external_wakes.sql"),
     include_str!("task_checkpoints.sql"),
     include_str!("user_tasks.sql"),
+    include_str!("run_control.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -256,6 +257,7 @@ macro_rules! dispatch {
 }
 
 mod checkpoints;
+mod control;
 #[path = "external_wakes_postgres.rs"]
 mod external_wakes_postgres;
 #[path = "user_tasks/postgres.rs"]
@@ -263,6 +265,24 @@ mod user_task_store;
 
 #[async_trait]
 impl SteerStore for PostgresStore {
+    async fn dispatch_message(
+        &self,
+        turn: &TaskRecord,
+        key_hash: &str,
+        input: SteerInput,
+        live: Option<&str>,
+    ) -> Result<(TaskRecord, Option<SteerInput>), PersistError> {
+        let (turn, key_hash, live) = (turn.clone(), key_hash.to_owned(), live.map(str::to_owned));
+        dispatch!(
+            self,
+            SteerStore::dispatch_message,
+            &turn,
+            &key_hash,
+            input,
+            live.as_deref()
+        )
+    }
+
     async fn dispatcher_snapshot(
         &self,
         session: &str,
@@ -288,6 +308,19 @@ impl SteerStore for PostgresStore {
     async fn reserve_input(&self, task: &TaskRecord) -> Result<Option<SteerInput>, PersistError> {
         let task = task.clone();
         dispatch!(self, SteerStore::reserve_input, &task)
+    }
+    async fn reserve_next_turn(
+        &self,
+        task: &TaskRecord,
+        rejected: Option<&str>,
+    ) -> Result<Option<SteerInput>, PersistError> {
+        let (task, rejected) = (task.clone(), rejected.map(str::to_owned));
+        dispatch!(
+            self,
+            SteerStore::reserve_next_turn,
+            &task,
+            rejected.as_deref()
+        )
     }
     async fn resolve_input(
         &self,
@@ -931,6 +964,15 @@ impl Store for PostgresStore {
         let task = task.to_owned();
         let message = message.to_owned();
         dispatch!(self, Store::start_prompt_attempt, &task, &message)
+    }
+
+    async fn record_sent_prompt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        let (task, message) = (task.clone(), message.clone());
+        dispatch!(self, Store::record_sent_prompt, &task, &message)
     }
 
     async fn append_prompt_delta(

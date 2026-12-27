@@ -6,7 +6,7 @@ const MAX_APPROVAL_TEXT_BYTES: usize = 64 * 1024;
 type PendingMap = HashMap<(String, String), PendingApprovalEntry>;
 
 #[derive(Clone, Default)]
-pub(crate) struct PendingRunApprovals(Arc<Mutex<PendingMap>>);
+pub(crate) struct PendingRunApprovals(Arc<Mutex<PendingMap>>, run_control::Pending);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApprovalReply {
@@ -67,6 +67,8 @@ pub(super) struct DecideRunApprovalInput {
     option_id: String,
     #[serde(default)]
     value: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     #[serde(default)]
     account_id: Option<String>,
 }
@@ -172,13 +174,18 @@ pub(super) fn has_allow_option(request: &Value) -> bool {
 pub(crate) struct PreparedApproval {
     slot: Arc<ApprovalSlot>,
     task: TaskRecord,
-    chosen: String,
+    chosen: Option<String>,
+    expires_at_unix: i64,
     value: Option<String>,
-    source: &'static str,
+    source: String,
     decided_by: String,
 }
 
 impl PendingRunApprovals {
+    pub(super) fn controls(&self) -> &run_control::Pending {
+        &self.1
+    }
+
     pub(crate) async fn cancel_for_run(&self, run_id: &str) -> usize {
         let mut guard = self.0.lock().await;
         let before = guard.len();
@@ -186,6 +193,7 @@ impl PendingRunApprovals {
         before.saturating_sub(guard.len())
     }
 
+    #[cfg(test)]
     pub(crate) async fn cancel_for_session(&self, session_id: &str) -> usize {
         let mut guard = self.0.lock().await;
         let before = guard.len();
@@ -244,6 +252,7 @@ impl PendingRunApprovals {
     /// explicit `allow` / `deny` decision. Rejects mismatched `option_id`
     /// selections (e.g. passing an allow option to `sa_run(deny)`).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) async fn resolve_pending_with_decision(
         &self,
         state: &AppState,
@@ -268,6 +277,7 @@ impl PendingRunApprovals {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) async fn resolve_pending_with_value(
         &self,
         state: &AppState,
@@ -322,7 +332,7 @@ impl PendingRunApprovals {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_decision_with_value(
+    pub(crate) async fn prepare_decision_with_value(
         &self,
         state: &AppState,
         run_id: &str,
@@ -330,7 +340,7 @@ impl PendingRunApprovals {
         option_id: Option<&str>,
         decision: Option<&str>,
         value: Option<&str>,
-        source: &'static str,
+        source: &str,
         actor: &str,
     ) -> Result<Option<PreparedApproval>, ServerError> {
         let guard = self.0.lock().await;
@@ -403,6 +413,7 @@ impl PendingRunApprovals {
             .and_then(|opt| classify_entry_option(existing, opt))
             == Some("deny");
         let attempt = existing.attempt;
+        let expires_at_unix = existing.expires_at_unix;
         let slot = existing.slot.clone();
         drop(guard);
 
@@ -418,11 +429,57 @@ impl PendingRunApprovals {
         Ok(Some(PreparedApproval {
             slot,
             task,
-            chosen,
+            chosen: Some(chosen),
+            expires_at_unix,
             value: accepted_value,
-            source,
+            source: source.into(),
             decided_by: actor.to_owned(),
         }))
+    }
+
+    /// A spoken denial on an opaque card must not select an unknown option.
+    /// Fence the exact slot and drop that one sender after the durable receipt.
+    pub(crate) async fn dismiss_voice_request(
+        &self,
+        state: &AppState,
+        pending: &PendingApprovalInspect,
+        actor: &str,
+    ) -> Result<(), ServerError> {
+        let key = (pending.run_id.clone(), pending.approval_id.clone());
+        let missing = || ServerError::NotFound(pending.approval_id.clone());
+        let (slot, attempt, expires_at_unix) = {
+            let map = self.0.lock().await;
+            let entry = map.get(&key).ok_or_else(missing)?;
+            if entry.bound_call != pending.bound_call
+                || entry
+                    .options
+                    .iter()
+                    .any(|o| classify_entry_option(entry, o) == Some("deny"))
+            {
+                return Err(missing());
+            }
+            (entry.slot.clone(), entry.attempt, entry.expires_at_unix)
+        };
+        let task = state
+            .store
+            .get_task(&pending.run_id)
+            .await?
+            .filter(|t| t.status == "running" && t.attempts == attempt)
+            .ok_or_else(missing)?;
+        self.commit_decision(
+            state,
+            PreparedApproval {
+                slot,
+                task,
+                expires_at_unix,
+                chosen: None,
+                value: None,
+                source: "voice".into(),
+                decided_by: actor.into(),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn commit_decision(
@@ -430,6 +487,32 @@ impl PendingRunApprovals {
         state: &AppState,
         prepared: PreparedApproval,
     ) -> Result<String, ServerError> {
+        let chosen = prepared.chosen.clone();
+        let decision = run_control::Decision {
+            approval_id: prepared.slot.key.1.clone(),
+            option_id: chosen.clone(),
+            value: prepared.value.clone(),
+            decision: chosen.is_none().then(|| "deny".into()),
+        };
+        run_control::resolve_prepared(
+            state,
+            &prepared.task.id.clone(),
+            prepared.decided_by.clone(),
+            &prepared.source.clone(),
+            decision,
+            prepared,
+        )
+        .await?;
+        Ok(chosen.unwrap_or_default())
+    }
+
+    pub(crate) async fn commit_control(
+        &self,
+        state: &AppState,
+        prepared: PreparedApproval,
+        control: cuemesh_persist::run_control::Control,
+    ) -> Result<Value, ServerError> {
+        let mut receipt = None;
         let slot = &prepared.slot;
         let session_id = prepared
             .task
@@ -451,13 +534,23 @@ impl PendingRunApprovals {
             );
             // A lost receipt must not produce a second durable decision on retry.
             resolved.id = format!("evt_{}", slot.resolution_id.simple());
-            state
+            let result = state
                 .store
-                .append_prompt_delta(&prepared.task, &resolved)
-                .await
+                .apply_control(
+                    control,
+                    cuemesh_persist::run_control::Effect::RuntimeDecision {
+                        task: Box::new(prepared.task.clone()),
+                        event: resolved,
+                        expires_at_unix: prepared.expires_at_unix,
+                    },
+                )
+                .await?;
+            let accepted = !result.replay && result.receipt["outcome"] == "resolved";
+            receipt = Some(result.receipt);
+            Ok(accepted)
         };
         self.persist_decision(&prepared, write).await?;
-        Ok(prepared.chosen)
+        receipt.ok_or_else(|| ServerError::NotFound(slot.key.1.clone()))
     }
 
     async fn persist_decision(
@@ -495,12 +588,17 @@ impl PendingRunApprovals {
         let mut pending = self.0.lock().await;
         let entry = slot.take(&mut pending).ok_or_else(missing)?;
         // A false receipt fences a stopped or superseded attempt permanently.
-        let reply = ApprovalReply {
-            option_id: prepared.chosen.clone(),
-            value: prepared.value.clone(),
-        };
-        if !stored || !active(&entry) || entry.sender.send(reply).is_err() {
+        if !stored || !active(&entry) {
             return Err(missing());
+        }
+        if let Some(option_id) = &prepared.chosen {
+            entry
+                .sender
+                .send(ApprovalReply {
+                    option_id: option_id.clone(),
+                    value: prepared.value.clone(),
+                })
+                .map_err(|_| missing())?;
         }
         Ok(())
     }
@@ -1035,6 +1133,7 @@ pub(super) async fn request_pi_ui_request(
     }
     match timeout(wait_duration, receiver).await {
         Ok(Ok(selected)) => {
+            run_control::wait_for_runtime(sink.store, sink.task).await?;
             let reply = if let (Some(text), true) = (
                 selected.value,
                 plan.text_option_ids.contains(&selected.option_id),
@@ -1068,31 +1167,35 @@ pub(super) async fn decide(
     accounts::ScopedState(state): accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path((run_id, approval_id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(input): Json<DecideRunApprovalInput>,
 ) -> Result<Json<Value>, ServerError> {
     let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
     let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
-    conversations::identifier(&input.option_id, "option_id")?;
-    target
-        .pending_run_approvals
-        .resolve_pending_with_value(
-            &target,
-            &run_id,
-            &approval_id,
-            Some(&input.option_id),
-            None,
-            input.value.as_deref(),
-            "http",
-            &actor,
-        )
-        .await?
-        .ok_or_else(|| ServerError::NotFound(approval_id.clone()))?;
+    let key = input.idempotency_key.as_deref().or(request_key(&headers)?);
+    let receipt = run_control::submit(
+        &target,
+        &run_id,
+        run_control::Caller::new(&principal, "http"),
+        key,
+        run_control::Signal::ApprovalDecision(run_control::Decision {
+            approval_id: approval_id.clone(),
+            option_id: Some(input.option_id.clone()),
+            value: input.value,
+            decision: None,
+        }),
+    )
+    .await?;
+    if receipt["outcome"] != "resolved" {
+        return Err(ServerError::NotFound(approval_id));
+    }
     Ok(Json(json!({
         "run_id": run_id,
         "approval_id": approval_id,
         "option_id": input.option_id,
         "status": "resolved",
         "decided_by": actor,
+        "control": receipt,
     })))
 }
 

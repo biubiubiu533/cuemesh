@@ -234,12 +234,16 @@ pub(super) async fn get_run(
 
 pub(super) async fn cancel(
     State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     task(&state, &id).await?;
-    let cancelled = request_cancel(&state, &id).await?;
+    let caller = run_control::Caller::new(&principal, "workflow");
+    let key = request_key(&headers)?;
+    let cancelled = run_control::cancel(&state, &id, caller, key).await?;
     if let Some(child) = checkpoint(&state, &id).await?.1.child_run {
-        request_cancel(&state, &child).await?;
+        run_control::cancel(&state, &child, caller, key).await?;
     }
     Ok(Json(view(&state, &cancelled).await?))
 }

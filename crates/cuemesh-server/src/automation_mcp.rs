@@ -51,6 +51,25 @@ impl Scope {
         user_tasks::automation::Turn::from_claim(&self.state, task).await
     }
 
+    async fn wait_for_write(&self) -> Result<(), ServerError> {
+        if self.state.store.taken_over(&self.run).await? {
+            let task = self
+                .state
+                .store
+                .get_task(&self.run)
+                .await?
+                .ok_or(ServerError::Forbidden)?;
+            if task.lease_generation != self.lease_generation || task.agent_id != self.agent {
+                return Err(ServerError::Forbidden);
+            }
+            run_control::wait_for_runtime(self.state.store.as_ref(), &task).await?;
+            if !self.active.load(Ordering::SeqCst) {
+                return Err(ServerError::Forbidden);
+            }
+        }
+        Ok(())
+    }
+
     fn can_read_external_sessions(&self) -> bool {
         self.active.load(Ordering::SeqCst) && allows_external_sessions(&self.state)
     }
@@ -2617,7 +2636,29 @@ async fn rpc(
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
             let args = if args.is_null() { json!({}) } else { args };
-            let outcome = match request["params"]["name"].as_str().unwrap_or_default() {
+            let name = request["params"]["name"].as_str().unwrap_or_default();
+            let allowed = match name {
+                "create_schedule"
+                | "delete_schedule"
+                | "control_desktop_ui"
+                | "suggest_skill"
+                | "create_thread"
+                | "create_project"
+                | "select_project"
+                | "start_coding_thread"
+                | "cancel_coding_run"
+                | "save_collaboration_connection"
+                | "disconnect_collaboration_connection"
+                | "bind_external_task"
+                | "unbind_external_task"
+                | "record_task_note"
+                | "set_task_blocker"
+                | "install_skill"
+                | "control_application" => scope.wait_for_write().await,
+                _ => Ok(()),
+            };
+            let outcome = match name {
+                _ if allowed.is_err() => allowed.map(|_| Value::Null),
                 name if wake_tools::handles(name) => wake_tools::call(&scope, name, args).await,
                 "create_schedule" => create(&scope, args).await,
                 "list_schedules" => list(&scope, args).await,

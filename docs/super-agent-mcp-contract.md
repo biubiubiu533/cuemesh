@@ -135,11 +135,13 @@ Monitor runs, cascade-cancel run trees (ADR 0006), and operate the Orca-style `N
 | `action` | Key Parameters | Effect |
 | --- | --- | --- |
 | `status` *(default)* | `id` (`super_...` or `run_...`), `wait_secs?` (`0..=120`) | Inspect or long-poll a Super Run or prompt run receipt and output. |
-| `cancel` | `id` | Cascade-cancel a Super Run or prompt run and all `request_cancel` descendants. |
+| `control` | `run_id`, `kind`, `idempotency_key`, `payload?`, `account_id?` | Submit an explicit [run control](run-control.md) and return its receipt. |
+| `controls` | `run_id`, `after?`, `limit?`, `account_id?` | Read ordered receipts, takeover state and pending structured questions. |
+| `cancel` | `id`, `idempotency_key?` | Cascade-cancel a Super Run or prompt run and all `request_cancel` descendants. |
 | `needs_you` | `limit?` (`1..=100`) | Unified inbox of pending PolicyGuard approvals, blocked runs, and worker input requests. |
 | `approvals` | `run_id?`, `session_id?` | List durable approvals and live ACP pending run approvals. |
-| `approve` | `approval_id`, `run_id?`, `option_id?`, `decided_by?` | Approve a pending PolicyGuard or ACP approval. |
-| `deny` | `approval_id`, `run_id?`, `option_id?`, `decided_by?` | Deny a pending PolicyGuard or ACP approval. |
+| `approve` | `approval_id`, `run_id?`, `option_id?`, `idempotency_key?` | Approve a pending PolicyGuard or ACP approval as the authenticated owner. |
+| `deny` | `approval_id`, `run_id?`, `option_id?`, `idempotency_key?` | Deny a pending PolicyGuard or ACP approval as the authenticated owner. |
 
 ### 4.4 `sa_issue`
 

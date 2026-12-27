@@ -34,6 +34,7 @@ mod postgres_store;
 pub mod provenance;
 mod reconciliation;
 mod resume;
+pub mod run_control;
 mod sqlite_migration;
 mod steer;
 pub use steer::{SteerInput, SteerStore};
@@ -113,6 +114,7 @@ pub trait Store:
     + external_wakes::ExternalWakeStore
     + task_checkpoints::CheckpointStore
     + user_tasks::UserTaskStore
+    + run_control::ControlStore
     + Send
     + Sync
 {
@@ -408,6 +410,13 @@ pub trait Store:
         message: &MessageRecord,
     ) -> Result<bool, PersistError>;
     async fn start_prompt_attempt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError>;
+    /// Record a completed or uncertain provider send. This is evidence,
+    /// never permission to start an action while the run is taken over.
+    async fn record_sent_prompt(
         &self,
         task: &TaskRecord,
         message: &MessageRecord,
@@ -1440,7 +1449,12 @@ impl Store for RelationalStore {
         task: &TaskRecord,
         message: &MessageRecord,
     ) -> Result<bool, PersistError> {
-        turns::stage_attempt(&mut *self.connection()?, task, message, false)
+        turns::stage_attempt(
+            &mut *self.connection()?,
+            task,
+            message,
+            turns::PromptStage::Prepare,
+        )
     }
 
     async fn start_prompt_attempt(
@@ -1448,7 +1462,25 @@ impl Store for RelationalStore {
         task: &TaskRecord,
         message: &MessageRecord,
     ) -> Result<bool, PersistError> {
-        turns::stage_attempt(&mut *self.connection()?, task, message, true)
+        turns::stage_attempt(
+            &mut *self.connection()?,
+            task,
+            message,
+            turns::PromptStage::BeforeSend,
+        )
+    }
+
+    async fn record_sent_prompt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        turns::stage_attempt(
+            &mut *self.connection()?,
+            task,
+            message,
+            turns::PromptStage::AlreadySent,
+        )
     }
 
     async fn append_prompt_delta(
@@ -1458,26 +1490,8 @@ impl Store for RelationalStore {
     ) -> Result<bool, PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if turns::active_task(&transaction, task, &event.created_at)?.as_deref() != Some("running")
-        {
+        if !turns::append_delta(&transaction, task, event, &event.created_at)? {
             return Ok(false);
-        }
-        turns::write_event(&transaction, event)?;
-        notification::runtime_request(&transaction, task, event)?;
-        task_checkpoints::record_progress(&transaction, task, event)?;
-        user_tasks::on_activity(&transaction, task, event)?;
-        match event.event_type.as_str() {
-            "prompt.approval.requested" => handoff::transition(
-                &transaction,
-                task,
-                "needs_input",
-                Some(&event.id),
-                &event.created_at,
-            )?,
-            "prompt.approval.resolved" => {
-                handoff::transition(&transaction, task, "running", None, &event.created_at)?
-            }
-            _ => {}
         }
         transaction.commit()?;
         Ok(true)
@@ -2247,18 +2261,9 @@ impl Store for RelationalStore {
     ) -> Result<bool, PersistError> {
         let connection = self.connection()?;
         let transaction = connection.begin(true)?;
-        let changed = transaction.execute(
-            "UPDATE approvals SET status=?1, decided_at=?2, decided_by=?3 WHERE id=?4 AND status='pending'",
-            params![approval.status, approval.decided_at, approval.decided_by, approval.id],
-        )?;
-        if changed == 1 {
-            transaction.execute(
-                "DELETE FROM issue_approval_links WHERE approval_id=?1",
-                [&approval.id],
-            )?;
-        }
+        let changed = run_control::decide_pending_in(&transaction, approval)?;
         transaction.commit()?;
-        Ok(changed == 1)
+        Ok(changed)
     }
 
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError> {
@@ -2462,6 +2467,7 @@ const READY_TASK_WHERE: &str = "status IN ('queued', 'retry_wait') AND attempts 
     AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
         AND t.status IN ('failed','cancelled') AND t.last_error=?2
         AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
+    AND NOT EXISTS (SELECT 1 FROM run_takeovers h WHERE h.run_id=ready.id)
     AND (ready.source<>'handoff_wake' OR (
         NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
         AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id

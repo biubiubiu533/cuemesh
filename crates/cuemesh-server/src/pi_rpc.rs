@@ -1695,6 +1695,12 @@ pub(super) async fn prompt(
                 }
                 _ = ready_tick.tick(), if ready => {
                     if let Some(input) = sink.store.reserve_input(sink.task).await? {
+                        run_control::wait_for_runtime(sink.store,sink.task).await?;
+                        let session=sink.task.session_id.as_deref().unwrap_or_default();
+                        if runtime_policy::ensure_session_not_revoked(sink.store,session,&state.scope.account_id).await.is_err() {
+                            sink.store.resolve_input(sink.task,&input.id,false).await?;
+                            continue;
+                        }
                         let steer_id = next_id();
                         if let Err(error) = process
                             .send(json!({
@@ -2471,38 +2477,30 @@ process.stdin.on('end', () => process.exit(0));
             ("cancel", "approval:cancelled", json!({"cancelled": true})),
         ] {
             let task = fake.prepare_task("ask-approval", None);
-            let run_id = task.id.clone();
-            let state_clone = fake.state.clone();
-            let session_id = fake.session.id.clone();
-            let resolver = tokio::spawn(async move {
-                for _ in 0..100 {
-                    let pending = state_clone
-                        .pending_run_approvals
-                        .for_session(&session_id)
-                        .await;
-                    if let Some(card) = pending.iter().find(|c| c.run_id == run_id) {
-                        state_clone
-                            .pending_run_approvals
-                            .resolve_pending_with_decision(
-                                &state_clone,
-                                &run_id,
-                                &card.approval_id,
-                                Some(choice),
-                                None,
-                                "http",
-                                "owner",
-                            )
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                panic!("pending pi extension_ui_request approval never appeared");
-            });
-            let (out, _) = fake.execute_task(&task, None).await.unwrap();
-            resolver.await.unwrap();
+            let resolver = async {
+                let card = crate::steer_tests::wait_for_runtime_event(
+                    &fake.state,
+                    &task,
+                    "prompt.approval.requested",
+                )
+                .await;
+                fake.state
+                    .pending_run_approvals
+                    .resolve_pending_with_decision(
+                        &fake.state,
+                        &task.id,
+                        card["approval_id"].as_str().unwrap(),
+                        Some(choice),
+                        None,
+                        "http",
+                        "owner",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(fake.execute_task(&task, None), resolver);
+            let (out, _) = result.unwrap();
             assert_eq!(out.as_deref(), Some(expected_text));
             let ui_replies: Vec<_> = fake
                 .calls()
@@ -2521,24 +2519,25 @@ process.stdin.on('end', () => process.exit(0));
         // 3. Mid-turn `steer` reserves the durable input, sends `{"type":"steer"}` and resolves
         // it to `steered` (`msg_steer_*`) once Pi acknowledges the `steer` response.
         let steer_task = fake.prepare_task("wait-for-steer", None);
-        let steer_run_id = steer_task.id.clone();
-        let state_for_steer = fake.state.clone();
-        let steer_task_clone = steer_task.clone();
-        let steerer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-            let receipt = steer::submit(
-                &state_for_steer,
-                &steer_task_clone,
+        let submit = || {
+            steer::submit(
+                &fake.state,
+                &steer_task,
                 "focus on tests",
                 "idem-pi-steer-1",
             )
-            .await
-            .unwrap();
-            assert_eq!(receipt["outcome"], "steered");
-            assert_eq!(receipt["reason"], "runtime_accepted");
-        });
-        let (steered_out, _) = fake.execute_task(&steer_task, None).await.unwrap();
-        steerer.await.unwrap();
+        };
+        let steerer = async {
+            crate::steer_tests::wait_for_runtime_event(&fake.state, &steer_task, "prompt.delta")
+                .await;
+            submit().await.unwrap()
+        };
+        let (result, initial) = tokio::join!(fake.execute_task(&steer_task, None), steerer);
+        let (steered_out, _) = result.unwrap();
+        let receipt = submit().await.unwrap();
+        assert_eq!(receipt["input_id"], initial["input_id"]);
+        assert_eq!(receipt["outcome"], "steered");
+        assert_eq!(receipt["reason"], "runtime_accepted");
         assert_eq!(
             steered_out.as_deref(),
             Some("before-steer steered:focus on tests")
@@ -2552,10 +2551,15 @@ process.stdin.on('end', () => process.exit(0));
         assert!(msgs
             .iter()
             .any(|m| m.id.starts_with("msg_steer_") && m.content == "focus on tests"));
-        assert!(fake.calls().iter().any(|c| {
-            c["inbound"]["type"] == "steer" && c["inbound"]["message"] == "focus on tests"
-        }));
-        let _ = steer_run_id;
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| {
+                    c["inbound"]["type"] == "steer" && c["inbound"]["message"] == "focus on tests"
+                })
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

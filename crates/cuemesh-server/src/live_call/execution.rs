@@ -373,9 +373,26 @@ impl Update<'_> {
 }
 
 impl ActiveCall {
+    pub(super) async fn record_control(
+        &self,
+        id: &str,
+        principal: &Principal,
+        response: Value,
+    ) -> (StatusCode, Json<Value>) {
+        self.utterances.lock().await.insert(
+            id.to_owned(),
+            Replay::Control {
+                actor: principal.subject_id.clone(),
+                response: response.clone(),
+            },
+        );
+        (StatusCode::ACCEPTED, Json(response))
+    }
+
     pub(super) async fn apply_voice_model(
         &self,
         state: &AppState,
+        principal: &Principal,
         update: Update<'_>,
         utterance_id: &str,
     ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
@@ -384,10 +401,10 @@ impl ActiveCall {
             let _admission = self.enter(state).await?;
             let mut utterances = self.utterances.lock().await;
             if let Some(receipt) = utterances.get(utterance_id) {
-                return Ok(receipt.response());
+                return receipt.response(principal);
             }
             let receipt = Utterance::model_control(&update.next);
-            utterances.insert(utterance_id.to_owned(), receipt.clone());
+            utterances.insert(utterance_id.to_owned(), Replay::Execution(receipt.clone()));
             update.commit(self, "voice", Some(utterance_id)).await;
             receipt
         };
@@ -520,6 +537,41 @@ impl ActiveCall {
     }
 }
 
+/// Control replies do not create turns or change the negotiated model. Keep
+/// them distinct so reconnects count and expose only actual admitted runs.
+pub(super) enum Replay {
+    Execution(Utterance),
+    Control { actor: String, response: Value },
+}
+
+impl Replay {
+    pub(super) fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Execution(receipt) => receipt.run_id.as_deref(),
+            Self::Control { .. } => None,
+        }
+    }
+
+    pub(super) fn response(
+        &self,
+        principal: &Principal,
+    ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+        match self {
+            Self::Execution(receipt) if receipt.run_id.is_some() || principal.has_role("owner") => {
+                Ok(receipt.response())
+            }
+            Self::Execution(_) => Err(LiveCallError::Forbidden),
+            Self::Control { actor, response }
+                if actor == &principal.subject_id
+                    && (response["approvalResolved"] != true || principal.has_role("owner")) =>
+            {
+                Ok((StatusCode::ACCEPTED, Json(response.clone())))
+            }
+            Self::Control { .. } => Err(LiveCallError::Forbidden),
+        }
+    }
+}
+
 /// The receipt stays tied to the original utterance even after later switches.
 #[derive(Clone)]
 pub(super) struct Utterance {
@@ -612,6 +664,7 @@ impl Utterance {
             "callId": call.call_id,
             "sessionId": call.session_id,
             "runId": self.run_id,
+            "userTaskId": self.user_task_id,
             "model": self.model,
             "modelRevision": self.revision,
             "reportedModel": reported,

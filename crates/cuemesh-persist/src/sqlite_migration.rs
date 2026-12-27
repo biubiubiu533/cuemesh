@@ -14,6 +14,12 @@ const STEPS: &[Step] = &[
     external_wakes,
     task_checkpoints,
     user_tasks,
+    |db| {
+        db.sqlite()
+            .expect("SQLite migration")
+            .execute_batch(include_str!("run_control.sql"))?;
+        Ok(())
+    },
 ];
 
 fn external_wakes(db: &Connection) -> Result<(), PersistError> {

@@ -11,10 +11,12 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+mod control;
 mod controls;
 mod echo;
 mod execution;
 pub(crate) mod reconnect;
+pub(super) use control::post_control;
 mod target;
 use target::DccTarget;
 pub mod video;
@@ -413,7 +415,7 @@ enum VoiceApprovalIntent {
     Other,
 }
 
-fn standalone_approval(text: &str) -> VoiceApprovalIntent {
+fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
     let normalized = text
         .trim()
         .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', '，'])
@@ -445,6 +447,8 @@ fn standalone_approval(text: &str) -> VoiceApprovalIntent {
         "我授权给你",
         "给你授权",
         "批准执行",
+        "同意执行",
+        "允许执行",
     ];
     const DENY: &[&str] = &[
         "no",
@@ -462,60 +466,21 @@ fn standalone_approval(text: &str) -> VoiceApprovalIntent {
         "停止",
         "别做",
         "不授权",
+        "不同意执行",
+        "不允许执行",
+        "暂不批准执行",
+        "不要执行",
+        "别执行",
+        "不批准",
+        "don't approve",
+        "do not approve",
+        "hold off",
     ];
     if APPROVE.iter().any(|phrase| normalized == *phrase) {
         return VoiceApprovalIntent::Approve;
     }
     if DENY.iter().any(|phrase| normalized == *phrase) {
         return VoiceApprovalIntent::Deny;
-    }
-    VoiceApprovalIntent::Other
-}
-
-fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
-    let direct = standalone_approval(text);
-    if direct != VoiceApprovalIntent::Other {
-        return direct;
-    }
-    let normalized = text
-        .trim()
-        .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', '，'])
-        .to_lowercase();
-    if normalized.chars().count() <= 24 {
-        // Always check denial/negation markers first so negated phrases (e.g. "不同意执行", "暂不批准执行")
-        // never match approval substrings.
-        if [
-            "暂不",
-            "先不",
-            "不要",
-            "不能",
-            "不行",
-            "不同意",
-            "不允许",
-            "不批准",
-            "不授权",
-            "拒绝",
-            "否认",
-            "取消",
-            "别执行",
-            "别做",
-            "don't",
-            "do not",
-            "not ",
-            "never",
-            "hold off",
-        ]
-        .iter()
-        .any(|p| normalized.contains(p))
-        {
-            return VoiceApprovalIntent::Deny;
-        }
-        if ["我授权给你", "给你授权", "同意执行", "允许执行", "批准执行"]
-            .iter()
-            .any(|p| normalized.contains(p))
-        {
-            return VoiceApprovalIntent::Approve;
-        }
     }
     VoiceApprovalIntent::Other
 }
@@ -1458,7 +1423,7 @@ struct ActiveCall {
     /// Bounded replay buffer + monotonic sequence counter.
     history: Mutex<(u64, Vec<LiveEvent>)>,
     /// A retry must not redispatch a turn or reapply an earlier model command.
-    utterances: Mutex<HashMap<String, execution::Utterance>>,
+    utterances: Mutex<HashMap<String, execution::Replay>>,
     echoes: echo::Window,
     /// Tracks the currently executing backend run so live progress queries and
     /// cancel/barge-in utterances resolve immediately without head-of-line blocking.
@@ -1561,7 +1526,7 @@ impl LiveCallRegistry {
             .lock()
             .await
             .values()
-            .any(|utterance| utterance.run_id.as_deref() == Some(run));
+            .any(|utterance| utterance.run_id() == Some(run));
         admitted
             && call.session_id == session
             && !call.closed.load(std::sync::atomic::Ordering::SeqCst)
@@ -2127,7 +2092,7 @@ pub(super) async fn create_session(
         }
     }
 
-    let preview = user_tasks::local_snapshot(&state, &session.id).await?;
+    let preview = reconnect::snapshot(&state, &session.id, false).await?;
     let (mut system_prompt, context_receipt) = build_live_voice_prompt(
         &state,
         &session,
@@ -2280,7 +2245,7 @@ pub(super) async fn create_session(
 
     // Negotiation can outlast a run or a manager operation. Build the
     // reconnect offer from fresh receipts, never from the pre-call preview.
-    let recovery = match user_tasks::recover(&state, &session.id).await {
+    let recovery = match reconnect::snapshot(&state, &session.id, true).await {
         Ok(verified) => verified,
         Err(error) => {
             let _ =
@@ -2399,7 +2364,7 @@ pub(super) async fn list_sessions(
             .lock()
             .await
             .values()
-            .filter(|u| u.run_id.is_some())
+            .filter(|u| u.run_id().is_some())
             .count();
         let execution = call.execution.lock().await.clone();
         let live_video = call.video.lock().await.snapshot();
@@ -2456,12 +2421,14 @@ pub(super) async fn get_session(
         .lock()
         .await
         .iter()
-        .filter_map(|(id, receipt)| Some((id.clone(), receipt.run_id.clone()?)))
+        .filter_map(|(id, receipt)| Some((id.clone(), receipt.run_id()?.to_owned())))
         .collect();
     let execution = call.execution.lock().await.clone();
     let live_video = call.video.lock().await.snapshot();
+    let recovery = reconnect::snapshot(&state, &call.session_id, false).await?;
     let mut payload = json!({
         "callId": call.call_id,
+        "recovery":recovery,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
         "provider": call.provider,
@@ -2551,6 +2518,8 @@ async fn interrupt_active_run(
     state: &AppState,
     call: &Arc<ActiveCall>,
     reason: &'static str,
+    caller: run_control::Caller<'_>,
+    key: Option<&str>,
 ) -> Result<Option<ActiveLiveRun>, LiveCallError> {
     let _interrupt = call.interrupt_lock.lock().await;
     loop {
@@ -2571,7 +2540,7 @@ async fn interrupt_active_run(
 
         // A terminal task is returned unchanged. Do not claim finalization until
         // the store confirms cancellation; its follower may be publishing success.
-        let cancellation = match conversations::request_cancel(state, &in_flight.run_id).await {
+        let cancellation = match run_control::cancel(state, &in_flight.run_id, caller, key).await {
             Ok(task) => Some(task),
             Err(ServerError::NotFound(_)) => None,
             Err(err) => return Err(err.into()),
@@ -2686,7 +2655,7 @@ pub(super) async fn post_utterance(
     }
 
     // A receipt belongs to the conversation, not the WebRTC connection.
-    let control = controls::Control::new(&call, &req);
+    let control = controls::Control::new(&call, &req, &principal);
     if let Some(reply) = control.replay(&state).await? {
         return Ok(reply);
     }
@@ -2712,7 +2681,7 @@ pub(super) async fn post_utterance(
         return Ok((status, Json(response)));
     }
     if let Some(receipt) = call.utterances.lock().await.get(&req.utterance_id) {
-        return Ok(receipt.response());
+        return receipt.response(&principal);
     }
 
     // Keep a stop available even if the host crashed. A replacement process
@@ -2758,14 +2727,14 @@ pub(super) async fn post_utterance(
                         &state,
                         &call,
                         "model",
-                        call.apply_voice_model(&state, update, &req.utterance_id),
+                        call.apply_voice_model(&state, &principal, update, &req.utterance_id),
                     )
                     .await;
             }
         }
     }
 
-    let ticket = match call.echoes.admit(&state, &call, &req).await? {
+    let ticket = match call.echoes.admit(&state, &call, &req, &principal).await? {
         echo::Admission::Duplicate(receipt) => return Ok((StatusCode::ACCEPTED, Json(receipt))),
         echo::Admission::Fresh(ticket) => ticket,
     };
@@ -2823,21 +2792,16 @@ async fn submit_live_input(
     // A task can ask for permission after its call has ended. Keep that card
     // in the original conversation without blocking new turns on this call.
     let scope = call.dcc_target.as_ref().map(|_| call.call_id.as_str());
+    // Only a complete approval reply can address the pending card. A
+    // negation inside a new request (e.g. "do not move the light") is a
+    // constraint on that request, not a decline or an answer to a form.
     let intent = parse_voice_approval_intent(text);
     let status_request = controls::kind(&req) == Some("status");
     if let Some(pending) = state
         .pending_run_approvals
         .peek_for_call(&call.session_id, scope)
         .await
-        .filter(|candidate| {
-            // Status is read-only. Stop owns the active run, never a
-            // different approval that appeared in the conversation.
-            if status_request || stopping {
-                return false;
-            }
-            candidate.bound_call.as_deref() == scope
-                || !matches!(intent, VoiceApprovalIntent::Other)
-        })
+        .filter(|_| !status_request && !stopping && !matches!(intent, VoiceApprovalIntent::Other))
     {
         if pending.bound_call.as_deref() != scope {
             return Err(LiveCallError::InvalidRequest(
@@ -2855,7 +2819,7 @@ async fn submit_live_input(
         match intent {
             VoiceApprovalIntent::Approve => {
                 let actor =
-                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(principal))?;
                 if let Some(opt_id) = pending
                     .allow_option_id
                     .as_deref()
@@ -2863,6 +2827,16 @@ async fn submit_live_input(
                 {
                     call.decide(&state, &pending, opt_id, "allow", &actor)
                         .await?;
+                    let reply = call
+                        .record_control(
+                            &req.utterance_id,
+                            principal,
+                            json!({
+                                "accepted":true, "approvalResolved":true,"decision":"approved",
+                                "approvalId":pending.approval_id
+                            }),
+                        )
+                        .await;
                     let audit = json!({
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
@@ -2870,7 +2844,6 @@ async fn submit_live_input(
                         "decided_by": actor,
                         "optionId": opt_id,
                         "risk": risk.as_str(),
-                        "rawTranscript": text,
                         "source": "voice",
                     });
                     call.emit("live.approval.audit", audit.clone()).await;
@@ -2879,22 +2852,13 @@ async fn submit_live_input(
                         .append_event(&event(&call.session_id, "live.approval.audit", audit))
                         .await;
                     call.control_feedback("approval", "Approved.").await;
-                    return Ok((
-                        StatusCode::ACCEPTED,
-                        Json(json!({
-                            "accepted": true,
-                            "approvalResolved": true,
-                            "decision": "approved",
-                            "approvalId": pending.approval_id,
-                        })),
-                    ));
+                    return Ok(reply);
                 } else {
                     let audit = json!({
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
                         "decision": "blocked_ui_required",
                         "risk": risk.as_str(),
-                        "rawTranscript": text,
                         "source": "voice",
                     });
                     call.emit("live.approval.audit", audit.clone()).await;
@@ -2918,20 +2882,29 @@ async fn submit_live_input(
             }
             VoiceApprovalIntent::Deny => {
                 let actor =
-                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(principal))?;
                 if let Some(opt_id) = pending.deny_option_id.as_deref() {
                     call.decide(&state, &pending, opt_id, "deny", &actor)
                         .await?;
-                } else if call.cancel_pending(&state, &pending.run_id).await? == 0 {
-                    return Err(LiveCallError::NotFound("approval already resolved".into()));
+                } else {
+                    call.dismiss(&state, &pending, &actor).await?;
                 }
+                let reply = call
+                    .record_control(
+                        &req.utterance_id,
+                        principal,
+                        json!({
+                            "accepted":true, "approvalResolved":true,"decision":"denied",
+                            "approvalId":pending.approval_id
+                        }),
+                    )
+                    .await;
                 let audit = json!({
                     "approvalId": pending.approval_id,
                     "runId": pending.run_id,
                     "decision": "denied",
                     "decided_by": actor,
                     "risk": risk.as_str(),
-                    "rawTranscript": text,
                     "source": "voice",
                 });
                 call.emit("live.approval.audit", audit.clone()).await;
@@ -2940,38 +2913,10 @@ async fn submit_live_input(
                     .append_event(&event(&call.session_id, "live.approval.audit", audit))
                     .await;
                 call.control_feedback("approval", "Declined.").await;
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    Json(json!({
-                        "accepted": true,
-                        "approvalResolved": true,
-                        "decision": "denied",
-                        "approvalId": pending.approval_id,
-                    })),
-                ));
+                return Ok(reply);
             }
-            VoiceApprovalIntent::Other => {
-                // Barge-in cancels any pending approval before executing the new request.
-                let actor =
-                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
-                let cancelled = call.cancel_pending(&state, &pending.run_id).await?;
-                if cancelled > 0 {
-                    let audit = json!({
-                        "approvalId": pending.approval_id,
-                        "runId": pending.run_id,
-                        "decision": "cancelled_by_barge_in",
-                        "decided_by": actor,
-                        "risk": risk.as_str(),
-                        "rawTranscript": text,
-                        "source": "voice",
-                    });
-                    call.emit("live.approval.audit", audit.clone()).await;
-                    let _ = state
-                        .store
-                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
-                        .await;
-                }
-            }
+            // A conversational turn never withdraws or resolves the card.
+            VoiceApprovalIntent::Other => {}
         }
     }
 
@@ -2979,19 +2924,28 @@ async fn submit_live_input(
     // backend run is already in flight or queued on this session (prevents
     // head-of-line queue deadlock while a long tool task is executing).
     if stopping {
-        let interrupted = interrupt_active_run(&state, &call, "voice_stop").await?;
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "accepted": true,
-                "interrupted": interrupted.is_some(),
-                "cancelledRunId": interrupted.map(|run| run.run_id),
-            })),
-        ));
+        let interrupted = interrupt_active_run(
+            &state,
+            &call,
+            "voice_stop",
+            run_control::Caller::new(principal, "voice"),
+            Some(&req.utterance_id),
+        )
+        .await?;
+        return Ok(call
+            .record_control(
+                &req.utterance_id,
+                principal,
+                json!({
+                    "accepted": true, "interrupted": interrupted.is_some(),
+                    "cancelledRunId": interrupted.map(|run| run.run_id),
+                }),
+            )
+            .await);
     }
 
     // A delayed approval must not become a new request after its card is gone.
-    if standalone_approval(text) != VoiceApprovalIntent::Other {
+    if intent != VoiceApprovalIntent::Other {
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
@@ -3092,7 +3046,7 @@ async fn submit_live_input(
     // and permission mode (defaulting to low effort + workspace-write for snappy
     // tool dispatch when unset) so voice calls execute on the exact chosen model.
     if status_request {
-        let recovery = user_tasks::recover(&state, &call.session_id).await?;
+        let recovery = reconnect::snapshot(&state, &call.session_id, true).await?;
         let summary = if recovery["needs_reconciliation"] == true {
             "上次操作的结果还需要核对，尚未重试。".to_owned()
         } else if let Some(topic) = recovery
@@ -3168,7 +3122,7 @@ async fn submit_live_input(
     }
     let _admission = call.enter(&state).await?;
     if let Some(receipt) = call.utterances.lock().await.get(&req.utterance_id) {
-        return Ok(receipt.response());
+        return receipt.response(principal);
     }
     let (task, provenance) = prepared
         .with_registration(Some(registration))
@@ -3180,10 +3134,10 @@ async fn submit_live_input(
         .await?
         .map(|task| task.id);
     let receipt = execution::Utterance::from_run(&task, user_task_id);
-    call.utterances
-        .lock()
-        .await
-        .insert(req.utterance_id.clone(), receipt.clone());
+    call.utterances.lock().await.insert(
+        req.utterance_id.clone(),
+        execution::Replay::Execution(receipt.clone()),
+    );
     update
         .commit(&call, "utterance", Some(&req.utterance_id))
         .await;
@@ -3238,6 +3192,8 @@ async fn submit_live_input(
 /// the sequenced SSE stream carries the authoritative interruption result.
 pub(super) async fn interrupt(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    headers: HeaderMap,
     Path(call_id): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
     let call = state
@@ -3256,16 +3212,39 @@ pub(super) async fn interrupt(
     }
 
     call.yield_to_user().await;
-    let interrupted = interrupt_active_run(&state, &call, "client_interrupt").await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "accepted": true,
-            "interrupted": interrupted.is_some(),
-            "runId": interrupted.map(|run| run.run_id),
-            "transport": "client_managed",
-        })),
-    ))
+    let key = request_key(&headers)?;
+    let cancel = async {
+        let interrupted = interrupt_active_run(
+            &state,
+            &call,
+            "client_interrupt",
+            run_control::Caller::new(&principal, "voice"),
+            key,
+        )
+        .await?;
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted":true,"interrupted":interrupted.is_some(),
+                "cancelledRunId":interrupted.map(|r|r.run_id)
+            })),
+        ))
+    };
+    let (status, Json(mut data)) = match key {
+        Some(key) => {
+            controls::Control::interrupt(&call, key, &principal)
+                .apply(&state, &call, "interrupt", cancel)
+                .await?
+        }
+        None => cancel.await?,
+    };
+    data["runId"] = data["cancelledRunId"].take();
+    data["transport"] = json!("client_managed");
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("cancelledRunId");
+        obj.remove("control");
+    }
+    Ok((status, Json(data)))
 }
 
 fn is_live_progress_query(text: &str) -> bool {
@@ -3968,6 +3947,12 @@ fn spawn_reply_follower(
                                 }
                             }
                         }
+                        "prompt.input.requested" => {
+                            call.emit("live.input.requested", ev.data.clone()).await;
+                            call.control_feedback("input", "Review the requested fields in Needs You.").await;
+                        }
+                        "prompt.input.resolved" => { call.emit("live.input.resolved", ev.data.clone()).await; }
+                        "prompt.control" => { call.emit("live.control", ev.data.clone()).await; }
                         "prompt.approval.requested" => {
                             let title = ev
                                 .data

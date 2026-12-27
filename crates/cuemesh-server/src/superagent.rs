@@ -10,7 +10,8 @@
 //!   `X-CueMesh-Caller` -> HTTP 409 Conflict)
 
 use crate::accounts::{self, ScopedState};
-use crate::conversations::{self, prompt_run, request_cancel, run_output, terminal, TurnRequest};
+use crate::conversations::{self, prompt_run, run_output, terminal, TurnRequest};
+use crate::run_control;
 use crate::{
     context_recall, custom_agents, evolution_engine, mcp_skills, now, open_session_for_agent,
     run_options, settings, AppState, ServerError,
@@ -552,12 +553,33 @@ fn super_run_key(id: &str) -> String {
     format!("super-run:v1:{id}")
 }
 
+/// Long polls and tracker projections must surface a blocked child while
+/// the Super Run remains live and can still receive its final result.
+pub(crate) async fn waiting_for_input(
+    state: &AppState,
+    record: &SuperRunRecord,
+) -> Result<bool, ServerError> {
+    if !terminal(&record.status) {
+        for id in &record.child_run_ids {
+            if !state.store.pending_questions(Some(id), 1).await?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) async fn super_run_receipt(state: &AppState, record: &SuperRunRecord) -> Value {
     let mut runs = Vec::new();
     let mut latest_output = None;
     for run_id in &record.child_run_ids {
         if let Ok(Some(task)) = state.store.get_task(run_id).await {
             let mut view = prompt_run(&task);
+            if task.waiting_reason.as_deref() == Some("waiting_for_input") {
+                if let Ok(questions) = state.store.pending_questions(Some(run_id), 1).await {
+                    view["questions"] = json!(questions);
+                }
+            }
             if task.status == "completed" {
                 if let Ok(Some(text)) = run_output(state, &task).await {
                     latest_output = Some(text.clone());
@@ -574,6 +596,7 @@ pub(crate) async fn super_run_receipt(state: &AppState, record: &SuperRunRecord)
         "requested_mode": record.requested_mode,
         "effective_mode": record.effective_mode,
         "status": record.status,
+        "waiting_for_input": runs.iter().any(|child|child["waiting_reason"]=="waiting_for_input"),
         "primary_agent_id": record.primary_agent_id,
         "root_session_id": record.root_session_id,
         "root_run_id": record.root_run_id,
@@ -1524,9 +1547,19 @@ async fn get_super_run(
 
 async fn cancel_super_run(
     ScopedState(state): ScopedState,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(cancel_super_run_internal(&state, &id).await?))
+    Ok(Json(
+        cancel_super_run_internal(
+            &state,
+            &id,
+            run_control::Caller::new(&principal, "super"),
+            conversations::request_key(&headers)?,
+        )
+        .await?,
+    ))
 }
 
 async fn super_run_events(

@@ -1,10 +1,11 @@
 # Requires PowerShell 7, cargo and PostgreSQL 16+ binaries (no running service needed).
-# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -ExternalWakesOnly | -SchedulerOnly | -UserTasksOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
+# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -ControlsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -ExternalWakesOnly | -SchedulerOnly | -UserTasksOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
 # Run as a normal user on platforms where initdb refuses to run as root.
 [CmdletBinding(DefaultParameterSetName='Full')]
 param(
     [Parameter(ParameterSetName='Full')][switch]$Benchmark,
     [Parameter(ParameterSetName='Subscriptions')][switch]$SubscriptionsOnly,
+    [Parameter(ParameterSetName='Controls')][switch]$ControlsOnly,
     [Parameter(ParameterSetName='Sync')][switch]$SyncOnly,
     [Parameter(ParameterSetName='Evolution')][switch]$EvolutionOnly,
     [Parameter(ParameterSetName='Coding')][switch]$CodingOnly,
@@ -143,6 +144,17 @@ port = $port
         Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'
         return
     }
+    if ($ControlsOnly) {
+        # The first three tests use their own schemas. Leave the fresh public
+        # schema to the handoff contract, which claims actual queued children.
+        foreach ($test in @('postgres_checks_history_and_retries_the_entire_pending_range',
+            'postgres_runtime_capacity_claim_waiting_reason_and_cancel_contract')) {
+            Invoke-RustTest @('--test', 'migrations', $test, '--', '--ignored', '--exact', '--format=pretty') $test
+        }
+        Invoke-RustTest @('--test', 'run_control', 'postgres_control_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_control_contract'
+        Invoke-RustTest @('--test', 'handoff', 'postgres_handoff_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_handoff_contract'
+        return
+    }
     if ($SubscriptionsOnly) {
         Invoke-SubscriptionTests
         return  # finally still shuts down and removes this cluster.
@@ -167,6 +179,7 @@ port = $port
         Invoke-RustTest @('--test', 'handoff', 'postgres_handoff_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_handoff_contract'
         return
     }
+    Invoke-RustTest @('--test', 'run_control', 'postgres_control_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_control_contract'
     Invoke-RustTest @('--lib', 'feed::tests::postgres_feed_memory_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_uncertain_prompt_restart', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_runtime_fallback_requeue_and_side_effect_guard', '--', '--ignored', '--exact')
