@@ -90,10 +90,7 @@ fn run_worker(
     let engine = match connector.connect() {
         Ok(mut connection) => {
             connection.events = events.clone();
-            RelationalStore {
-                connection: Arc::new(Mutex::new(connection)),
-                reads: None,
-            }
+            RelationalStore::from_connection(connection, None)
         }
         Err(error) => {
             let _ = started.blocking_send(Err(error));

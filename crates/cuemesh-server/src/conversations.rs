@@ -1643,6 +1643,8 @@ pub(super) async fn work_attempt(
 #[derive(Deserialize)]
 pub(super) struct EventQuery {
     after: Option<i64>,
+    #[serde(default)]
+    message_deltas: bool,
 }
 
 pub(super) async fn session_events(
@@ -1652,15 +1654,9 @@ pub(super) async fn session_events(
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     ensure_session(&state, &id).await?;
-    let interval = state
-        .store
-        .event_topics()
-        .map(|topics| topics.keepalive())
-        .unwrap_or(Duration::from_secs(30));
-    Ok(sse(
-        subscribe(state, id, None, cursor(query, &headers)?),
-        interval,
-    ))
+    let deltas = query.message_deltas;
+    let stream = subscribe(state.clone(), id, None, cursor(query, &headers)?);
+    Ok(sse(state, stream, deltas))
 }
 
 pub(super) async fn run_events(
@@ -1677,15 +1673,13 @@ pub(super) async fn run_events(
     let session_id = task
         .session_id
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
-    let interval = state
-        .store
-        .event_topics()
-        .map(|topics| topics.keepalive())
-        .unwrap_or(Duration::from_secs(30));
-    Ok(sse(
-        subscribe(state, session_id, Some(id), cursor(query, &headers)?),
-        interval,
-    ))
+    let stream = subscribe(
+        state.clone(),
+        session_id,
+        Some(id),
+        cursor(query, &headers)?,
+    );
+    Ok(sse(state, stream, false))
 }
 
 pub(super) fn cursor(query: EventQuery, headers: &HeaderMap) -> Result<i64, ServerError> {
@@ -1714,7 +1708,10 @@ pub(super) async fn session_events_json(
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &id).await?;
     let after = cursor(query, &HeaderMap::new())?;
-    let events = state.store.event_page(&id, None, after).await?;
+    let mut events = state.store.event_page(&id, None, after).await?;
+    for event in &mut events {
+        message_events::filter_metadata(&state, event);
+    }
     let next_after = events.last().map(|event| event.seq).unwrap_or(after);
     Ok(Json(
         json!({ "session_id": id, "events": events, "next_after": next_after }),
@@ -1748,6 +1745,9 @@ fn subscribe_with_reads(
     });
     tokio::spawn(async move {
         loop {
+            if send.is_closed() {
+                break;
+            }
             if let Some(subscription) = subscription.as_mut() {
                 subscription.drain();
             }
@@ -1802,26 +1802,31 @@ fn subscribe_with_reads(
     tokio_stream::wrappers::ReceiverStream::new(receive)
 }
 
+mod message_events;
+
 fn sse(
+    state: AppState,
     stream: impl Stream<Item = Result<EventRecord, PersistError>> + Send + 'static,
-    interval: Duration,
+    message_deltas: bool,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let config = futures_util::stream::once(async move {
-        Ok(Event::default()
-            .event("live.config")
-            .retry(interval)
-            .data(json!({"keepalive_ms": interval.as_millis()}).to_string()))
-    });
-    Sse::new(config.chain(stream.filter_map(|item| async move {
-        // Closing on a storage error lets the client reconnect from the last delivered ID.
-        item.ok().map(|item| {
-            Ok(Event::default()
+    let interval = live_updates::session_interval(&state);
+    let state = Arc::new(state);
+    let events = stream.filter_map(move |item| {
+        let state = Arc::clone(&state);
+        async move {
+            // A storage error ends the stream. Reconnect from the last delivered ID.
+            let mut item = item.ok()?;
+            message_events::filter_metadata(&state, &mut item);
+            if message_deltas && item.event_type == "message.created" {
+                message_events::add_delta(&state, &mut item).await;
+            }
+            Some(Ok(Event::default()
                 .id(item.seq.to_string())
                 .event(item.event_type)
-                .data(item.data.to_string()))
-        })
-    })))
-    .keep_alive(KeepAlive::new().interval(interval))
+                .data(item.data.to_string())))
+        }
+    });
+    live_updates::sse(events, interval)
 }
 
 #[cfg(test)]

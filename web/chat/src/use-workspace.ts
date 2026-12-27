@@ -1,4 +1,4 @@
-import { visibleRefresh } from "./visible-refresh";
+import { visibleMessages, visibleRefresh, whenVisible } from "./visible-refresh";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, captureContext, embeddedDccHost, errorMessage, watchRun, watchSession, type Agent, type Message, type RunOptions, type Session, type SourceContext } from "./api";
 
@@ -53,9 +53,9 @@ export function useWorkspace(searchHistory: boolean) {
   const running = useRef(new Set<string>());
   const createInFlight = useRef(false);
   const sending = useRef(false);
-  const refreshActiveThread = useRef<(sessionId: string) => void>(undefined);
+  const refreshActiveThread = useRef<(sessionId: string) => Promise<void> | undefined>(undefined);
   const indexRevision = useRef(0);
-  const keepalive = useRef(5000);
+  const keepalive = useRef(15000);
   const [pageVisible, setPageVisible] = useState(document.visibilityState === "visible");
   useEffect(() => {
     const update = () => setPageVisible(document.visibilityState === "visible");
@@ -89,7 +89,7 @@ export function useWorkspace(searchHistory: boolean) {
     setLoading(true);
     setBootstrapError(undefined);
 
-    Promise.all([api.agents(abort.signal), api.sessions(abort.signal)])
+    const bootstrap = () => Promise.all([api.agents(abort.signal), api.sessions(abort.signal)])
       .then(([agentData, sessionData]) => {
         if (abort.signal.aborted) return;
         setAgents(agentData.agents);
@@ -118,6 +118,7 @@ export function useWorkspace(searchHistory: boolean) {
         if (!abort.signal.aborted) setLoading(false);
       });
 
+    whenVisible(bootstrap, abort.signal);
     return () => abort.abort();
   }, [refresh, select, selectionKey, hostScope]);
 
@@ -148,49 +149,31 @@ export function useWorkspace(searchHistory: boolean) {
     if (!selection.sessionId) return;
     const id = selection.sessionId;
     const abort = new AbortController();
-    let closeEvents: (() => void) | undefined;
-    let reading = false;
     updateThread(id, (current) => ({ ...current, loading: !current.loaded, error: undefined }));
-    const refresh = visibleRefresh(async () => {
-      if (running.current.has(id)) return;
-      reading = true;
-      try {
-        const { messages, event_cursor } = await api.messages(id, abort.signal);
-        if (abort.signal.aborted) return;
-        closeEvents ??= watchSession(id, event_cursor ?? -1, (message) => {
-          if (!message || reading || running.current.has(id) || document.visibilityState !== "visible") {
-            refresh.invalidate();
-            return;
-          }
-          updateThread(id, (current) => {
-            if (current.messages.some((item) => item.id === message.id)) return current;
-            const messages = [...current.messages, message];
-            return { ...current, messages };
-          });
-          if (message.role === "user" && !titleCache.current.get(id)) recordTitle(id, [message]);
-        }, (interval) => { keepalive.current = interval; });
-        if (running.current.has(id)) return;
+    const thread = visibleMessages({
+      busy: () => running.current.has(id),
+      read: () => api.messages(id, abort.signal),
+      watch: (cursor, receive) => watchSession(id, cursor, receive, (ms) => { keepalive.current = ms; }),
+      append(message) {
+        updateThread(id, (current) => ({ ...current, messages: [...current.messages, message] }));
+        if (message.role === "user" && !titleCache.current.get(id)) recordTitle(id, [message]);
+      },
+      replace(messages) {
         recordTitle(id, messages);
         updateThread(id, (current) => ({
           ...current, messages, loaded: true, loading: false, pending: undefined, error: undefined,
         }));
-      } catch (error) {
-        if (!abort.signal.aborted) {
-          updateThread(id, (current) => current.loaded
-            ? current : { ...current, loading: false, error: errorMessage(error) });
-          throw error;
-        }
-      } finally { reading = false; }
+      },
+      failed(error) {
+        updateThread(id, (current) => current.loaded && !current.pending
+          ? current : { ...current, loading: false, error: errorMessage(error) });
+      },
     });
-    refreshActiveThread.current = (sessionId) => {
-      if (sessionId === id) refresh.invalidate();
-    };
-    refresh.invalidate();
+    refreshActiveThread.current = (sessionId) => sessionId === id ? thread.finishRun() : undefined;
     return () => {
       refreshActiveThread.current = undefined;
-      refresh.dispose();
+      thread.dispose();
       abort.abort();
-      closeEvents?.();
     };
   }, [selection.sessionId, refresh, recordTitle, updateThread]);
 
@@ -202,7 +185,6 @@ export function useWorkspace(searchHistory: boolean) {
       const { sessions: latest } = await api.sessions(abort.signal);
       if (!abort.signal.aborted && revision === indexRevision.current) setSessions(latest);
     }, { interval: () => keepalive.current });
-    refresh.invalidate();
     return () => { refresh.dispose(); abort.abort(); };
   }, [loading, bootstrapError]);
 
@@ -243,6 +225,7 @@ export function useWorkspace(searchHistory: boolean) {
     setWorkspaceError(undefined);
     const origin = selected.current;
     let id = origin.sessionId;
+    let failure: string | undefined;
     const abort = new AbortController();
     try {
       const context = await captureContext(instanceId);
@@ -273,32 +256,29 @@ export function useWorkspace(searchHistory: boolean) {
       });
 
       if (document.visibilityState !== "visible") return;
-      const [{ messages }, session] = await Promise.all([api.messages(sessionId), api.session(sessionId)]);
-      recordTitle(sessionId, messages);
-      updateThread(sessionId, () => ({ messages, loaded: true, loading: false }));
-      indexRevision.current += 1;
-      setSessions((items) => [session, ...items.filter((item) => item.id !== sessionId)]);
+      // A slow index update must not delay the final message snapshot.
+      const revision = indexRevision.current;
+      void api.session(sessionId).then((session) => {
+        if (revision !== indexRevision.current) return;
+        indexRevision.current += 1;
+        setSessions((items) => [session, ...items.filter((item) => item.id !== sessionId)]);
+      }).catch(() => { /* The next index poll will reconcile metadata. */ });
     } catch (error) {
       if (!id) {
         setWorkspaceError(errorMessage(error));
         return;
       }
-      const durable = document.visibilityState === "visible"
-        ? await api.messages(id).catch(() => undefined) : undefined;
-      if (durable) recordTitle(id, durable.messages);
-      updateThread(id, (current) => ({
-        ...current,
-        messages: durable?.messages ?? current.messages,
-        loaded: Boolean(durable) || current.loaded,
-        loading: false,
-        pending: undefined,
-        error: errorMessage(error),
-      }));
+      failure = errorMessage(error);
     } finally {
       abort.abort();
       if (id) {
         running.current.delete(id);
-        refreshActiveThread.current?.(id);
+        // The active viewer owns the only snapshot read. A hidden or switched
+        // thread still has to release its completed turn immediately.
+        await refreshActiveThread.current?.(id);
+        updateThread(id, (current) => current.pending || failure
+          ? { ...current, loading: false, pending: undefined, error: failure ?? current.error }
+          : current);
       }
       sending.current = false;
     }
@@ -309,7 +289,8 @@ export function useWorkspace(searchHistory: boolean) {
     const abort = new AbortController();
     const active = sessions.filter((item) => item.agent_id === selection.agentId);
     const recent = [...active, ...sessions.filter((item) => item.agent_id !== selection.agentId)].slice(0, 16);
-    const candidates = (searchHistory ? sessions : recent).filter((item) => !titleCache.current.has(item.id));
+    const candidates = (searchHistory ? sessions : recent).filter((item) =>
+      item.id !== selection.sessionId && !titleCache.current.has(item.id));
     let next = 0;
 
     async function indexTitles() {
@@ -332,7 +313,7 @@ export function useWorkspace(searchHistory: boolean) {
       if (!abort.signal.aborted) setIndexingHistory(false);
     });
     return () => abort.abort();
-  }, [selection.agentId, sessions, searchHistory, recordTitle, pageVisible]);
+  }, [selection.agentId, selection.sessionId, sessions, searchHistory, recordTitle, pageVisible]);
 
   const agent = agents.find((item) => item.id === selection.agentId);
   const session = sessions.find((item) => item.id === selection.sessionId);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{turns, RelationalStore, Store};
-use cuemesh_core::{EventRecord, SessionRecord};
+use cuemesh_core::{EventRecord, MessageRecord, SessionRecord};
 use serde_json::json;
 
 #[tokio::test]
@@ -16,10 +16,10 @@ async fn live_topics_retain_release_and_isolate_viewers() {
     drop(first);
     assert_eq!(topics.viewers(), 2);
     drop(second);
-    assert!(!topics.inner.lock().unwrap().contains_key("one"));
+    assert!(!topics.inner.lock().unwrap().entries.contains_key("one"));
     drop(other);
     topics.publish("unobserved", 9);
-    assert!(topics.inner.lock().unwrap().is_empty());
+    assert!(topics.inner.lock().unwrap().entries.is_empty());
 }
 
 #[tokio::test]
@@ -98,4 +98,114 @@ fn live_keepalive_backs_off_under_viewer_load() {
     assert_eq!(topics.keepalive().as_secs(), 30);
     subscriptions.clear();
     assert_eq!(topics.keepalive().as_secs(), 15);
+}
+
+async fn message_contract(store: &dyn Store) {
+    store.migrate().await.unwrap();
+    let session = SessionRecord {
+        id: "live_session".into(),
+        agent_id: "agent".into(),
+        status: "active".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        closed_at: None,
+    };
+    store.upsert_session(&session).await.unwrap();
+    let topics = store.event_topics().unwrap();
+    let mut watcher = topics.subscribe(event_topic(&session.id, None));
+    let message = MessageRecord {
+        id: "live_message".into(),
+        session_id: session.id.clone(),
+        seq: 0,
+        role: "user".into(),
+        content: "private message text".into(),
+        created_at: session.created_at.clone(),
+        context: None,
+    };
+    store.append_message(&message).await.unwrap();
+    watcher
+        .receiver
+        .try_recv()
+        .expect("commit must wake the viewer");
+    let page = store.event_page(&session.id, None, -1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].data["message_id"], message.id);
+    assert!(!page[0].data.to_string().contains(&message.content));
+    store.append_message(&message).await.unwrap();
+    assert!(
+        watcher.receiver.try_recv().is_err(),
+        "idempotent replay must stay silent"
+    );
+}
+
+#[tokio::test]
+async fn live_message_wakes_without_copying_text_into_durable_events() {
+    let store = RelationalStore::open_memory().unwrap();
+    message_contract(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn live_postgres_workers_share_notifications() {
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let store = crate::PostgresStore::open_with_pool_size(&dsn, 2)
+        .await
+        .unwrap();
+    message_contract(&store).await;
+}
+
+#[tokio::test]
+async fn live_join_during_a_write_observes_the_commit_without_waiting_on_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RelationalStore::open(&dir.path().join("session.db")).unwrap();
+    store.migrate().await.unwrap();
+    store
+        .upsert_session(&SessionRecord {
+            id: "one".into(),
+            agent_id: "agent".into(),
+            status: "active".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let mut watcher = {
+        let writer = store.connection().unwrap();
+        let tx = writer.begin(true).unwrap();
+        turns::write_event(
+            &tx,
+            &EventRecord {
+                id: "written".into(),
+                session_id: "one".into(),
+                seq: 0,
+                event_type: "prompt.delta".into(),
+                data: json!({"run_id":"first"}),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        // A blocked reader must fail this test rather than deadlock the runner.
+        let reader = store.clone();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let topics = reader.event_topics().unwrap();
+            let mut watcher = topics.subscribe(event_topic("one", None));
+            let events =
+                crate::read_events(&reader.read_connection().unwrap(), "one", None, -1, 128)
+                    .unwrap();
+            assert!(events.is_empty());
+            assert!(watcher.receiver.try_recv().is_err());
+            tx_ready.send(watcher).unwrap();
+        });
+        let watcher = rx_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        tx.commit().unwrap();
+        watcher
+    };
+    watcher.receiver.try_recv().unwrap();
+    assert_eq!(
+        store.event_page("one", None, -1).await.unwrap()[0].id,
+        "written"
+    );
 }

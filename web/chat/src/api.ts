@@ -39,6 +39,7 @@ export interface Session {
 
 export interface Message {
   id: string;
+  seq?: number;
   role: string;
   content: string;
   created_at: string;
@@ -208,26 +209,44 @@ export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "CueMesh 请求失败";
 }
 
-export function watchSession(id: string, after: number, onChange: (message?: Message) => void, onPacing?: (interval: number) => void) {
-  const stream = new EventSource(`/api/v1${sessionPath(id)}/events?after=${after}`);
+function messageDelta(session: string, data: string): Message | undefined {
+  try {
+    const { message, message_id, role } = JSON.parse(data);
+    if (message?.session_id === session && typeof message.id === "string" && message.id.length > 0
+      && (message_id === undefined || message_id === message.id)
+      && typeof message.role === "string" && (role === undefined || role === message.role)
+      && Number.isSafeInteger(message.seq) && message.seq >= 0
+      && typeof message.content === "string" && typeof message.created_at === "string") {
+      return message;
+    }
+  } catch { /* Malformed and older events both require a snapshot. */ }
+}
+
+export function watchSession(
+  id: string,
+  after: number,
+  onChange: (message?: Message, closed?: boolean) => void,
+  onPacing?: (interval: number) => void,
+) {
+  const stream = new EventSource(`/api/v1${sessionPath(id)}/events?after=${after}&message_deltas=true`);
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
   stream.addEventListener("message.created", (event: MessageEvent<string>) => {
-    try {
-      const message = JSON.parse(event.data).message;
-      if (message?.session_id === id && typeof message.id === "string" && typeof message.role === "string"
-        && typeof message.content === "string" && typeof message.created_at === "string") {
-        onChange(message);
-      } else onChange();
-    } catch { onChange(); }
-  });
-  stream.addEventListener("session.imported", () => onChange());
+    onChange(messageDelta(id, event.data));
+  }, options);
+  stream.addEventListener("session.imported", () => onChange(), options);
   stream.addEventListener("live.config", (event: MessageEvent<string>) => {
     try {
       const interval = JSON.parse(event.data).keepalive_ms;
-      if (typeof interval === "number" && Number.isFinite(interval)) onPacing?.(Math.max(5000, Math.min(interval, 60000)));
+      if (Number.isSafeInteger(interval) && interval > 0) onPacing?.(Math.max(5000, Math.min(interval, 60000)));
     } catch { /* Keep the last valid pacing suggestion. */ }
-  });
-  stream.onerror = () => onChange();
-  return () => stream.close();
+  }, options);
+  stream.onerror = () => onChange(undefined, stream.readyState === EventSource.CLOSED);
+  return () => {
+    listeners.abort();
+    stream.onerror = null;
+    stream.close();
+  };
 }
 
 export function watchRun(

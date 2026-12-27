@@ -5,7 +5,12 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub struct Topics<T> {
-    inner: Arc<Mutex<HashMap<String, Entry<T>>>>,
+    inner: Arc<Mutex<Registry<T>>>,
+}
+
+struct Registry<T> {
+    entries: HashMap<String, Entry<T>>,
+    viewers: usize,
 }
 
 struct Entry<T> {
@@ -24,7 +29,10 @@ impl<T> Clone for Topics<T> {
 impl<T> Default for Topics<T> {
     fn default() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(Registry {
+                entries: HashMap::new(),
+                viewers: 0,
+            })),
         }
     }
 }
@@ -32,10 +40,14 @@ impl<T> Default for Topics<T> {
 impl<T: Clone> Topics<T> {
     pub fn subscribe(&self, topic: String) -> Subscription<T> {
         let mut topics = self.inner.lock().expect("live topics lock");
-        let entry = topics.entry(topic.clone()).or_insert_with(|| Entry {
-            sender: broadcast::channel(128).0,
-            viewers: 0,
-        });
+        topics.viewers += 1;
+        let entry = topics
+            .entries
+            .entry(topic.clone())
+            .or_insert_with(|| Entry {
+                sender: broadcast::channel(128).0,
+                viewers: 0,
+            });
         entry.viewers += 1;
         Subscription {
             receiver: entry.sender.subscribe(),
@@ -45,19 +57,21 @@ impl<T: Clone> Topics<T> {
     }
 
     pub fn publish(&self, topic: &str, payload: T) {
-        let topics = self.inner.lock().expect("live topics lock");
-        if let Some(entry) = topics.get(topic) {
-            let _ = entry.sender.send(payload);
+        // Do not hold the registry lock while notifying receivers on a hot topic.
+        let sender = self
+            .inner
+            .lock()
+            .expect("live topics lock")
+            .entries
+            .get(topic)
+            .map(|entry| entry.sender.clone());
+        if let Some(sender) = sender {
+            let _ = sender.send(payload);
         }
     }
 
     pub fn viewers(&self) -> usize {
-        self.inner
-            .lock()
-            .expect("live topics lock")
-            .values()
-            .map(|entry| entry.viewers)
-            .sum()
+        self.inner.lock().expect("live topics lock").viewers
     }
 
     /// Keep idle connections cheap under load without delaying write notifications.
@@ -80,14 +94,14 @@ impl<T: Clone> Subscription<T> {
     pub async fn recv(&mut self) -> Result<T, broadcast::error::RecvError> {
         self.receiver.recv().await
     }
+}
 
-    /// Merge queued invalidations before reading the authoritative durable cursor.
+impl Subscription<()> {
+    /// Skip earlier wakes before reading the authoritative durable cursor. A
+    /// continuous writer must not keep us in a drain loop and starve the read.
     pub fn drain(&mut self) {
-        loop {
-            match self.receiver.try_recv() {
-                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                Err(_) => return,
-            }
+        if !self.receiver.is_empty() {
+            self.receiver = self.receiver.resubscribe();
         }
     }
 }
@@ -95,11 +109,12 @@ impl<T: Clone> Subscription<T> {
 impl<T> Drop for Subscription<T> {
     fn drop(&mut self) {
         let mut topics = self.topics.inner.lock().expect("live topics lock");
-        if let Some(entry) = topics.get_mut(&self.topic) {
+        if let Some(entry) = topics.entries.get_mut(&self.topic) {
             entry.viewers -= 1;
             if entry.viewers == 0 {
-                topics.remove(&self.topic);
+                topics.entries.remove(&self.topic);
             }
+            topics.viewers -= 1;
         }
     }
 }

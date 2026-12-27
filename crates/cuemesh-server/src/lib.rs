@@ -33,6 +33,7 @@ mod issues;
 mod leader_recall;
 mod library;
 pub mod live_call;
+mod live_updates;
 mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
@@ -6800,6 +6801,7 @@ fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
     let session = task.session_id.clone().unwrap_or_default();
     let run_id = task.id.clone();
     let mut events = subscribe(state.clone(), session.clone(), Some(run_id.clone()), after);
+    let interval = live_updates::session_interval(&state);
     let (send, receive) = mpsc::channel::<Result<Event, Infallible>>(32);
     tokio::spawn(async move {
         if let Some(task) = state.store.get_task(&run_id).await.ok().flatten() {
@@ -6810,8 +6812,12 @@ fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
                 return;
             }
         }
-        while let Some(item) = events.next().await {
-            let Ok(item) = item else { break };
+        loop {
+            let item = tokio::select! {
+                item = events.next() => item,
+                _ = send.closed() => return,
+            };
+            let Some(Ok(item)) = item else { break };
             match item.event_type.as_str() {
                 "prompt.delta" => {
                     let delta = item
@@ -6848,7 +6854,7 @@ fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
         }
     });
     Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(interval))
         .into_response()
 }
 
@@ -6920,6 +6926,7 @@ async fn agui_run(
         Some(task.id.clone()),
         request.after.unwrap_or(-1),
     );
+    let interval = live_updates::session_interval(&state);
     let (send, receive) = mpsc::channel(32);
     tokio::spawn(async move {
         async fn emit(
@@ -7021,7 +7028,7 @@ async fn agui_run(
     });
     Ok(
         Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
-            .keep_alive(KeepAlive::default()),
+            .keep_alive(KeepAlive::new().interval(interval)),
     )
 }
 
@@ -7229,7 +7236,8 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                         if frame.pointer("/headers/req_id").and_then(Value::as_str)
                             == Some(subscription_id.as_str())
                         {
-                            return Some(frame.get("errcode").and_then(Value::as_i64) == Some(0));
+                            return (frame.get("errcode").and_then(Value::as_i64) == Some(0))
+                                .then(|| live_updates::bridge_interval(&frame));
                         }
                     }
                     Message::Ping(payload) => writer.send(Message::Pong(payload)).await.ok()?,
@@ -7240,11 +7248,11 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
             None
         })
         .await;
-        if !matches!(subscribed, Ok(Some(true))) {
+        let Ok(Some(ping_interval)) = subscribed else {
             tokio::time::sleep(retry_delay).await;
             retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
             continue;
-        }
+        };
         retry_delay = Duration::from_secs(1);
         let (sender, mut outbound) = mpsc::unbounded_channel::<Value>();
         state.wecom_connections.lock().await.insert(
@@ -7254,8 +7262,7 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                 reply: None,
             },
         );
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
-        heartbeat.tick().await;
+        let mut heartbeat = live_updates::bridge_heartbeat(ping_interval);
 
         loop {
             tokio::select! {

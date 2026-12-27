@@ -212,6 +212,10 @@ impl Connection {
     }
 
     fn publish_event(&self, (session, run): &(String, Option<String>)) {
+        // Check only after commit. A viewer may have joined mid-transaction.
+        if self.events.viewers() == 0 {
+            return;
+        }
         self.events
             .publish(&crate::live::event_topic(session, None), ());
         if let Some(run) = run {

@@ -17,16 +17,13 @@ pub mod types;
 
 use crate::AppState;
 use axum::extract::{Path, Query};
-use axum::middleware;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{
-    sse::{Event, KeepAlive, Sse},
-    Html, IntoResponse, Redirect, Response,
-};
+use axum::middleware;
+use axum::response::{sse::Event, Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use futures_util::{stream, StreamExt};
+use futures_util::stream;
 use mcp_provider::resolve_external_origin;
 use runtime_sdk::{
     inject_runtime_into_html, mint_capability_token, peek_capability_token_account,
@@ -329,7 +326,10 @@ async fn open_artifact(
     }
 }
 
-async fn delete_artifact(crate::accounts::ScopedState(state): crate::accounts::ScopedState, Path(id): Path<String>) -> Response {
+async fn delete_artifact(
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    Path(id): Path<String>,
+) -> Response {
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
@@ -401,7 +401,10 @@ async fn read_tool_output_range(
         )
             .into_response();
     }
-    if crate::ensure_session(&state, &query.session_id).await.is_err() {
+    if crate::ensure_session(&state, &query.session_id)
+        .await
+        .is_err()
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "session is not accessible" })),
@@ -435,11 +438,9 @@ async fn read_tool_output_range(
             Json(json!({ "error": "tool output not found" })),
         )
             .into_response(),
-        Err(crate::tool_output_preview::ToolOutputError::InvalidRequest(message)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": message })),
-        )
-            .into_response(),
+        Err(crate::tool_output_preview::ToolOutputError::InvalidRequest(message)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+        }
         Err(crate::tool_output_preview::ToolOutputError::Storage(message)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": message })),
@@ -471,7 +472,10 @@ async fn mutate_artifact_data(
     }
 }
 
-async fn list_artifact_comments(crate::accounts::ScopedState(state): crate::accounts::ScopedState, Path(id): Path<String>) -> Response {
+async fn list_artifact_comments(
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    Path(id): Path<String>,
+) -> Response {
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
@@ -528,18 +532,24 @@ struct ArtifactEventsQuery {
 async fn artifact_workspace_events(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Query(query): Query<ArtifactEventsQuery>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+) -> Response {
+    if query
+        .artifact_id
+        .as_deref()
+        .is_some_and(|id| !valid_artifact_id(id))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid artifact_id"})),
+        )
+            .into_response();
+    }
     let rx = state.subscribe_artifact_events(query.artifact_id.as_deref());
-    let interval = state.artifact_topics.keepalive();
-    Sse::new(
-        futures_util::stream::once(async move {
-            Ok(Event::default()
-                .event("live.config")
-                .data(json!({"keepalive_ms": interval.as_millis()}).to_string()))
-        })
-        .chain(broadcast_to_sse_stream(rx)),
+    crate::live_updates::sse(
+        broadcast_to_sse_stream(rx),
+        state.artifact_topics.keepalive(),
     )
-    .keep_alive(KeepAlive::new().interval(interval).text("keep-alive"))
+    .into_response()
 }
 
 async fn serve_runtime_js() -> impl IntoResponse {
@@ -597,11 +607,7 @@ async fn serve_blob(
 /// Confirm a presented capability token is cryptographically valid for this
 /// account and names an artifact version that actually references `sha256`, so
 /// a token for artifact A cannot read artifact B's blob.
-fn blob_referenced_by_capability(
-    state: &AppState,
-    sha256: &str,
-    token: Option<&str>,
-) -> bool {
+fn blob_referenced_by_capability(state: &AppState, sha256: &str, token: Option<&str>) -> bool {
     let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
         return false;
     };
@@ -798,19 +804,15 @@ fn verify_runtime_request(
                 .into_response()
         })?;
 
-    let (_, version) = verify_capability_token(
-        state.capability_key,
-        bearer,
-        &state.account_id,
-        artifact_id,
-    )
-    .ok_or_else(|| {
-            (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "invalid or expired artifact capability token" })),
-            )
-                .into_response()
-        })?;
+    let (_, version) =
+        verify_capability_token(state.capability_key, bearer, &state.account_id, artifact_id)
+            .ok_or_else(|| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "invalid or expired artifact capability token" })),
+                )
+                    .into_response()
+            })?;
 
     let store = state.artifact_store().map_err(store_err_response)?;
     let origin = resolve_external_origin(state, headers);
@@ -1194,16 +1196,10 @@ async fn runtime_events_sse(
         return with_runtime_cors(err);
     }
     let rx = state.subscribe_artifact_runtime_events(&id);
-    let interval = state.artifact_topics.keepalive();
-    let mut resp = Sse::new(
-        futures_util::stream::once(async move {
-            Ok(Event::default()
-                .event("live.config")
-                .data(json!({"keepalive_ms": interval.as_millis()}).to_string()))
-        })
-        .chain(broadcast_to_sse_stream(rx)),
+    let mut resp = crate::live_updates::sse(
+        broadcast_to_sse_stream(rx),
+        state.artifact_topics.keepalive(),
     )
-    .keep_alive(KeepAlive::new().interval(interval).text("keep-alive"))
     .into_response();
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
