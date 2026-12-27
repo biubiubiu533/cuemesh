@@ -7,9 +7,9 @@ mod lifecycle;
 
 const BOUND: &str = "/api/v1/live/dcc-sessions";
 
-struct Transcripts {
-    inner: Arc<StubBackend>,
-    input: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+pub(super) struct Transcripts {
+    pub(super) inner: Arc<StubBackend>,
+    pub(super) input: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
 
 impl LiveCallBackend for Transcripts {
@@ -25,7 +25,12 @@ impl LiveCallBackend for Transcripts {
     }
 }
 
-async fn request(state: &AppState, method: &str, path: &str, data: Value) -> (StatusCode, Value) {
+pub(super) async fn request(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    data: Value,
+) -> (StatusCode, Value) {
     let response = router(state.clone())
         .oneshot(
             Request::builder()
