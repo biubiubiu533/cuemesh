@@ -145,6 +145,8 @@ impl<'a> Recall<'a> {
                 && identity::account_id(&p) == Some(state.account_id.as_str())
         };
         if !allowed
+            || (p.auth_method == AuthMethod::StaticToken
+                && p.workspace_id != cuemesh_core::platform::DEFAULT_WORKSPACE_ID)
             || !p
                 .scopes
                 .iter()

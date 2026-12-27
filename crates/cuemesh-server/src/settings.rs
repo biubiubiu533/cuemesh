@@ -450,24 +450,26 @@ fn decode_connection(id: &str) -> Result<(String, String), ServerError> {
     Err(ServerError::NotFound(id.into()))
 }
 
-async fn connection(
+async fn connection_view(
     state: &AppState,
-    agent_id: &str,
-    plugin_id: &str,
+    directory: &Directory,
+    agent: &AgentManifest,
+    binding: &cuemesh_manifest::McpBinding,
+    overrides: &std::collections::BTreeMap<String, bool>,
 ) -> Result<Value, ServerError> {
-    let directory = custom_agents::for_agent(state, agent_id).await?;
-    plugins::require_binding(&directory, agent_id, plugin_id)?;
-    let mut binding = directory.mcp_server(agent_id, plugin_id)?;
-    if let Some(enabled) = state.store.plugin_overrides(agent_id).await?.get(plugin_id) {
-        binding.enabled = *enabled;
-    }
-    let effective =
-        crate::plugin_capability::effective_capability_for(state, &directory, agent_id, plugin_id)
+    let plugin = &binding.reference;
+    let entry = directory
+        .set()
+        .mcp_catalog(plugin)
+        .ok_or_else(|| ServerError::NotFound("MCP binding".into()))?;
+    let (enabled, effective) =
+        crate::plugin_capability::effective_capability_for(state, agent, binding, entry, overrides)
             .await;
     Ok(json!({
-        "id": connection_id(agent_id, plugin_id), "kind": "mcp_binding",
-        "agent_id": agent_id, "plugin_id": plugin_id, "name": binding.name,
-        "enabled": binding.enabled,
+        "id": connection_id(&agent.id, plugin), "kind": "mcp_binding",
+        "agent_id": agent.id, "plugin_id": plugin, "name": entry.name.as_ref().unwrap_or(plugin),
+        "enabled": enabled,
+        "can_toggle": plugins::require_binding(directory, &agent.id, plugin).is_ok(),
         "health_status": match effective {
             crate::plugin_capability::EffectiveCapability::Callable => "callable",
             _ => "unknown",
@@ -476,15 +478,37 @@ async fn connection(
     }))
 }
 
+async fn connection(
+    state: &AppState,
+    agent_id: &str,
+    plugin_id: &str,
+) -> Result<Value, ServerError> {
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    let agent = directory.agent(agent_id)?;
+    let binding = agent
+        .mcp_servers
+        .items
+        .iter()
+        .find(|b| b.reference == plugin_id)
+        .ok_or_else(|| ServerError::NotFound("MCP binding".into()))?;
+    let overrides = state.store.plugin_overrides(agent_id).await?;
+    connection_view(state, &directory, agent, binding, &overrides).await
+}
+
 pub(super) async fn list_connections(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
     let mut connections = Vec::new();
     let directory = custom_agents::directory(&state).await?;
     for agent in &directory.team().agents {
+        if agent.mcp_servers.items.is_empty() {
+            continue;
+        }
+        let overrides = state.store.plugin_overrides(&agent.id).await?;
         for binding in &agent.mcp_servers.items {
-            if plugins::require_binding(&directory, &agent.id, &binding.reference).is_ok() {
-                connections.push(connection(&state, &agent.id, &binding.reference).await?);
+            if directory.set().mcp_catalog(&binding.reference).is_some() {
+                connections
+                    .push(connection_view(&state, &directory, agent, binding, &overrides).await?);
             }
         }
     }
@@ -508,10 +532,7 @@ pub(super) async fn connect(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &input.agent_id).await?;
     plugins::require_connectable(&directory, &input.agent_id, &input.plugin_id)?;
-    state
-        .store
-        .set_plugin_enabled(&input.agent_id, &input.plugin_id, true)
-        .await?;
+    plugins::set_enabled(&state, &input.agent_id, &input.plugin_id, true).await?;
     Ok(Json(
         connection(&state, &input.agent_id, &input.plugin_id).await?,
     ))
@@ -524,10 +545,7 @@ pub(super) async fn disconnect(
     let (agent_id, plugin_id) = decode_connection(&id)?;
     let directory = custom_agents::for_agent(&state, &agent_id).await?;
     plugins::require_binding(&directory, &agent_id, &plugin_id)?;
-    state
-        .store
-        .set_plugin_enabled(&agent_id, &plugin_id, false)
-        .await?;
+    plugins::set_enabled(&state, &agent_id, &plugin_id, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

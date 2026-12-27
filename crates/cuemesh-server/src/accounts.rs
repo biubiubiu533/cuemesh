@@ -112,6 +112,7 @@ pub struct AccountScope {
     pub(crate) runtime_sessions: session_runtime::Sessions,
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
+    pub(crate) mcp_apps: mcp_apps::Apps,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
     /// Account-private live voice sessions and their upstream process handles.
     pub(crate) live_calls: live_call::LiveCallRegistry,
@@ -153,6 +154,7 @@ impl AccountScope {
             runtime_sessions: session_runtime::Sessions::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
+            mcp_apps: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             live_calls: live_call::LiveCallRegistry::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -645,6 +647,7 @@ impl AccountRegistry {
             runtime_sessions: session_runtime::Sessions::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
+            mcp_apps: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             live_calls: live_call::LiveCallRegistry::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),

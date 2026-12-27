@@ -7,10 +7,8 @@
 //! observed successful provider call. This model deliberately has no transport
 //! of its own; it classifies the HTTP/MCP surfaces CueMesh already exposes.
 
-use crate::mcp_apps::Apps;
-use crate::AppState;
-use cuemesh_core::Directory;
-use cuemesh_manifest::{Capability, McpCatalogEntry};
+use crate::{mcp_apps::Server, AppState};
+use cuemesh_manifest::{AgentManifest, Capability, McpBinding, McpCatalogEntry};
 use serde::{Deserialize, Serialize};
 
 /// Effective capability of a declared plugin binding as observed on one host.
@@ -59,27 +57,20 @@ pub(crate) fn effective_capability(gates: CapabilityGates) -> EffectiveCapabilit
         EffectiveCapability::Unsupported
     } else if !gates.enabled {
         EffectiveCapability::Disabled
+    } else if !gates.connectable {
+        EffectiveCapability::Declared
     } else if gates.observed_callable {
         EffectiveCapability::Callable
-    } else if gates.connectable {
-        EffectiveCapability::Authorized
     } else {
-        EffectiveCapability::Declared
+        EffectiveCapability::Authorized
     }
 }
 
-/// Derive the transport-support gate from the real manifest surfaces: the
-/// agent must not declare MCP unsupported and the catalog entry must use
-/// Streamable HTTP. No literal is supplied by the caller.
-pub(crate) fn transport_supported(
-    directory: &Directory,
-    agent_id: &str,
-    entry: &McpCatalogEntry,
-) -> bool {
-    directory
-        .agent(agent_id)
-        .map(|agent| agent.capabilities.mcp != Capability::Unsupported)
-        .unwrap_or(false)
+/// These are the session-bound MCP Apps gates. A CLI's native discovery
+/// and the legacy management adapter are separate capabilities.
+pub(super) fn transport_supported(agent: &AgentManifest, entry: &McpCatalogEntry) -> bool {
+    agent.capabilities.mcp != Capability::Unsupported
+        && agent.capabilities.tools != Capability::Unsupported
         && entry.transport.as_deref() == Some("streamable-http")
 }
 
@@ -98,57 +89,33 @@ pub(crate) fn effective_enabled(
         .unwrap_or(true)
 }
 
-/// Derive the connectable gate by asking the same projection the MCP Apps
-/// surface uses (`Server::configured`). A binding with an invalid endpoint or
-/// an unresolved credential is not connectable regardless of its declaration.
-pub(crate) fn connectable(entry: &McpCatalogEntry) -> bool {
-    crate::mcp_apps::Server::configured(entry).is_some()
-}
-
-/// Derive the observed-callable gate from the live app registry: true only
-/// when this exact binding has an app record that actually reached its
-/// provider. Historical observations are ignored once the binding is
-/// disabled or the endpoint changes (the state classifier handles precedence).
-pub(crate) async fn observed_callable(apps: &Apps, agent_id: &str, plugin_id: &str) -> bool {
-    apps.has_successful_binding(agent_id, plugin_id).await
-}
-
-/// Derive the effective capability of a declared binding entirely from the
-/// live surfaces — manifest, store, MCP projection and observed calls. Every
-/// gate is computed here; callers never supply literal booleans.
-pub(crate) async fn effective_capability_for(
+/// Use a single preference snapshot for the management flag and the
+/// capability. A failed preference lookup must not silently restore defaults.
+pub(super) async fn effective_capability_for(
     state: &AppState,
-    directory: &Directory,
-    agent_id: &str,
-    plugin_id: &str,
-) -> EffectiveCapability {
-    let Some(entry) = directory.set().mcp_catalog(plugin_id) else {
-        return EffectiveCapability::Unsupported;
+    agent: &AgentManifest,
+    binding: &McpBinding,
+    entry: &McpCatalogEntry,
+    overrides: &std::collections::BTreeMap<String, bool>,
+) -> (bool, EffectiveCapability) {
+    let enabled = effective_enabled(overrides, binding.enabled, &entry.id);
+    let supported = transport_supported(agent, entry);
+    let current = if enabled && supported {
+        Server::configured(state, &agent.id, entry)
+    } else {
+        None
     };
-    let binding_enabled = directory
-        .agent(agent_id)
-        .ok()
-        .and_then(|agent| {
-            agent
-                .mcp_servers
-                .items
-                .iter()
-                .find(|binding| binding.reference == plugin_id)
-                .map(|binding| binding.enabled)
-        })
-        .unwrap_or(None);
-    let overrides = state
-        .store
-        .plugin_overrides(agent_id)
-        .await
-        .unwrap_or_default();
-    let gates = CapabilityGates {
-        transport_supported: transport_supported(directory, agent_id, entry),
-        enabled: effective_enabled(&overrides, binding_enabled, plugin_id),
-        connectable: connectable(entry),
-        observed_callable: observed_callable(&state.mcp_apps, agent_id, plugin_id).await,
-    };
-    effective_capability(gates)
+    let observed_callable = state
+        .mcp_apps
+        .observed(&agent.id, &entry.id, current.as_ref())
+        .await;
+    let state = effective_capability(CapabilityGates {
+        transport_supported: supported,
+        enabled,
+        connectable: current.is_some(),
+        observed_callable,
+    });
+    (enabled, state)
 }
 
 #[cfg(test)]
@@ -212,6 +179,10 @@ mod tests {
         // declaration the host cannot act on, never an authorization or call.
         assert_eq!(
             effective_capability(gates(true, true, false, false)),
+            EffectiveCapability::Declared
+        );
+        assert_eq!(
+            effective_capability(gates(true, true, false, true)),
             EffectiveCapability::Declared
         );
     }

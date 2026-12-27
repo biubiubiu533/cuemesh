@@ -21,6 +21,7 @@ use cuemesh_persist::{SqliteStore, Store};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
@@ -31,6 +32,8 @@ const OWNER_TOKEN: &str = "conformance-owner-token";
 #[derive(Clone)]
 struct FixtureState {
     calls: Arc<AtomicUsize>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 /// A deterministic, read-only Streamable HTTP MCP provider. Each `tools/call`
@@ -69,6 +72,10 @@ async fn provider(
         "tools/call" => {
             assert_eq!(message["params"]["name"], "fixture_read");
             let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if message["params"]["arguments"]["pause"] == true {
+                state.entered.notify_one();
+                state.release.notified().await;
+            }
             json!({"content": [{"type": "text", "text": format!("read-{n}")}]})
         }
         other => panic!("unexpected fixture method {other}"),
@@ -78,6 +85,8 @@ async fn provider(
 
 struct Fixture {
     calls: Arc<AtomicUsize>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
     server: JoinHandle<()>,
     port: u16,
 }
@@ -94,8 +103,12 @@ async fn start_fixture() -> Fixture {
         .expect("fixture listener");
     let port = listener.local_addr().unwrap().port();
     let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let state = FixtureState {
         calls: calls.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
     };
     let server = tokio::spawn(async move {
         axum::serve(
@@ -109,6 +122,8 @@ async fn start_fixture() -> Fixture {
     });
     Fixture {
         calls,
+        entered,
+        release,
         server,
         port,
     }
@@ -279,6 +294,115 @@ async fn build(dir: &std::path::Path, db_path: &std::path::Path) -> Router {
 }
 
 #[tokio::test]
+async fn changed_or_missing_credentials_cannot_reuse_a_success() {
+    let fixture = start_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let definition = manifest(fixture.port).replacen(
+        "name: Fixture Reader",
+        "name: Fixture Reader\n      token_env: CM_TEST_SCOPED_READER",
+        1,
+    );
+    std::fs::write(dir.path().join("team.cuemesh.yaml"), definition).unwrap();
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::new(
+        Directory::new(ManifestSet::load(dir.path()).unwrap()),
+        store,
+        "local",
+        "127.0.0.1:0",
+        Some(OWNER_TOKEN.to_owned()),
+    )
+    .unwrap();
+    let secrets = state.account_secrets.clone();
+    let grant = || {
+        secrets.write().unwrap().insert(
+            "CM_TEST_SCOPED_READER".into(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+    };
+    grant();
+    let app = router(state);
+    let id = session(&app, "reader").await;
+    let handle = open_reader(&app, &id).await;
+    let check = async |expected: &str| {
+        let (_, conns) = request(&app, Method::GET, "/api/v1/connections", None, true).await;
+        assert_eq!(
+            endpoint_state(find_connection(&conns, "reader", "fixture-reader").unwrap()),
+            expected
+        );
+    };
+    let old_handle_denied = async || {
+        let (status, _) = request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/sessions/{id}/mcp-apps/{handle}/tools/call"),
+            Some(json!({"name":"fixture_read"})),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    };
+    check("callable").await;
+    grant();
+    old_handle_denied().await;
+    check("authorized").await;
+    secrets.write().unwrap().clear();
+    check("declared").await;
+    old_handle_denied().await;
+}
+
+#[tokio::test]
+async fn late_provider_success_cannot_restore_a_revoked_grant() {
+    let fixture = start_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("team.cuemesh.yaml"), manifest(fixture.port)).unwrap();
+    let app = build(dir.path(), &dir.path().join("test.db")).await;
+    let id = session(&app, "reader").await;
+    let path = format!("/api/v1/sessions/{id}/mcp-apps");
+    let pending = request(
+        &app,
+        Method::POST,
+        &path,
+        Some(json!({
+            "server_id": "fixture-reader", "tool": "fixture_read", "arguments": {"pause": true}
+        })),
+        true,
+    );
+    let revoke = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.entered.notified(),
+        )
+        .await
+        .expect("the request must reach the upstream");
+        for enabled in [false, true] {
+            let (status, _) = request(
+                &app,
+                Method::POST,
+                "/api/v1/agents/reader/plugins/fixture-reader",
+                Some(json!({"enabled": enabled})),
+                true,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        fixture.release.notify_one();
+    };
+    let ((status, reply), ()) = tokio::join!(pending, revoke);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(reply.get("app_id").is_none());
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    let (_, conns) = request(&app, Method::GET, "/api/v1/connections", None, true).await;
+    assert_eq!(
+        endpoint_state(find_connection(&conns, "reader", "fixture-reader").unwrap()),
+        "authorized"
+    );
+    open_reader(&app, &id).await;
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn plugin_effective_capability_conformance() {
     let fixture = start_fixture().await;
     let dir = tempfile::tempdir().unwrap();
@@ -313,6 +437,14 @@ async fn plugin_effective_capability_conformance() {
     assert_eq!(endpoint_state(reader_conn), "authorized");
     let peer_conn = find_connection(&conns, "peer", "fixture-reader").unwrap();
     assert_eq!(endpoint_state(peer_conn), "authorized");
+    for (agent, plugin) in [
+        ("no-mcp", "fixture-reader"),
+        ("wrong-transport", "local-only"),
+    ] {
+        let unsupported = find_connection(&conns, agent, plugin).unwrap();
+        assert_eq!(endpoint_state(unsupported), "unsupported");
+        assert_eq!(unsupported["can_toggle"], false);
+    }
 
     // 3. Unsupported host (declares mcp: unsupported) and a non-Streamable
     //    transport binding are verified through the real agent/MCP surface,
@@ -334,6 +466,13 @@ async fn plugin_effective_capability_conformance() {
     // The stdio entry is declared but is not a Streamable HTTP binding; the
     // effective MCP Apps surface exposes no connectable server for it.
     let no_mcp_session = session(&app, "no-mcp").await;
+    let wrong_transport_session = session(&app, "wrong-transport").await;
+    assert_eq!(
+        try_open(&app, &wrong_transport_session, "local-only")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     let (status, servers) = request(
         &app,
         Method::GET,
@@ -429,6 +568,38 @@ async fn plugin_effective_capability_conformance() {
         "fresh session open after disable must fail, got {status}"
     );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_revoke);
+
+    // Reconnecting is a new grant. It cannot restore the old handle or a
+    // successful-call observation, even if the endpoint is unchanged.
+    let (status, connected) = request(
+        &app,
+        Method::POST,
+        "/api/v1/connections",
+        Some(json!({"agent_id":"reader","plugin_id":"fixture-reader"})),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(endpoint_state(&connected), "authorized");
+    let (status, _) = request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{reader_session}/mcp-apps/{app_id}/tools/call"),
+        Some(json!({"name": "fixture_read"})),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_revoke);
+    let (status, _) = request(
+        &app,
+        Method::POST,
+        "/api/v1/agents/reader/plugins/fixture-reader",
+        Some(json!({"enabled":false})),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     // 7. Persistence across reconnect/restart: reopen the same store with a
     //    fresh router and confirm the disabled state survives.

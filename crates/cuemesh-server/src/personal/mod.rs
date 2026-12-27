@@ -117,7 +117,13 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             get(ecosystem::get_dcc_mcp_binding_status).put(ecosystem::put_dcc_mcp_binding_policy),
         );
 
-    personal_routes(state).merge(ecosystem)
+    // Only this exact POST uses the authenticated account's store and the
+    // shared HTTP/MCP recall permission check. Keep every other personal route
+    // behind the owner layer, including the memory file, SQL and update APIs.
+    personal_routes(state).merge(ecosystem).route(
+        "/api/v1/personal/{id}/memory/records",
+        post(memory_api::memory_records),
+    )
 }
 
 fn personal_routes(state: &AppState) -> Router<AppState> {
@@ -166,10 +172,6 @@ fn personal_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/api/v1/personal/{id}/memory/read",
             get(memory_api::read_memory_window),
-        )
-        .route(
-            "/api/v1/personal/{id}/memory/records",
-            post(memory_api::memory_records),
         )
         .route(
             "/api/v1/personal/{id}/memory/query",

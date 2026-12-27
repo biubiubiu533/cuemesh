@@ -1,7 +1,6 @@
 use super::*;
 use cuemesh_manifest::{AgentManifest, McpCatalogEntry};
 use reqwest::Url;
-use std::collections::HashSet;
 use std::time::Instant;
 
 const MIME: &str = "text/html;profile=mcp-app";
@@ -54,33 +53,61 @@ async fn request_policy(
 }
 
 #[derive(Default)]
-pub(super) struct Apps {
-    entries: Mutex<HashMap<String, OpenApp>>,
-    /// Bindings for which a `tools/call` actually reached the provider.
-    /// Keyed by `(agent_id, plugin_id)`; populated only after a successful
-    /// call, so a declaration or a projected config can never mark it.
-    successful_bindings: Mutex<HashSet<(String, String)>>,
+pub(super) struct Apps(Mutex<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    entries: HashMap<String, OpenApp>,
+    // A provider response can arrive after disable and even after re-enable.
+    // Fence only the revoked binding, not calls made by other agents.
+    revisions: HashMap<(String, String), u64>,
+}
+
+impl Registry {
+    fn revision(&self, server: &Server) -> u64 {
+        self.revisions
+            .get(&(server.agent.clone(), server.id.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 impl Apps {
-    /// Whether a real provider call was observed for this agent binding.
-    pub(super) async fn has_successful_binding(&self, agent_id: &str, plugin_id: &str) -> bool {
-        self.successful_bindings
-            .lock()
-            .await
-            .contains(&(agent_id.to_owned(), plugin_id.to_owned()))
+    pub(super) async fn revoke(&self, agent: &str, plugin: &str) {
+        let mut registry = self.0.lock().await;
+        *registry
+            .revisions
+            .entry((agent.into(), plugin.into()))
+            .or_default() += 1;
+        registry.entries.retain(|_, app| {
+            let server = &app.connection.server;
+            server.agent != agent || server.id != plugin
+        });
     }
 
-    async fn record_success(&self, agent_id: &str, plugin_id: &str) {
-        self.successful_bindings
-            .lock()
-            .await
-            .insert((agent_id.to_owned(), plugin_id.to_owned()));
+    /// Opening an app requires a successful tools/call. Reuse the same bounded,
+    /// expiring records as evidence instead of keeping a permanent success bit.
+    pub(super) async fn observed(&self, agent: &str, id: &str, current: Option<&Server>) -> bool {
+        let mut found = false;
+        self.0.lock().await.entries.retain(|_, app| {
+            if app.created.elapsed() >= APP_LIFETIME {
+                return false;
+            }
+            let server = &app.connection.server;
+            if server.agent != agent || server.id != id {
+                return true;
+            }
+            let matches = Some(server) == current;
+            found |= matches;
+            matches
+        });
+        found
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Server {
+    agent: String,
     id: String,
     name: String,
     endpoint: Url,
@@ -88,7 +115,11 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub(super) fn configured(entry: &McpCatalogEntry) -> Option<Self> {
+    pub(super) fn configured(
+        state: &AppState,
+        agent: &str,
+        entry: &McpCatalogEntry,
+    ) -> Option<Self> {
         if entry.transport.as_deref() != Some("streamable-http") {
             return None;
         }
@@ -110,22 +141,14 @@ impl Server {
             None => None,
             Some(variable) => {
                 let variable = variable.as_str()?;
-                if endpoint.scheme() != "https"
-                    || variable.is_empty()
-                    || !variable
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
+                if endpoint.scheme() != "https" && !plugins::is_literal_loopback_http(&endpoint) {
                     return None;
                 }
-                Some(
-                    std::env::var(variable)
-                        .ok()
-                        .filter(|value| !value.trim().is_empty())?,
-                )
+                Some(plugins::resolve_token(&state.scope, variable)?)
             }
         };
         Some(Self {
+            agent: agent.to_owned(),
             id: entry.id.clone(),
             name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
             endpoint,
@@ -356,8 +379,8 @@ impl Connection {
         let (result, _) = self
             .rpc("tools/call", json!({"name":name,"arguments":arguments}))
             .await?;
-        if !result["content"].is_array() {
-            return Err(upstream("tool result has no MCP content array"));
+        if !result["content"].is_array() || result.get("isError").is_some_and(|v| !v.is_boolean()) {
+            return Err(upstream("invalid tool result"));
         }
         let mut response = json!({"content":result["content"]});
         for field in ["structuredContent", "isError", "_meta"] {
@@ -438,23 +461,17 @@ async fn available(state: &AppState, session_id: &str) -> Result<Vec<Server>, Se
     }
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent: &AgentManifest = directory.agent(&session.agent_id)?;
-    if agent.capabilities.mcp == Capability::Unsupported {
-        return Ok(Vec::new());
-    }
     let overrides = state.store.plugin_overrides(&session.agent_id).await?;
     Ok(agent
         .mcp_servers
         .items
         .iter()
         .filter(|binding| {
-            overrides
-                .get(&binding.reference)
-                .copied()
-                .or(binding.enabled)
-                .unwrap_or(true)
+            plugin_capability::effective_enabled(&overrides, binding.enabled, &binding.reference)
         })
         .filter_map(|binding| directory.set().mcp_catalog(&binding.reference))
-        .filter_map(Server::configured)
+        .filter(|entry| plugin_capability::transport_supported(agent, entry))
+        .filter_map(|entry| Server::configured(state, &session.agent_id, entry))
         .collect())
 }
 
@@ -469,24 +486,23 @@ async fn server(state: &AppState, session: &str, id: &str) -> Result<Server, Ser
 async fn app(state: &AppState, session: &str, id: &str) -> Result<OpenApp, ServerError> {
     let record = state
         .mcp_apps
-        .entries
+        .0
         .lock()
         .await
+        .entries
         .get(id)
         .filter(|record| record.session_id == session && record.created.elapsed() < APP_LIFETIME)
         .cloned()
         .ok_or_else(no_app)?;
     let current = server(state, session, &record.connection.server.id).await?;
-    if current.endpoint != record.connection.server.endpoint
-        || current.token != record.connection.server.token
-    {
+    if current != record.connection.server {
         return Err(no_app());
     }
     Ok(record)
 }
 
 pub(super) async fn list_servers(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(session): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let servers = available(&state, &session)
@@ -498,7 +514,7 @@ pub(super) async fn list_servers(
 }
 
 pub(super) async fn list_tools(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((session, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let connection = Connection::open(server(&state, &session, &id).await?).await?;
@@ -521,11 +537,13 @@ pub(super) struct OpenRequest {
 }
 
 pub(super) async fn open(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(session): Path<String>,
     Json(input): Json<OpenRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    let connection = Connection::open(server(&state, &session, &input.server_id).await?).await?;
+    let target = server(&state, &session, &input.server_id).await?;
+    let revision = state.mcp_apps.0.lock().await.revision(&target);
+    let connection = Connection::open(target).await?;
     let tool = connection
         .tools()
         .await?
@@ -535,21 +553,24 @@ pub(super) async fn open(
     let resource = connection
         .resource(tool.resource_uri.as_deref().ok_or_else(no_app)?)
         .await?;
+    // Discovery can outlive the grant. Do not dispatch a tool on a stale one.
+    if server(&state, &session, &input.server_id).await? != connection.server
+        || state.mcp_apps.0.lock().await.revision(&connection.server) != revision
+    {
+        return Err(no_app());
+    }
     let result = connection
         .call(&tool.name, Value::Object(input.arguments))
         .await?;
     if result["isError"] == true {
         return Ok(Json(json!({"tool_result":result})));
     }
-    // Only a successful provider call marks this binding as observed-callable.
-    if let Ok(Some(session)) = state.store.get_session(&session).await {
-        state
-            .mcp_apps
-            .record_success(&session.agent_id, &input.server_id)
-            .await;
-    }
     let id = Uuid::new_v4().simple().to_string();
-    let mut entries = state.mcp_apps.entries.lock().await;
+    let mut registry = state.mcp_apps.0.lock().await;
+    if registry.revision(&connection.server) != revision {
+        return Err(no_app());
+    }
+    let entries = &mut registry.entries;
     entries.retain(|_, entry| entry.created.elapsed() < APP_LIFETIME);
     if entries.len() >= 64 {
         if let Some(oldest) = entries
@@ -573,7 +594,7 @@ pub(super) async fn open(
 }
 
 pub(super) async fn read_resource(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((session, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json((*app(&state, &session, &id).await?.resource).clone()))
@@ -588,7 +609,7 @@ pub(super) struct ToolRequest {
 }
 
 pub(super) async fn call(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((session, id)): Path<(String, String)>,
     Json(input): Json<ToolRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -605,18 +626,11 @@ pub(super) async fn call(
         )
         .into());
     }
-    let result = record
+    let result = app(&state, &session, &id)
+        .await?
         .connection
         .call(&input.name, Value::Object(input.arguments))
         .await?;
-    if result["isError"] != true {
-        if let Ok(Some(session)) = state.store.get_session(&session).await {
-            state
-                .mcp_apps
-                .record_success(&session.agent_id, &record.connection.server.id)
-                .await;
-        }
-    }
     Ok(Json(result))
 }
 

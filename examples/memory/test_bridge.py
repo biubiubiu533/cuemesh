@@ -14,6 +14,7 @@ class Contract(unittest.TestCase):
     def test_loopback_contract(self):
         sdk = Mock()
         sdk.write.return_value = "42"
+        sdk.read.return_value = "tea"
         db = sqlite3.connect(":memory:", check_same_thread=False)
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
             server.auth = "Bearer fixture"
@@ -35,7 +36,7 @@ class Contract(unittest.TestCase):
                 with opener.open(request, timeout=3) as response:
                     self.assertEqual(json.load(response), dict(scope=scope, instance="private",
                                                                ok=True, hits=[]))
-                sdk.write.assert_called_once_with(scope, "tea")
+                sdk.write.assert_called_once_with(scope, payload["args"]["id"], "tea")
             finally:
                 server.shutdown()
                 worker.join()
@@ -89,6 +90,24 @@ class Contract(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bridge.handle(request)
         sdk.write.assert_called_once()
+
+    def test_sdk_cannot_confirm_another_users_write(self):
+        for adapter in (Mem0, HyMemory):
+            with self.subTest(adapter=adapter):
+                sdk = Mock()
+                sdk.add.return_value = {"results": [{"id": "42"}], "success": True, "memory_id": "42"}
+                sdk.get.return_value = {"user_id": "c"*64, "memory": "tea", "content": "tea"}
+                db = sqlite3.connect(":memory:")
+                self.addCleanup(db.close)
+                bridge = Bridge(adapter(sdk), "private", db)
+                payload = dict(scope="a"*64, instance="private", op="write",
+                               args=dict(id="m_"+"b"*64, text="tea"))
+                with self.assertRaises(RuntimeError):
+                    bridge.handle(payload)
+                with self.assertRaises(RuntimeError):
+                    bridge.handle(payload)
+                sdk.add.assert_called_once()
+                sdk.delete.assert_not_called()
 
 
 if __name__ == "__main__":

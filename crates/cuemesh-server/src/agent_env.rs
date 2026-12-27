@@ -9,8 +9,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use tokio::process::Command;
 
-const SERVICE_VARIABLES: [&str; 10] = [
+const SERVICE_VARIABLES: [&str; 11] = [
     "CUEMESH_TOKEN",
+    "CUEMESH_ACCOUNTS_KEY",
     "CUEMESH_DATABASE_URL",
     "CUEMESH_OWNER_PID",
     "CUEMESH_SUPERVISOR_PID",
@@ -22,7 +23,9 @@ const SERVICE_VARIABLES: [&str; 10] = [
     "DCC_MCP_DESKTOP_CUEMESH_TOKEN",
 ];
 
-const SERVICE_PREFIXES: [&str; 5] = [
+const SERVICE_PREFIXES: [&str; 7] = [
+    "CUEMESH_ACCOUNT_",
+    "CUEMESH_MCP_CREDENTIAL_",
     "CUEMESH_OPENMAUSBOT_",
     "CUEMESH_WEBHOOK_",
     "CUEMESH_MULTICA_",
@@ -30,10 +33,15 @@ const SERVICE_PREFIXES: [&str; 5] = [
     "CUEMESH_SYNC_",
 ];
 
+pub(crate) fn memory_credential(name: &str) -> bool {
+    name.starts_with("CUEMESH_MEMORY_")
+        || matches!(name, "CUEMESH_MEM0_TOKEN" | "CUEMESH_TENCENTDB_TOKEN")
+}
+
 pub(crate) fn withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     SERVICE_VARIABLES.contains(&name.as_str())
-        || (name.starts_with("CUEMESH_ACCOUNT_") && name.ends_with("_CUEMESH_OPENMAUSBOT_KEY"))
+        || memory_credential(&name)
         || SERVICE_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -205,6 +213,12 @@ mod tests {
     fn service_credentials_and_bindings_are_withheld() {
         for name in [
             "CUEMESH_TOKEN",
+            "CUEMESH_ACCOUNTS_KEY",
+            "CUEMESH_ACCOUNT_TEAM_PRIVATE",
+            "CUEMESH_MCP_CREDENTIAL_DEADBEEF",
+            "CUEMESH_MEMORY_TOKEN",
+            "CUEMESH_MEM0_TOKEN",
+            "CUEMESH_TENCENTDB_TOKEN",
             "cuemesh_database_url",
             "CUEMESH_OWNER_PID",
             "CUEMESH_OPENMAUSBOT_KEY",

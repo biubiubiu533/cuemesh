@@ -154,7 +154,6 @@ pub struct AppState {
     pub(crate) web_enabled_override: Option<bool>,
     registry_client: reqwest::Client,
     gateway: gateway::Gateway,
-    mcp_apps: Arc<mcp_apps::Apps>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
@@ -541,7 +540,6 @@ impl AppState {
             web_enabled_override: web_chat::parse_web_enabled_env(),
             registry_client: reqwest::Client::new(),
             gateway: gateway::Gateway::from_env(),
-            mcp_apps: Arc::new(mcp_apps::Apps::default()),
             local_discovery: None,
             runtime_options: runtime_options::Registry::default(),
             custom_runtimes: runtime_registry::RuntimeRegistry::new(
@@ -2080,7 +2078,7 @@ async fn invoke_skill(
 }
 
 async fn list_mcp_servers(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2102,7 +2100,7 @@ async fn list_mcp_servers(
 }
 
 async fn list_mcp_tools(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, server_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2145,7 +2143,7 @@ struct CallToolRequest {
 }
 
 async fn call_mcp_tool(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, server_id, tool)): Path<(String, String, String)>,
     Json(request): Json<CallToolRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -3178,7 +3176,8 @@ async fn prompt_acp_session(
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         let mut instructions = settings::instructions(state, agent).await?;
         let overrides = state.store.plugin_overrides(agent_id).await?;
-        let mut codex_mcp_args = plugins::codex_config_args(&directory, agent, &overrides)?;
+        let projection = plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?;
+        let mut codex_mcp_args = projection.codex_config_args()?;
         let _automation = automation_mcp::Connection::open(state, task, entrypoint).await?;
         if let Some(conn) = &_automation {
             codex_mcp_args.extend(conn.codex_args()?);
@@ -3190,7 +3189,7 @@ async fn prompt_acp_session(
         let output = codex_app_server::prompt(
             selection.as_ref(),
             agent_default_model.as_deref(),
-            entrypoint,
+            projection.env.launch(entrypoint),
             instructions.as_deref(),
             &codex_mcp_args,
             &prompt,
@@ -3570,6 +3569,12 @@ async fn acp_request_inner(
         } else {
             None
         };
+        let projection = if !is_studio && request.method == "session/prompt" {
+            let overrides = state.store.plugin_overrides(id).await?;
+            plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?
+        } else {
+            plugins::Projection::default()
+        };
         let (mcp_config, strict_mcp) = if is_studio {
             instructions = Some(studio::instructions(instructions.as_deref(), context));
             (
@@ -3595,24 +3600,18 @@ async fn acp_request_inner(
                 instructions,
             )
             .await?;
+            let base = projection.claude_config().or_else(|| {
+                runtime_discovery::is_automatic(entrypoint)
+                    .then(|| r#"{"mcpServers":{}}"#.to_owned())
+            });
             if let Some(conn) = &_automation {
                 instructions = Some(automation_mcp::append_instructions(
                     instructions.as_deref(),
                     automation_mcp::allows_external_sessions(state),
                 ));
-                let overrides = state.store.plugin_overrides(id).await?;
-                let base = plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
-                    runtime_discovery::is_automatic(entrypoint)
-                        .then(|| r#"{"mcpServers":{}}"#.to_owned())
-                });
                 let (merged, strict) = conn.claude_config(base.as_deref())?;
                 (Some(merged), strict)
             } else if request.method == "session/prompt" {
-                let overrides = state.store.plugin_overrides(id).await?;
-                let base = plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
-                    runtime_discovery::is_automatic(entrypoint)
-                        .then(|| r#"{"mcpServers":{}}"#.to_owned())
-                });
                 (base, true)
             } else {
                 (None, true)
@@ -3620,7 +3619,7 @@ async fn acp_request_inner(
         };
         return claude_cli_request(
             state,
-            entrypoint,
+            projection.env.launch(entrypoint),
             instructions.as_deref(),
             mcp_config.as_deref(),
             strict_mcp,
@@ -3817,8 +3816,9 @@ async fn acp_request_inner(
             entrypoint,
         )
         .await;
+    let env = plugins::Environment::masked(&directory);
     let process = spawn_agent_process(
-        entrypoint,
+        env.launch(entrypoint),
         instructions.as_deref(),
         None,
         None,
@@ -3860,7 +3860,9 @@ async fn acp_request_inner(
                 .is_none_or(Vec::is_empty);
             if empty_servers {
                 let overrides = state.store.plugin_overrides(id).await?;
-                let http_servers = plugins::acp_http_servers(&directory, agent, &overrides)?;
+                let http_servers =
+                    plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?
+                        .acp_http_servers()?;
                 if !http_servers.is_empty() {
                     if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
                         params.insert("mcpServers".to_string(), Value::Array(http_servers));
@@ -3921,9 +3923,9 @@ fn resolve_claude_cli_cwd(task: Option<&TaskRecord>) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn claude_cli_request(
+async fn claude_cli_request<'a>(
     state: &AppState,
-    entrypoint: &cuemesh_manifest::Entrypoint,
+    launch: impl Into<plugins::Launch<'a>>,
     instructions: Option<&str>,
     mcp_config: Option<&str>,
     strict_mcp: bool,
@@ -3932,6 +3934,8 @@ async fn claude_cli_request(
     delta_sink: Option<DeltaSink<'_>>,
     pre_resolved_resume: Option<(Option<String>, u64)>,
 ) -> Result<Json<Value>, ServerError> {
+    let launch = launch.into();
+    let entrypoint = launch.entry;
     let request_id = if request.id.is_null() {
         json!(1)
     } else {
@@ -3989,7 +3993,7 @@ async fn claude_cli_request(
             };
             let spawn_opts = effective_run_options.as_ref().or(run_options);
             let mut process = spawn_agent_process_with_resume(
-                entrypoint,
+                launch,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
                 spawn_opts,
@@ -4237,8 +4241,8 @@ fn extract_call_lineage(delta_sink: Option<DeltaSink<'_>>) -> Option<(u32, Vec<S
     }
 }
 
-async fn spawn_agent_process(
-    entrypoint: &cuemesh_manifest::Entrypoint,
+async fn spawn_agent_process<'a>(
+    launch: impl Into<plugins::Launch<'a>>,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
     run_options: Option<&run_options::RunOptions>,
@@ -4246,7 +4250,7 @@ async fn spawn_agent_process(
     cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
     spawn_agent_process_with_resume(
-        entrypoint,
+        launch.into(),
         instructions,
         mcp_config,
         run_options,
@@ -4258,7 +4262,7 @@ async fn spawn_agent_process(
 }
 
 async fn spawn_agent_process_with_resume(
-    entrypoint: &cuemesh_manifest::Entrypoint,
+    launch: plugins::Launch<'_>,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
     run_options: Option<&run_options::RunOptions>,
@@ -4266,6 +4270,7 @@ async fn spawn_agent_process_with_resume(
     cwd: Option<&str>,
     resume_session_id: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
+    let entrypoint = launch.entry;
     let command = entrypoint
         .command
         .as_ref()
@@ -4290,6 +4295,7 @@ async fn spawn_agent_process_with_resume(
             }
         }
     }
+    launch.apply(&mut process);
     if let Some((config, strict)) = mcp_config {
         if strict {
             process.arg("--strict-mcp-config");

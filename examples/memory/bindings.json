@@ -18,5 +18,15 @@
     "capabilities": ["write", "read", "search", "forget"],
     "allow": ["write", "read", "search", "forget"],
     "allow_egress": false
+  },
+  {
+    "kind": "agent",
+    "scope": "houdini",
+    "instance": "studio-tencentdb",
+    "port": 8131,
+    "token_env": "CUEMESH_MEMORY_TENCENTDB_TOKEN",
+    "capabilities": ["write", "read", "search", "forget"],
+    "allow": ["write", "read", "search", "forget"],
+    "allow_egress": false
   }
 ]
