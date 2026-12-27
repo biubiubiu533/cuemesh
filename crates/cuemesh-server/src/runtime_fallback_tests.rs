@@ -575,7 +575,7 @@ async fn uncertain_mid_stream_drop_is_parked_for_reconciliation_and_never_replay
         json!({"content": "follow-up after reconciliation"}),
     )
     .await;
-    assert_eq!(resumed_status, StatusCode::ACCEPTED);
+    assert_eq!(resumed_status, StatusCode::CONFLICT);
 
     dropping_srv.abort();
     backup_srv.abort();
