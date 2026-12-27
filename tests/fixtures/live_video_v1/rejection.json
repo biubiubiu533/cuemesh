@@ -349,6 +349,106 @@
       },
       "expectStatus": 422,
       "expectCode": "live_video_inactive"
+    },
+    {
+      "id": "legacy_client_sends_unbound_video",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n"
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_invalid_request",
+      "expectProviderCalled": false
+    },
+    {
+      "id": "dcc_wrong_video_payload_type",
+      "route": "/api/v1/live/dcc-sessions",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_wrong_payload",
+      "request": {
+        "sdp": "v=0\r\no=- 5 5 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "permissionMode": "read-only",
+        "dccTarget": {
+          "app": "blender",
+          "instanceId": "second",
+          "pid": 712
+        },
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_dcc_01",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_codec_mismatch",
+      "expectProviderCalled": true
+    },
+    {
+      "id": "answer_wrong_media_id",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_wrong_mid",
+      "request": {
+        "sdp": "v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\na=mid:window\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "model": "gpt-5.4",
+        "effort": "medium",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_win_01",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_rejected",
+      "expectProviderCalled": true
+    },
+    {
+      "id": "image_frames_audio_only_answer",
+      "capabilityProfile": "image_frames_only_verified",
+      "answerProfile": "image_frames_audio_only_sdp",
+      "request": {
+        "sdp": "v=0\r\no=- 4 4 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=sctp-port:5000\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-frames-preview",
+        "liveVideo": {
+          "version": 1,
+          "mode": "image_frames",
+          "codec": "image/jpeg",
+          "shareId": "share_img_01",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_rejected",
+      "expectProviderCalled": true
+    },
+    {
+      "id": "image_frames_no_adapter_ack",
+      "capabilityProfile": "image_frames_only_verified",
+      "answerProfile": "image_frames_no_ack",
+      "request": {
+        "sdp": "v=0\r\no=- 4 4 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=sctp-port:5000\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-frames-preview",
+        "liveVideo": {
+          "version": 1,
+          "mode": "image_frames",
+          "codec": "image/jpeg",
+          "shareId": "share_img_01",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_rejected",
+      "expectProviderCalled": true
     }
   ]
 }
