@@ -982,11 +982,13 @@ pub(super) async fn query_plugin_availability(
     let mut seen_ids = std::collections::BTreeSet::new();
     for entry in &directory.set().team.catalogs.mcp_servers {
         seen_ids.insert(entry.id.clone());
-        let entry_project = entry
-            .extra
-            .get("workspace")
-            .or_else(|| entry.extra.get("project"))
-            .and_then(Value::as_str);
+        let entry_project = entry.workspace.as_deref().or_else(|| {
+            entry
+                .extra
+                .get("workspace")
+                .or_else(|| entry.extra.get("project"))
+                .and_then(Value::as_str)
+        });
         if let Some(target_project) = project_filter {
             let matches = entry_project.is_some_and(|w| w.eq_ignore_ascii_case(target_project));
             if !matches {
@@ -1071,15 +1073,13 @@ pub(super) async fn query_plugin_availability(
         if project_filter.is_some() {
             continue;
         }
-        let synth_entry = McpServerEntry {
+        let synth_entry = cuemesh_manifest::McpCatalogEntry {
             id: id.clone(),
             name: Some(id.clone()),
-            transport: REMOTE_TRANSPORT.to_string(),
-            command: None,
-            args: Vec::new(),
-            url: None,
-            env: std::collections::BTreeMap::new(),
+            description: None,
+            transport: Some(REMOTE_TRANSPORT.to_string()),
             source: Some("installed".to_string()),
+            workspace: None,
             extra: std::collections::BTreeMap::new(),
         };
         let transport_supported =
