@@ -537,6 +537,12 @@ struct ControlDesktopUiArgs {
     #[serde(default)]
     open: Option<bool>,
     #[serde(default)]
+    left: Option<bool>,
+    #[serde(default)]
+    right: Option<bool>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
     query: Option<String>,
     #[serde(default)]
     id: Option<String>,
@@ -965,10 +971,14 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "activeAgentId": s.active_agent_id,
             "sidebarCollapsed": s.sidebar_collapsed,
             "rightPaneCollapsed": s.right_pane_collapsed,
+            "themePreference": s.theme_preference,
+            "effectiveTheme": s.effective_theme,
             "openTabs": s.open_tabs,
             "onlineDccs": s.online_dccs,
             "hotspotCount": s.hotspots.len(),
             "supportedActions": s.supported_actions,
+            "actionCatalogVersion": s.action_catalog_version,
+            "actionCatalog": s.action_catalog,
             "updatedAt": s.updated_at,
         })),
         "availableUiActions": [
@@ -980,6 +990,9 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "navigate_view",
             "toggle_right_pane",
             "toggle_sidebar",
+            "collapse_side_panels",
+            "get_appearance",
+            "set_appearance",
             "switch_workspace_mode",
             "refresh_feed",
             "set_hotspot_like",
@@ -1239,6 +1252,9 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
         "view": request.view,
         "mode": request.mode,
         "open": request.open,
+        "left": request.left,
+        "right": request.right,
+        "theme": request.theme,
         "query": request.query,
         "id": request.id,
         "liked": request.liked,
@@ -1491,13 +1507,13 @@ fn tools(access: ToolAccess) -> Value {
         },
         {
             "name": "control_desktop_ui",
-            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), interactive Space artifact (`open_artifact`), or existing conversation tab (`open_session_tab`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); set likes with set_hotspot_like (id, liked), or mark a hotspot read or unread with set_hotspot_read (id, read).",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), interactive Space artifact (`open_artifact`), or existing conversation tab (`open_session_tab`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle or collapse panels (`toggle_right_pane`, `toggle_sidebar`, `collapse_side_panels`); read or set appearance (`get_appearance`, `set_appearance` to light/dark/system); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); set likes with set_hotspot_like (id, liked), or mark a hotspot read or unread with set_hotspot_read (id, read).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like", "set_hotspot_read"]
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "collapse_side_panels", "get_appearance", "set_appearance", "switch_workspace_mode", "refresh_feed", "set_hotspot_like", "set_hotspot_read"]
                     },
                     "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
                     "file_path": {"type": "string", "description": "Local file path for `open_file`"},
@@ -1511,6 +1527,9 @@ fn tools(access: ToolAccess) -> Value {
                     "view": {"type": "string", "enum": ["home", "feed", "memory", "automations", "files", "plugins", "settings"]},
                     "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
                     "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
+                    "left": {"type": "boolean", "description": "Collapse left sidebar when true for `collapse_side_panels` (default true)"},
+                    "right": {"type": "boolean", "description": "Collapse right split pane when true for `collapse_side_panels` (default true)"},
+                    "theme": {"type": "string", "enum": ["light", "dark", "system"], "description": "Desired appearance preference for `set_appearance`"},
                     "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"},
                     "id": {"type": "string", "description": "Stable hotspot item ID for set_hotspot_like or set_hotspot_read"},
                     "read": {"type":"boolean", "description":"Required by set_hotspot_read. Use true for read or false to restore unread."},
