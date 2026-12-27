@@ -222,6 +222,11 @@ impl SurfaceBridgeRegistry {
         self.tx.receiver_count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<SurfaceActionEvent> {
+        self.tx.subscribe()
+    }
+
     pub async fn dispatch(
         &self,
         action: &str,
