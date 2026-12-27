@@ -894,7 +894,16 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
                 .or_else(|| meta.get("project_dir"))
                 .and_then(Value::as_str)
                 .map(str::trim);
-            if meta_title == Some(title) && meta_project == project_dir.as_deref() {
+            let meta_branch = meta
+                .get("gitBranch")
+                .or_else(|| meta.get("git_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if meta_title == Some(title)
+                && meta_project == project_dir.as_deref()
+                && meta_branch == git_branch.as_deref()
+            {
                 if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
                     if existing.agent_id == agent_id {
                         let is_empty = scope
@@ -911,7 +920,7 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
                                 "agentId": existing.agent_id,
                                 "title": title,
                                 "projectDir": project_dir,
-                                "gitBranch": git_branch,
+                                "gitBranch": meta_branch,
                                 "dispatched": false,
                                 "deduplicated": true,
                             }));
@@ -2900,5 +2909,307 @@ mod tests {
         assert_eq!(refreshed["versions"]["protocol_version"], "2025-11-25");
         assert_eq!(refreshed["versions"]["version_match"], "matched");
         assert_eq!(refreshed["freshness"]["refreshed"], true);
+    }
+
+    #[tokio::test]
+    async fn create_thread_creates_empty_deduplicates_and_respects_state() {
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_thread_1".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // 1. Creates an empty titled thread without dispatching messages.
+        let created_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created_resp["isError"], false);
+        let created: Value =
+            serde_json::from_str(created_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_id = created["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["dispatched"], false);
+        assert_eq!(created["deduplicated"], false);
+        assert_eq!(created["gitBranch"], "feat/lighting");
+        assert!(state.store.list_messages(&first_id).await.unwrap().is_empty());
+
+        // 2. Repeated request with matching title, project_dir, agent_id, git_branch deduplicates.
+        let dup_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(dup_resp["isError"], false);
+        let dup: Value =
+            serde_json::from_str(dup_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dup["sessionId"], first_id);
+        assert_eq!(dup["gitBranch"], "feat/lighting");
+        assert_eq!(dup["deduplicated"], true);
+
+        // 3. Different git_branch creates a new thread instead of colliding.
+        let branch_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/other"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(branch_resp["isError"], false);
+        let other: Value =
+            serde_json::from_str(branch_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let other_id = other["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(other_id, first_id);
+        assert_eq!(other["gitBranch"], "feat/other");
+        assert_eq!(other["deduplicated"], false);
+
+        // 4. Archived session is skipped by deduplication.
+        let first_session = state.store.get_session(&first_id).await.unwrap().unwrap();
+        crate::apply_session_meta_patch(
+            &state,
+            &first_session,
+            crate::UpdateSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let after_archive_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_archive_resp["isError"], false);
+        let after_archive: Value =
+            serde_json::from_str(after_archive_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(after_archive["sessionId"].as_str().unwrap(), first_id);
+        assert_eq!(after_archive["deduplicated"], false);
+
+        // 5. Non-empty session is skipped by deduplication.
+        let active_id = after_archive["sessionId"].as_str().unwrap().to_string();
+        state
+            .store
+            .append_message(&cuemesh_core::MessageRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: active_id.clone(),
+                role: "user".into(),
+                content: "hello".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                context: None,
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        let after_msg_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_msg_resp["isError"], false);
+        let after_msg: Value =
+            serde_json::from_str(after_msg_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(after_msg["sessionId"].as_str().unwrap(), active_id);
+        assert_eq!(after_msg["deduplicated"], false);
+    }
+
+    #[tokio::test]
+    async fn open_session_tab_validates_target_and_defaults() {
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_tab_1".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // Missing session is rejected.
+        let missing = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": "non-existent" }
+            }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+
+        // Create an active session and open it alongside (default right pane, preserve_call).
+        let session = crate::open_session_for_agent(&state, "buddy")
+            .await
+            .unwrap();
+        let open_default = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": session.id }
+            }),
+        )
+        .await;
+        assert_eq!(open_default["isError"], false);
+        let payload: Value =
+            serde_json::from_str(open_default["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["deliveredSubscribers"], 0);
+        assert_eq!(payload["action"], "open_session_tab");
+        assert_eq!(payload["params"]["pane"], "right");
+        assert_eq!(payload["params"]["activate"], false);
+        assert_eq!(payload["params"]["preserveCall"], true);
+
+        // Explicit main-thread switch.
+        let open_main = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": {
+                    "action": "open_session_tab",
+                    "session_id": session.id,
+                    "pane": "main",
+                    "activate": true,
+                    "preserve_call": false
+                }
+            }),
+        )
+        .await;
+        assert_eq!(open_main["isError"], false);
+        let main_payload: Value =
+            serde_json::from_str(open_main["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(main_payload["params"]["pane"], "main");
+        assert_eq!(main_payload["params"]["activate"], true);
+        assert_eq!(main_payload["params"]["preserveCall"], false);
+
+        // Archived session is rejected.
+        crate::apply_session_meta_patch(
+            &state,
+            &session,
+            crate::UpdateSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let archived = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": session.id }
+            }),
+        )
+        .await;
+        assert_eq!(archived["isError"], true);
     }
 }
