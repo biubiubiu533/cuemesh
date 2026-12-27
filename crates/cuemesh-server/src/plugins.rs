@@ -1406,25 +1406,17 @@ pub(super) async fn query_plugin_availability(
             agent.and_then(|a| a.mcp_servers.items.iter().find(|b| b.reference == entry.id));
         let is_bound = binding.is_some();
 
-        let transport_supported =
-            crate::plugin_capability::transport_supported(&directory, agent_id, entry);
-        let enabled = match binding {
-            Some(b) => {
-                crate::plugin_capability::effective_enabled(&overrides, b.enabled, &entry.id)
+        use crate::plugin_capability::{effective_capability_for, EffectiveCapability};
+        let (enabled, cap) = match (agent, binding) {
+            (Some(agent), Some(binding)) => {
+                effective_capability_for(state, agent, binding, entry, &overrides).await
             }
-            None => false,
+            _ => (false, EffectiveCapability::Disabled),
         };
-        let connectable = crate::plugin_capability::connectable(entry);
-        let observed_callable =
-            crate::plugin_capability::observed_callable(&state.mcp_apps, agent_id, &entry.id).await;
-
-        let cap = crate::plugin_capability::effective_capability(
-            crate::plugin_capability::CapabilityGates {
-                transport_supported,
-                enabled,
-                connectable,
-                observed_callable,
-            },
+        let transport_supported = cap != EffectiveCapability::Unsupported;
+        let connectable = matches!(
+            cap,
+            EffectiveCapability::Authorized | EffectiveCapability::Callable
         );
         let (mut readiness, mut reason, mut remediation) =
             classify_plugin_diagnostic(cap, transport_supported, connectable, host_offline);
