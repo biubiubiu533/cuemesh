@@ -393,16 +393,18 @@ impl SurfaceBridgeRegistry {
         }
         incoming.error = sanitize_optional(incoming.error.take(), 1024);
 
-        // If the action event is still in history, ensure seq and action match.
-        {
-            let history = self.history.lock().await;
-            if let Some(ev) = history.1.iter().find(|ev| ev.id == incoming.action_id) {
-                if ev.seq != incoming.seq || ev.action != incoming.action {
-                    return Err(ServerError::InvalidRequest(
-                        "action result seq or action does not match dispatched event".into(),
-                    ));
-                }
-            }
+        // Require the action event to exist in recent history and match seq/action.
+        let history = self.history.lock().await;
+        let Some(ev) = history.1.iter().find(|ev| ev.id == incoming.action_id) else {
+            return Err(ServerError::NotFound(format!(
+                "Unknown or expired action '{}'",
+                incoming.action_id
+            )));
+        };
+        if ev.seq != incoming.seq || ev.action != incoming.action {
+            return Err(ServerError::InvalidRequest(
+                "action result seq or action does not match dispatched event".into(),
+            ));
         }
 
         incoming.received_at = now();
@@ -420,6 +422,7 @@ impl SurfaceBridgeRegistry {
             }
         }
         drop(results);
+        drop(history);
         let _ = self.result_tx.send(incoming.clone());
         Ok(incoming)
     }
@@ -2097,12 +2100,8 @@ agents:
             validate_surface_action("collapse_side_panels", json!({ "left": false })).unwrap(),
             json!({ "left": false, "right": true })
         );
-        assert!(
-            validate_surface_action("collapse_side_panels", json!({ "left": "yes" })).is_err()
-        );
-        assert!(
-            validate_surface_action("collapse_side_panels", json!({ "right": 1 })).is_err()
-        );
+        assert!(validate_surface_action("collapse_side_panels", json!({ "left": "yes" })).is_err());
+        assert!(validate_surface_action("collapse_side_panels", json!({ "right": 1 })).is_err());
         assert_eq!(
             validate_surface_action("get_appearance", json!({})).unwrap(),
             json!({})
@@ -2116,14 +2115,18 @@ agents:
             json!({ "theme": "light" })
         );
         assert!(validate_surface_action("set_appearance", json!({})).is_err());
-        assert!(
-            validate_surface_action("set_appearance", json!({ "theme": "rainbow" })).is_err()
-        );
+        assert!(validate_surface_action("set_appearance", json!({ "theme": "rainbow" })).is_err());
 
         // Dispatch action and verify correlated receipt recording & broadcast subscription.
         let mut res_rx = bridge.subscribe_results();
         let (ev, _) = bridge
-            .dispatch("set_appearance", json!({ "theme": "dark" }), None, None, None)
+            .dispatch(
+                "set_appearance",
+                json!({ "theme": "dark" }),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -2181,5 +2184,45 @@ agents:
             .error
             .as_deref()
             .is_some_and(|e| !e.contains("sk-secret123456")));
+
+        // Unknown actionId must be rejected and never stored.
+        let unknown_res = bridge
+            .record_result(
+                serde_json::from_value(json!({
+                    "actionId": "act_unknown",
+                    "seq": 1,
+                    "action": "get_appearance",
+                    "ok": true
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert!(matches!(unknown_res, Err(ServerError::NotFound(_))));
+        assert!(bridge.action_result("act_unknown").await.is_none());
+
+        // Evicted actionId must also be rejected so expired IDs cannot be forged.
+        let (old_ev, _) = bridge
+            .dispatch("get_appearance", json!({}), None, None, None)
+            .await
+            .unwrap();
+        for _ in 0..MAX_ACTION_HISTORY {
+            bridge
+                .dispatch("get_appearance", json!({}), None, None, None)
+                .await
+                .unwrap();
+        }
+        let evicted_res = bridge
+            .record_result(
+                serde_json::from_value(json!({
+                    "actionId": old_ev.id,
+                    "seq": old_ev.seq,
+                    "action": old_ev.action,
+                    "ok": true
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert!(matches!(evicted_res, Err(ServerError::NotFound(_))));
+        assert!(bridge.action_result(&old_ev.id).await.is_none());
     }
 }

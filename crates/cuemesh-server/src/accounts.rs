@@ -1510,6 +1510,31 @@ agents:
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
+        // Unknown actionId is rejected with 404 and never stored.
+        let (status, _) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions/result",
+            token,
+            Some(json!({
+                "actionId": "act_unknown_http",
+                "seq": 1,
+                "action": "get_appearance",
+                "ok": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = req_json(
+            &app,
+            "GET",
+            "/api/v1/client/actions/act_unknown_http/result",
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
         // Reject invalid and mismatched receipt payloads.
         let (status, _) = req_json(
             &app,
