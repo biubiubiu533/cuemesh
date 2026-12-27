@@ -22,6 +22,13 @@ pub(crate) const MAX_SCHEDULES: usize = 50;
 /// not carry data.
 const MAX_SCHEDULE_PROMPT: usize = 8 * 1024;
 const SERVER_KEY: &str = "cuemesh_automation";
+pub(crate) const TOOL_CONTRACT_VERSION: &str = "cuemesh-automation/v1";
+
+#[derive(Default)]
+struct SessionMeta {
+    protocol_version: Option<String>,
+    client_version: Option<String>,
+}
 
 #[derive(Clone)]
 struct Scope {
@@ -31,6 +38,7 @@ struct Scope {
     lease_generation: i64,
     session_id: Option<String>,
     active: Arc<AtomicBool>,
+    session_meta: Arc<std::sync::Mutex<SessionMeta>>,
 }
 
 impl Scope {
@@ -191,6 +199,7 @@ impl Connection {
             lease_generation: task.lease_generation,
             session_id: task.session_id.clone(),
             active: active.clone(),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         });
         let listener = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -1163,8 +1172,315 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }));
+        list.push(json!({
+            "name": "get_effective_capabilities",
+            "description": "Report negotiated client, service, and tool contract versions plus per-domain read/write availability, scope, freshness, and why any known tools are unavailable for this live session. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "client_version": { "type": "string", "description": "Optional client version to compare against the service version." },
+                    "refresh": { "type": "boolean", "description": "Re-evaluate live scope and availability." }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }));
     }
     catalog
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetEffectiveCapabilitiesArgs {
+    #[serde(default)]
+    client_version: Option<String>,
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+fn capability_version_match(service_version: &str, client_version: Option<&str>) -> &'static str {
+    match client_version.map(str::trim).filter(|v| !v.is_empty()) {
+        None => "unknown",
+        Some(client) if client == service_version => "matched",
+        Some(_) => "mismatch",
+    }
+}
+
+async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let req: GetEffectiveCapabilitiesArgs = serde_json::from_value(args).map_err(|error| {
+        invalid(format!(
+            "Invalid get_effective_capabilities arguments: {error}"
+        ))
+    })?;
+    let can_recall = scope.recall().await.is_ok();
+    let allows_external = allows_external_sessions(&scope.state);
+    let can_read_external_sessions = scope.can_read_external_sessions();
+    let session_active = scope.active.load(Ordering::SeqCst);
+    let refreshed = req.refresh.unwrap_or(false);
+    let requested_client_version = req
+        .client_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+
+    let (protocol_version, negotiated_client_version) = {
+        let meta = scope.session_meta.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            meta.protocol_version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            meta.client_version.clone(),
+        )
+    };
+    let service_version = env!("CARGO_PKG_VERSION");
+    let version_match =
+        capability_version_match(service_version, negotiated_client_version.as_deref());
+
+    let listed = tools(can_recall, can_read_external_sessions);
+    let available: Vec<String> = listed["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut unavailable = Vec::new();
+    if !can_read_external_sessions {
+        let state = if session_active {
+            "filtered"
+        } else {
+            "offline"
+        };
+        let reason = if session_active {
+            "restricted to owner account scope"
+        } else {
+            "session is not active"
+        };
+        for name in [
+            "list_external_providers",
+            "list_external_sessions",
+            "read_external_session",
+        ] {
+            unavailable.push(json!({
+                "name": name,
+                "domain": "external_sessions",
+                "state": state,
+                "reason": reason
+            }));
+        }
+    }
+    if !can_recall {
+        let state = if session_active {
+            "filtered"
+        } else {
+            "offline"
+        };
+        let reason = if session_active {
+            "requires an active personal turn with recall scope"
+        } else {
+            "session is not active"
+        };
+        for name in ["suggest_skill", "search_contexts", "read_context_record"] {
+            unavailable.push(json!({
+                "name": name,
+                "domain": "context_recall",
+                "state": state,
+                "reason": reason
+            }));
+        }
+    }
+
+    let surface_snap = scope.state.surface_bridge.snapshot().await;
+    let live_subscribers = scope.state.surface_bridge.subscriber_count();
+    let supported_actions: Vec<String> = surface_snap
+        .as_ref()
+        .map(|snap| snap.supported_actions.clone())
+        .unwrap_or_default();
+    let (workspace_read, workspace_write, workspace_state, workspace_freshness, workspace_reason) =
+        if !session_active {
+            (
+                false,
+                false,
+                "offline",
+                "stale",
+                Some("session is not active"),
+            )
+        } else if live_subscribers == 0 && surface_snap.is_none() {
+            (
+                false,
+                false,
+                "offline",
+                "stale",
+                Some("no desktop client is connected"),
+            )
+        } else if live_subscribers == 0 {
+            (
+                true,
+                false,
+                "stale",
+                "stale",
+                Some("no live desktop subscriber; snapshot only"),
+            )
+        } else {
+            (true, true, "available", "fresh", None)
+        };
+    if !workspace_write {
+        unavailable.push(json!({
+            "name": "control_desktop_ui",
+            "domain": "workspace",
+            "state": workspace_state,
+            "reason": workspace_reason.unwrap_or("desktop UI actions unavailable")
+        }));
+    }
+
+    let (receipt_read, receipt_state, receipt_reason): (bool, &'static str, Option<String>) =
+        if !session_active {
+            (false, "offline", Some("session is not active".to_string()))
+        } else if let Some(session_id) = scope.session_id.as_deref() {
+            let directory = custom_agents::for_agent(&scope.state, &scope.agent)
+                .await
+                .ok();
+            let agent = directory
+                .as_deref()
+                .and_then(|dir| dir.agent(&scope.agent).ok());
+            let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
+            let acp_caps = command_receipts::acp_agent_capabilities_for(
+                &scope.state,
+                &scope.agent,
+                session_id,
+            );
+            let cap = command_receipts::receipt_capability(agent, entrypoint, acp_caps.as_ref());
+            match cap.status {
+                command_receipts::ReceiptCapabilityStatus::Supported => (true, "available", None),
+                command_receipts::ReceiptCapabilityStatus::Partial => (true, "partial", cap.reason),
+                command_receipts::ReceiptCapabilityStatus::Unsupported => {
+                    (false, "unsupported", cap.reason)
+                }
+            }
+        } else {
+            (
+                false,
+                "unsupported",
+                Some("no active session id for command receipts".to_string()),
+            )
+        };
+    if !receipt_read {
+        let reason = receipt_reason
+            .as_deref()
+            .unwrap_or("command receipts unavailable");
+        for name in ["list_command_receipts", "read_command_output"] {
+            unavailable.push(json!({
+                "name": name,
+                "domain": "command_receipts",
+                "state": receipt_state,
+                "reason": reason
+            }));
+        }
+    }
+
+    let base_state = if session_active { "available" } else { "stale" };
+    let freshness_label = if session_active { "fresh" } else { "stale" };
+    let external_state = if can_read_external_sessions {
+        base_state
+    } else if session_active {
+        "filtered"
+    } else {
+        "offline"
+    };
+    let recall_state = if can_recall {
+        base_state
+    } else if session_active {
+        "filtered"
+    } else {
+        "offline"
+    };
+
+    Ok(json!({
+        "versions": {
+            "service_version": service_version,
+            "tool_contract_version": TOOL_CONTRACT_VERSION,
+            "protocol_version": protocol_version,
+            "client_version": negotiated_client_version,
+            "requested_client_version": requested_client_version,
+            "version_match": version_match
+        },
+        "freshness": {
+            "captured_at": now(),
+            "stale": !session_active || workspace_freshness == "stale",
+            "session_active": session_active,
+            "refreshed": refreshed
+        },
+        "scope": {
+            "account_scoped": !allows_external,
+            "can_recall": can_recall,
+            "can_read_external_sessions": can_read_external_sessions
+        },
+        "domains": {
+            "schedules": {
+                "read": session_active,
+                "write": session_active,
+                "state": base_state,
+                "scope": "agent",
+                "freshness": freshness_label
+            },
+            "conversations": {
+                "read": session_active,
+                "write": false,
+                "state": base_state,
+                "scope": "agent",
+                "freshness": freshness_label
+            },
+            "workspace": {
+                "read": workspace_read,
+                "write": workspace_write,
+                "state": workspace_state,
+                "scope": "session",
+                "freshness": workspace_freshness,
+                "live_subscribers": live_subscribers,
+                "supported_actions": supported_actions,
+                "updated_at": surface_snap.as_ref().map(|s| s.updated_at.clone()),
+                "reason": workspace_reason
+            },
+            "hotspots": {
+                "read": session_active,
+                "write": false,
+                "state": base_state,
+                "scope": "workspace",
+                "freshness": freshness_label
+            },
+            "command_receipts": {
+                "read": receipt_read,
+                "write": false,
+                "state": receipt_state,
+                "scope": "run",
+                "freshness": freshness_label,
+                "reason": receipt_reason
+            },
+            "external_sessions": {
+                "read": can_read_external_sessions,
+                "write": false,
+                "state": external_state,
+                "scope": if can_read_external_sessions { "owner" } else { "restricted" },
+                "freshness": freshness_label,
+                "reason": if can_read_external_sessions { Value::Null } else { json!("restricted to owner account scope") }
+            },
+            "context_recall": {
+                "read": can_recall,
+                "write": false,
+                "state": recall_state,
+                "scope": if can_recall { "personal_turn" } else { "restricted" },
+                "freshness": freshness_label,
+                "reason": if can_recall { Value::Null } else { json!("requires an active personal turn with recall scope") }
+            }
+        },
+        "tools": {
+            "available": available,
+            "unavailable": unavailable
+        }
+    }))
 }
 
 async fn rpc(
@@ -1196,6 +1512,16 @@ async fn rpc(
                     )
                 })
                 .unwrap_or("2025-03-26");
+            let client_version = request
+                .pointer("/params/clientInfo/version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            if let Ok(mut meta) = scope.session_meta.lock() {
+                meta.protocol_version = Some(version.to_string());
+                meta.client_version = client_version;
+            }
             json!({"protocolVersion":version,"serverInfo":{"name":"cuemesh-automation","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
@@ -1223,6 +1549,7 @@ async fn rpc(
                 "control_desktop_ui" => control_desktop_ui_tool(&scope, args).await,
                 "list_command_receipts" => list_command_receipts_tool(&scope, args).await,
                 "read_command_output" => read_command_output_tool(&scope, args).await,
+                "get_effective_capabilities" => get_effective_capabilities_tool(&scope, args).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -1281,6 +1608,7 @@ mod tests {
             session_id: claimed.session_id.clone(),
             lease_generation: claimed.lease_generation,
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
         let listed = invoke(&scope, "tools/list", json!({})).await;
         for name in ["search_contexts", "read_context_record", "suggest_skill"] {
@@ -1440,6 +1768,7 @@ mod tests {
             session_id: claimed.session_id.clone(),
             lease_generation: claimed.lease_generation,
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         let bad = invoke(
@@ -1624,6 +1953,7 @@ mod tests {
                 "read_external_session",
                 "list_command_receipts",
                 "read_command_output",
+                "get_effective_capabilities",
             ]
         );
 
@@ -1725,6 +2055,7 @@ mod tests {
             lease_generation: task.lease_generation,
             session_id: Some("ses_1".into()),
             active: conn.active.clone(),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
         drop(conn);
         let revoked_err = create(
@@ -1833,6 +2164,7 @@ mod tests {
             lease_generation: 1,
             session_id: Some("ses_isolated".into()),
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
@@ -1913,6 +2245,7 @@ mod tests {
             session_id: claimed.session_id.clone(),
             lease_generation: claimed.lease_generation,
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         // Live claimed owner turn succeeds.
@@ -2022,6 +2355,7 @@ mod tests {
             lease_generation: t.lease_generation,
             session_id: Some("sess-cmd".into()),
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         let store = s.tool_output_store().unwrap();
@@ -2139,5 +2473,252 @@ mod tests {
         assert_eq!(payload_after["commands"].as_array().unwrap().len(), 2);
         assert_eq!(payload_after["commands"][1]["exit_code"], 0);
         assert_eq!(payload_after["commands"][1]["has_stderr_warning"], true);
+    }
+
+    #[tokio::test]
+    async fn effective_capabilities_report_versions_filters_and_reconnect_refresh() {
+        use crate::context_recall::tests::state;
+
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = state().await;
+        root.accounts = Arc::new(accounts::AccountRegistry::new(
+            Some(dir.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        root.accounts
+            .create_account("work", None, Default::default(), false)
+            .unwrap();
+        let isolated = root.for_account_id("work").await.unwrap();
+        let scope = Scope {
+            state: isolated,
+            agent: "voice_agent".into(),
+            run: "run_voice_1".into(),
+            lease_generation: 1,
+            session_id: Some("ses_voice_1".into()),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // 1. Initialize with a mismatched client version.
+        invoke(
+            &scope,
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "clientInfo": { "name": "dcc-buddy-voice", "version": "0.0.1-old" }
+            }),
+        )
+        .await;
+
+        let listed = invoke(&scope, "tools/list", json!({})).await;
+        let listed_names: Vec<String> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(listed_names.contains(&"get_effective_capabilities".to_string()));
+
+        let cap_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(cap_resp["isError"], false);
+        let cap: Value =
+            serde_json::from_str(cap_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+
+        assert_eq!(
+            cap["versions"]["service_version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            cap["versions"]["tool_contract_version"],
+            TOOL_CONTRACT_VERSION
+        );
+        assert_eq!(cap["versions"]["protocol_version"], "2024-11-05");
+        assert_eq!(cap["versions"]["client_version"], "0.0.1-old");
+        assert_eq!(cap["versions"]["version_match"], "mismatch");
+        // No desktop client connected yet -> workspace offline and freshness stale.
+        assert_eq!(cap["freshness"]["stale"], true);
+        assert_eq!(cap["freshness"]["session_active"], true);
+        assert_eq!(cap["domains"]["workspace"]["state"], "offline");
+        assert_eq!(cap["domains"]["workspace"]["read"], false);
+        assert_eq!(cap["domains"]["workspace"]["write"], false);
+
+        // Restricted voice session: external_sessions and context_recall are filtered.
+        assert_eq!(cap["scope"]["account_scoped"], true);
+        assert_eq!(cap["domains"]["external_sessions"]["state"], "filtered");
+        assert_eq!(cap["domains"]["external_sessions"]["read"], false);
+        assert_eq!(cap["domains"]["context_recall"]["state"], "filtered");
+        assert_eq!(cap["domains"]["context_recall"]["read"], false);
+
+        // Available list matches actual tools/list exactly.
+        let available: Vec<String> = cap["tools"]["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(available, listed_names);
+
+        let unavailable: Vec<&str> = cap["tools"]["unavailable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        for missing in [
+            "list_external_providers",
+            "list_external_sessions",
+            "read_external_session",
+            "suggest_skill",
+            "search_contexts",
+            "read_context_record",
+            "control_desktop_ui",
+        ] {
+            assert!(unavailable.contains(&missing), "missing {missing}");
+        }
+
+        // Caller-supplied client_version must not override negotiated version.
+        let spoof_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "get_effective_capabilities",
+                "arguments": { "client_version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await;
+        assert_eq!(spoof_resp["isError"], false);
+        let spoof: Value =
+            serde_json::from_str(spoof_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(spoof["versions"]["client_version"], "0.0.1-old");
+        assert_eq!(
+            spoof["versions"]["requested_client_version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(spoof["versions"]["version_match"], "mismatch");
+
+        // Invalid arguments are rejected by deny_unknown_fields / strict typing.
+        let bad_field = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "get_effective_capabilities",
+                "arguments": { "unexpected": true }
+            }),
+        )
+        .await;
+        assert_eq!(bad_field["isError"], true);
+        let bad_type = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "get_effective_capabilities",
+                "arguments": { "refresh": "yes" }
+            }),
+        )
+        .await;
+        assert_eq!(bad_type["isError"], true);
+
+        // Snapshot without live subscriber -> workspace stale (read-only) with supported_actions.
+        scope
+            .state
+            .surface_bridge
+            .update_snapshot(surface_bridge::SurfaceSnapshot {
+                client_id: "desktop-1".into(),
+                app_name: "DCC Buddy".into(),
+                supported_actions: vec!["open_url".into(), "navigate_view".into()],
+                ..Default::default()
+            })
+            .await;
+        let stale_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": { "refresh": true } }),
+        )
+        .await;
+        assert_eq!(stale_resp["isError"], false);
+        let stale_cap: Value =
+            serde_json::from_str(stale_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stale_cap["domains"]["workspace"]["state"], "stale");
+        assert_eq!(stale_cap["domains"]["workspace"]["read"], true);
+        assert_eq!(stale_cap["domains"]["workspace"]["write"], false);
+        assert_eq!(
+            stale_cap["domains"]["workspace"]["supported_actions"],
+            json!(["open_url", "navigate_view"])
+        );
+
+        // Scope without session_id -> command_receipts is unsupported.
+        let no_session_scope = Scope {
+            state: scope.state.clone(),
+            agent: "voice_agent".into(),
+            run: "run_voice_2".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+        let no_ses_resp = invoke(
+            &no_session_scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(no_ses_resp["isError"], false);
+        let no_ses_cap: Value =
+            serde_json::from_str(no_ses_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(no_ses_cap["versions"]["protocol_version"], "unknown");
+        assert_eq!(
+            no_ses_cap["domains"]["command_receipts"]["state"],
+            "unsupported"
+        );
+        assert_eq!(no_ses_cap["domains"]["command_receipts"]["read"], false);
+        let no_ses_unavail: Vec<&str> = no_ses_cap["tools"]["unavailable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert!(no_ses_unavail.contains(&"list_command_receipts"));
+        assert!(no_ses_unavail.contains(&"read_command_output"));
+
+        // 2. Refresh on reconnect with matching client version and newer protocol.
+        invoke(
+            &scope,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "clientInfo": { "name": "dcc-buddy-voice", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await;
+
+        let refreshed_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": { "refresh": true } }),
+        )
+        .await;
+        assert_eq!(refreshed_resp["isError"], false);
+        let refreshed: Value =
+            serde_json::from_str(refreshed_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(refreshed["versions"]["protocol_version"], "2025-11-25");
+        assert_eq!(refreshed["versions"]["version_match"], "matched");
+        assert_eq!(refreshed["freshness"]["refreshed"], true);
     }
 }
