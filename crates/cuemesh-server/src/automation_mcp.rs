@@ -16,6 +16,8 @@ use crate::personal::workspace::{
 use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) mod coding_thread;
+
 /// Most schedules one agent may hold, so a looping turn cannot grow without bound.
 pub(crate) const MAX_SCHEDULES: usize = 50;
 /// Longest stored schedule prompt. A schedule repeats; it should say what to do,
@@ -47,7 +49,14 @@ impl Scope {
     }
 
     async fn verify_live_external_session_claim(&self) -> Result<(), ServerError> {
-        if !self.can_read_external_sessions() || self.lease_generation <= 0 {
+        if !self.can_read_external_sessions() {
+            return Err(ServerError::Forbidden);
+        }
+        self.live_claim().await.map(|_| ())
+    }
+
+    async fn live_claim(&self) -> Result<TaskRecord, ServerError> {
+        if !self.active.load(Ordering::SeqCst) || self.lease_generation <= 0 {
             return Err(ServerError::Forbidden);
         }
         let task = self
@@ -69,7 +78,7 @@ impl Scope {
         {
             return Err(ServerError::Forbidden);
         }
-        Ok(())
+        Ok(task)
     }
 
     async fn recall(&self) -> Result<context_recall::Recall<'_>, ServerError> {
@@ -156,6 +165,7 @@ pub(super) fn append_instructions(
     } else {
         NOTE_SCOPED
     };
+    let note = format!("{note}\n{}", coding_thread::GUIDANCE);
     match existing.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => format!("{text}\n\n{note}"),
         None => note.to_owned(),
@@ -179,7 +189,7 @@ impl Connection {
         task: &TaskRecord,
         entrypoint: &cuemesh_manifest::Entrypoint,
     ) -> Result<Option<Self>, ServerError> {
-        if !enabled(entrypoint) {
+        if !enabled(entrypoint) || task.source == cuemesh_persist::coding_thread::SOURCE {
             return Ok(None);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1492,6 +1502,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
         }));
+        list.extend(coding_thread::tools());
     }
     catalog
 }
@@ -2401,6 +2412,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "can_read_external_sessions": can_read_external_sessions
         },
         "domains": {
+            "coding_threads": {
+                "read": session_active && scope.session_id.is_some(),
+                "write": session_active && scope.session_id.is_some(),
+                "scope": "origin_session",
+                "state": base_state,
+                "freshness": freshness_label
+            },
             "projects": {
                 "read": session_active,
                 "write": session_active,
@@ -2544,6 +2562,9 @@ async fn rpc(
                 "list_projects" => list_projects_tool(&scope, args).await,
                 "create_project" => create_project_tool(&scope, args).await,
                 "select_project" => select_project_tool(&scope, args).await,
+                "start_coding_thread" => coding_thread::start(&scope, args).await,
+                "get_coding_run" => coding_thread::track(&scope, args, false).await,
+                "cancel_coding_run" => coding_thread::track(&scope, args, true).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -2953,6 +2974,9 @@ mod tests {
                 "list_projects",
                 "create_project",
                 "select_project",
+                "start_coding_thread",
+                "get_coding_run",
+                "cancel_coding_run",
             ]
         );
 

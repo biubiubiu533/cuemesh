@@ -1,5 +1,5 @@
 # Requires PowerShell 7, cargo and PostgreSQL 16+ binaries (no running service needed).
-# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...']
+# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
 # Run as a normal user on platforms where initdb refuses to run as root.
 [CmdletBinding(DefaultParameterSetName='Full')]
 param(
@@ -7,6 +7,8 @@ param(
     [Parameter(ParameterSetName='Subscriptions')][switch]$SubscriptionsOnly,
     [Parameter(ParameterSetName='Sync')][switch]$SyncOnly,
     [Parameter(ParameterSetName='Evolution')][switch]$EvolutionOnly,
+    [Parameter(ParameterSetName='Coding')][switch]$CodingOnly,
+    [switch]$UseVx,
     [string]$PgBin,
     [string]$Toolchain,
     [string]$ScratchParent = [System.IO.Path]::GetTempPath()
@@ -25,8 +27,9 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) (\d+)' -or [int]$Ma
 }
 # A wrapper early on PATH can coexist with the real toolchain binary. Select
 # one executable so ProcessStartInfo does not receive an array joined by spaces.
-$cargoCommand = @(Get-Command cargo -CommandType Application | Select-Object -First 1)
-if ($cargoCommand.Count -eq 0) { throw 'cargo executable not found.' }
+$runner = if ($UseVx) { 'vx' } else { 'cargo' }
+$cargoCommand = @(Get-Command $runner -CommandType Application | Select-Object -First 1)
+if ($cargoCommand.Count -eq 0) { throw "$runner executable not found." }
 $cargo = $cargoCommand[0].Source
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 # Resolve-Path can retain a trailing separator for a directory on Unix. The
@@ -49,6 +52,7 @@ function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest, [string]$Pa
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = [bool]$RequiredTest
     $info.Environment['CUEMESH_TEST_POSTGRES_DSN'] = $dsn
+    if ($UseVx) { $info.ArgumentList.Add('cargo') }
     if ($Toolchain) { $info.ArgumentList.Add("+$Toolchain") }
     foreach ($arg in (@('test', '--locked', '-p', $Package) + $TestArgs)) {
         $info.ArgumentList.Add($arg)
@@ -95,6 +99,11 @@ port = $port
     $started = $true
     $dsn = "postgresql://${role}:${secret}@127.0.0.1:${port}/postgres?sslmode=disable"
     Write-Host "Testing on $version, loopback only."
+    if ($CodingOnly) {
+        $test = 'automation_mcp::coding_thread::tests::postgres_coding_dispatch_and_delivery_are_durable_across_connections'
+        Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'
+        return
+    }
     if ($EvolutionOnly) {
         $test = 'context_recall::tests::evolution::independent_postgres_writers_cannot_commit_the_same_approval'
         Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'

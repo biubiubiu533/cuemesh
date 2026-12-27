@@ -803,6 +803,13 @@ pub(super) async fn prompt(
     )
     .await?;
     let is_resume_turn = target_resume_id.is_some();
+    let isolated = task_workspace::verify_native_workspace(
+        sink.store,
+        sink.task,
+        effective_cwd.as_deref(),
+        is_resume_turn,
+    )
+    .await?;
     let policy_plan = match pre_resolved_policy {
         Some(plan) => {
             runtime_policy::validate_plan_for_dispatch(
@@ -956,6 +963,19 @@ pub(super) async fn prompt(
             .as_str()
             .ok_or_else(invalid_response)?
             .to_owned();
+        if isolated
+            && !thread["cwd"]
+                .as_str()
+                .zip(effective_cwd.as_deref())
+                .is_some_and(|(actual, expected)| {
+                    matches!((std::fs::canonicalize(actual),std::fs::canonicalize(expected)), (Ok(a),Ok(b)) if a==b)
+                })
+        {
+            proc.terminate().await;
+            return Err(ServerError::Conflict(
+                "Codex did not confirm the isolated coding worktree".into(),
+            ));
+        }
         if let Some(expected_tid) = target_resume_id.as_deref() {
             if tid != expected_tid {
                 proc.terminate().await;

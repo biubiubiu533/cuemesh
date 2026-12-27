@@ -8,6 +8,7 @@ mod backups;
 mod bots;
 mod codebuddy_acp;
 mod codex_app_server;
+mod coding_run;
 mod collaboration;
 mod command_receipts;
 pub mod companion;
@@ -2310,7 +2311,7 @@ fn resource_status(status: Capability, reason: &str) -> Value {
     }
 }
 
-const SESSION_THREADS_SETTINGS_KEY: &str = "session_threads";
+const SESSION_THREADS_SETTINGS_KEY: &str = cuemesh_persist::coding_thread::THREADS_KEY;
 
 fn project_session_with_meta(
     session: &SessionRecord,
@@ -2953,6 +2954,11 @@ async fn prompt_acp_session(
             task,
         )
         .await?;
+    if task.source == cuemesh_persist::coding_thread::SOURCE && resolved_external_resume.is_some() {
+        return Err(ServerError::Conflict(
+            "A coding thread cannot resume an external transcript".into(),
+        ));
+    }
     if model_api::is_model_api_agent(agent) {
         return model_api::execute_prompt(state, &directory, agent, task, session_id, user).await;
     }
@@ -2984,7 +2990,11 @@ async fn prompt_acp_session(
         opening
     };
 
-    let mut prompt = if include_history {
+    let mut prompt = if task.source == cuemesh_persist::coding_thread::SOURCE {
+        // A separate coding run carries only the explicitly supplied excerpts.
+        // In particular, do not load agent memory or a compaction checkpoint.
+        json!([{ "type": "text", "text": task.prompt }])
+    } else if include_history {
         let messages = state.store.list_messages(session_id).await?;
         let raw_history = messages
             .iter()
@@ -3101,7 +3111,7 @@ async fn prompt_acp_session(
     }
     let tool_output_store = state.tool_output_store().ok();
     let receipt_base_url = format!("http://{}", state.bind);
-    let codex_policy_plan = if codex_app_server::matches(entrypoint) {
+    let mut codex_policy_plan = if codex_app_server::matches(entrypoint) {
         Some(
             runtime_policy::resolve_codex_turn_policy(
                 state.store.as_ref(),
@@ -3119,6 +3129,9 @@ async fn prompt_acp_session(
     } else {
         None
     };
+    if let Some(plan) = codex_policy_plan.as_mut() {
+        coding_run::constrain(task, plan)?;
+    }
     let receipt_node = command_receipts::execution_node_for_turn_with_sandbox(
         entrypoint,
         task.options_json.as_deref(),
@@ -3954,7 +3967,7 @@ async fn claude_cli_request(
             let session_id_for_policy = delta_sink
                 .and_then(|sink| sink.task.session_id.as_deref())
                 .unwrap_or("");
-            let policy_plan = runtime_policy::resolve_claude_turn_policy(
+            let mut policy_plan = runtime_policy::resolve_claude_turn_policy(
                 state.store.as_ref(),
                 session_id_for_policy,
                 &state.scope.account_id,
@@ -3962,6 +3975,16 @@ async fn claude_cli_request(
                 run_options,
             )
             .await?;
+            if let Some(sink) = delta_sink {
+                coding_run::constrain(sink.task, &mut policy_plan)?;
+                task_workspace::verify_native_workspace(
+                    sink.store,
+                    sink.task,
+                    cwd.as_deref(),
+                    resume_session_id.is_some(),
+                )
+                .await?;
+            }
             let effective_run_options = if run_options
                 .and_then(|opts| opts.permission_mode.as_deref())
                 .is_none()
@@ -3992,9 +4015,11 @@ async fn claude_cli_request(
             }
             let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
                 .with_request_timeout(request.timeout_ms);
-            let persist_native_default = run_options
-                .and_then(|opts| opts.permission_mode.as_deref())
-                .is_none()
+            let persist_native_default = !delta_sink
+                .is_some_and(|sink| sink.task.source == cuemesh_persist::coding_thread::SOURCE)
+                && run_options
+                    .and_then(|opts| opts.permission_mode.as_deref())
+                    .is_none()
                 && entrypoint.extra.get("permission_mode").is_none();
             let output = claude_cli_send_prompt(
                 &mut process,

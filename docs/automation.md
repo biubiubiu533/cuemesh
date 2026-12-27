@@ -24,6 +24,9 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 > `PUT /api/v1/bots/{id}/schedules/{schedule_id}`) when tools are unavailable.
 > The service token is never passed to the agent process.
 
+For a one-off coding task that runs alongside the current conversation,
+see [Start a separate coding thread](coding-threads.md).
+
 ## A five-minute check, end to end
 
 1. Create (or reuse) a bot whose workflow runs the check with

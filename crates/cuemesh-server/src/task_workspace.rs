@@ -27,6 +27,8 @@ pub(super) const MODE_DEFAULT: &str = "default";
 const CONTEXT_KEY: &str = "workspace_mode";
 const TASK_CONTEXT_KEY: &str = "workspace";
 const SETTINGS_PREFIX: &str = "task_workspace:";
+const PROJECT_ROOT_REQUIRED: &str =
+    "selected project must still be the registered Git repository root";
 
 /// A repository task must be written in an isolated worktree whenever the
 /// runtime provides one. Plain UI/DCC tasks have no repository target and
@@ -106,6 +108,11 @@ fn is_git_repo(dir: &Path) -> bool {
         && git_in(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|value| value == "true")
 }
 
+fn is_checkout_root(dir: &Path) -> bool {
+    git_in(dir, &["rev-parse", "--show-toplevel"])
+        .is_ok_and(|root| crate::worktree_reclaim::same_path(dir, Path::new(&root)))
+}
+
 fn is_git_worktree(checkout: &Path, worktree: &Path) -> bool {
     git_in(checkout, &["worktree", "list", "--porcelain"]).is_ok_and(|list| {
         list.lines().any(|line| {
@@ -159,9 +166,8 @@ pub(super) fn worktree_path(state: &AppState, task: &TaskRecord, checkout: &Path
 }
 
 /// A local ACP runtime with a configured command can prepare an isolated
-/// worktree after local discovery settles. HTTP, Claude CLI, Codex app-server
-/// and model-api transports are excluded: their launch path does not consume
-/// the CueMesh-resolved task cwd.
+/// worktree after local discovery settles. Explicit coding runs also check
+/// native adapters that consume the claimed task's execution directory.
 async fn runtime_capable(state: &AppState, entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
     if let Some(discovery) = state.local_discovery.as_ref() {
         let _ = runtime_discovery::LocalDiscovery::snapshot(discovery, false).await;
@@ -172,6 +178,36 @@ async fn runtime_capable(state: &AppState, entrypoint: &cuemesh_manifest::Entryp
 async fn load_record(state: &AppState, task: &TaskRecord) -> Option<Map<String, Value>> {
     let (_, stored) = state.store.settings(&setting_key(&task.id)).await.ok()?;
     Some(stored.get(CONTEXT_KEY)?.as_object()?.clone())
+}
+
+/// Native adapters may fall back to their own default cwd. Once an isolated
+/// directory has been prepared neither that fallback nor a resume is safe.
+pub(super) async fn verify_native_workspace(
+    store: &dyn cuemesh_persist::Store,
+    task: &TaskRecord,
+    cwd: Option<&str>,
+    resuming: bool,
+) -> Result<bool, ServerError> {
+    let coding = task.source == cuemesh_persist::coding_thread::SOURCE;
+    if !coding && (!matches!(task.source.as_str(), "live" | "web") || task.execution_dir.is_none())
+    {
+        return Ok(false);
+    }
+    let (_, stored) = store.settings(&setting_key(&task.id)).await?;
+    let record = &stored[CONTEXT_KEY];
+    if !coding && record["mode"] != MODE_WORKTREE {
+        return Ok(false);
+    }
+    if resuming
+        || record["mode"] != MODE_WORKTREE
+        || !cwd.is_some_and(|dir| Path::new(dir).is_dir() && record["cwd"] == dir)
+        || cwd != task.execution_dir.as_deref()
+    {
+        return Err(ServerError::Conflict(
+            "Isolated worktree or thread binding changed before dispatch".into(),
+        ));
+    }
+    Ok(true)
 }
 
 /// CueMesh-resolved working directory for a claimed task, if one was prepared.
@@ -330,7 +366,12 @@ pub(super) async fn prepare(
     task: &TaskRecord,
     entrypoint: &cuemesh_manifest::Entrypoint,
 ) -> Result<Option<PathBuf>, ServerError> {
-    let explicit = explicit_task_class(task);
+    let coding = task.source == cuemesh_persist::coding_thread::SOURCE;
+    let explicit = if coding {
+        Some(TaskClass::RepositoryWrite)
+    } else {
+        explicit_task_class(task)
+    };
     if explicit == Some(TaskClass::Other) {
         let mut details = Map::new();
         details.insert("class".into(), json!(TaskClass::Other.label()));
@@ -342,8 +383,19 @@ pub(super) async fn prepare(
         .execution_dir
         .as_deref()
         .map(Path::new)
-        .filter(|dir| is_git_repo(dir))
+        .filter(|dir| {
+            if !coding {
+                return is_git_repo(dir);
+            }
+            // A missing project, retargeted link or nested folder must never
+            // fall back to the manifest checkout or expose a broader Git root.
+            crate::automation_mcp::coding_thread::matches_project(task, dir)
+                && is_checkout_root(dir)
+        })
         .or_else(|| {
+            if coding {
+                return None;
+            }
             entry_cwd
                 .as_deref()
                 .map(Path::new)
@@ -362,7 +414,11 @@ pub(super) async fn prepare(
             state,
             task,
             class,
-            "no configured Git checkout",
+            if coding {
+                PROJECT_ROOT_REQUIRED
+            } else {
+                "no configured Git checkout"
+            },
             None,
             details,
         )
@@ -372,12 +428,26 @@ pub(super) async fn prepare(
     let mut details = Map::new();
     details.insert("class".into(), json!(class.label()));
     details.insert("checkout".into(), json!(checkout.to_string_lossy()));
-    if !runtime_capable(state, entrypoint).await {
+    let registered_origin = !coding
+        && crate::automation_mcp::coding_thread::supports_origin(state, task, entrypoint, checkout)
+            .await;
+    let supported = if coding {
+        crate::coding_run::supports_worktree(entrypoint)
+    } else if registered_origin {
+        is_checkout_root(checkout)
+    } else {
+        runtime_capable(state, entrypoint).await
+    };
+    if !supported {
         return handle_unavailable(
             state,
             task,
             class,
-            "runtime does not support isolated worktrees",
+            if registered_origin {
+                PROJECT_ROOT_REQUIRED
+            } else {
+                "runtime does not support isolated worktrees"
+            },
             None,
             details,
         )
