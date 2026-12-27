@@ -1168,14 +1168,63 @@ pub(crate) struct SpawnNamedSubagentRequest {
     pub runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
+/// Reserve a standalone spawn's parent before admitting work. Otherwise a
+/// crash or a failed settings write can replay the key in a second tree.
+async fn implicit_parent(
+    state: &AppState,
+    agent: &str,
+    key: Option<&str>,
+) -> Result<String, ServerError> {
+    let Some(key) = key else {
+        return Ok(open_session_for_agent(state, agent).await?.id);
+    };
+    let binding = format!("subagent:implicit_key:{key}");
+    let (revision, mut value) = state.store.settings(&binding).await?;
+    if revision == 0 {
+        let id = open_session_for_agent(state, agent).await?.id;
+        match state
+            .store
+            .replace_settings(&binding, 0, json!({"parent_session_id":id}))
+            .await
+        {
+            Ok(_) => return Ok(id),
+            // A concurrent writer won the reservation. Use its parent.
+            Err(PersistError::StaleRevision) => value = state.store.settings(&binding).await?.1,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let id = value["parent_session_id"]
+        .as_str()
+        .ok_or_else(|| ServerError::Conflict("invalid implicit parent binding".into()))?;
+    Ok(ensure_session(state, id).await?.id)
+}
+
 /// Programmatic entry point shared by `cuemesh_subagent` MCP tool and Codex-style
 /// split-pane orchestration: spawns a named worker subagent with independent
 /// `model`/`effort` overrides, verifies model receipts, and optionally opens a
 /// right split-pane tab on the connected desktop surface.
 pub(crate) async fn spawn_named_subagent(
     state: &AppState,
-    req: SpawnNamedSubagentRequest,
+    mut req: SpawnNamedSubagentRequest,
 ) -> Result<Value, ServerError> {
+    // A named spawn can identify the sender by run alone. Never invent an
+    // implicit root for that run or link a different session's work to it.
+    if let Some(run) = req.parent_run_id.as_deref() {
+        conversations::identifier(run, "parent_run_id")?;
+        let requested = req
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let session = state
+            .store
+            .get_task(run)
+            .await?
+            .and_then(|task| task.session_id)
+            .filter(|id| requested.is_none_or(|expected| id == expected))
+            .ok_or_else(|| ServerError::NotFound(run.to_owned()))?;
+        req.parent_session_id = Some(session);
+    }
     let directory = custom_agents::directory(state).await?;
     let resolved_agent_id = if req.agent_id == "auto" {
         superagent::route_agent(state, &req.task, &[], None, None, None).await?
@@ -1204,9 +1253,6 @@ pub(crate) async fn spawn_named_subagent(
         .unwrap_or_else(|| format!("sub_{}", Uuid::new_v4().simple()));
 
     let _guard = state.subagent_lock.lock().await;
-    let implicit_key_setting = explicit_key
-        .as_deref()
-        .map(|k| format!("subagent:implicit_key:{k}"));
     let parent_session_id = match req
         .parent_session_id
         .as_deref()
@@ -1217,29 +1263,7 @@ pub(crate) async fn spawn_named_subagent(
             ensure_session(state, sid).await?;
             sid.to_owned()
         }
-        None => {
-            // If an idempotency key was provided without a parent_session_id,
-            // resolve any previously created implicit parent BEFORE opening a
-            // fresh session so retries remain strictly idempotent.
-            let reused_parent = if let Some(ref ikey) = implicit_key_setting {
-                state.store.settings(ikey).await.ok().and_then(|(_, v)| {
-                    v.get("parent_session_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-            } else {
-                None
-            };
-            if let Some(existing_parent) = reused_parent {
-                if ensure_session(state, &existing_parent).await.is_ok() {
-                    existing_parent
-                } else {
-                    open_session_for_agent(state, &resolved_agent_id).await?.id
-                }
-            } else {
-                open_session_for_agent(state, &resolved_agent_id).await?.id
-            }
-        }
+        None => implicit_parent(state, &resolved_agent_id, explicit_key.as_deref()).await?,
     };
 
     let key = parent_settings_key(&parent_session_id);
@@ -1322,12 +1346,6 @@ pub(crate) async fn spawn_named_subagent(
         Ok(bound) => (bound, None),
         Err(err) => (None, Some(err.to_string())),
     };
-    if req.parent_session_id.is_none() {
-        if let Some(ref ikey) = implicit_key_setting {
-            let mapping = json!({ "parent_session_id": parent_session_id });
-            let _ = save_settings_with_retry(state, ikey, |_| Ok(mapping.clone())).await;
-        }
-    }
     let mut payload = json!({
         "parent_session_id": parent_session_id,
         "reused": false,
@@ -1397,8 +1415,20 @@ pub(crate) async fn send_subagent_followup(
     message: &str,
     model_override: Option<String>,
     effort_override: Option<String>,
+    idempotency_key: Option<&str>,
 ) -> Result<Value, ServerError> {
     conversations::validate_prompt(message)?;
+    if let Some(key) = idempotency_key {
+        conversations::identifier(key, "idempotency key")?;
+    }
+    // Receipts are unique within the parent, but a follow-up is addressed
+    // to one child. A client may legitimately use the same key on a sibling.
+    let receipt = idempotency_key.map(|key| {
+        format!(
+            "followup:{}",
+            conversations::digest(&json!([child_session_id, key]))
+        )
+    });
     let meta = load_child_metadata(state, child_session_id)
         .await?
         .ok_or_else(|| ServerError::NotFound(format!("subagent session '{child_session_id}'")))?;
@@ -1450,7 +1480,7 @@ pub(crate) async fn send_subagent_followup(
             context: None,
             options: run_opts,
             source: "subagent_followup",
-            key: None,
+            key: receipt.as_deref(),
             thread_id: None,
             max_attempts: 1,
             run_after: None,
@@ -1484,7 +1514,7 @@ pub(crate) async fn send_subagent_followup(
     let new = cuemesh_persist::NewHandoff {
         source_session_id: meta.parent_session_id.clone(),
         source_run_id: None,
-        key: format!("followup:{}", prepared.task.id),
+        key: receipt.unwrap_or_else(|| format!("followup:{}", prepared.task.id)),
         checkpoint: cuemesh_persist::RunCheckpoint {
             key: pkey,
             revision,
@@ -1492,8 +1522,22 @@ pub(crate) async fn send_subagent_followup(
         },
     };
     let task = handoff::admit(state, prepared, &Default::default(), new).await?;
-    if let Some(child) = updated_child {
-        let hydrated = hydrate_child(state, &child).await?;
+    if let Some(mut child) = updated_child {
+        let hydrated = if child.run_id == task.id {
+            hydrate_child(state, &child).await?
+        } else {
+            // On replay, the validated request describes the original turn.
+            // A newer turn may have changed the index and its approvals.
+            child.run_id = task.id.clone();
+            child.requested_model = effective_model;
+            child.requested_effort = effective_effort;
+            let mut approvals = state
+                .pending_run_approvals
+                .for_session(child_session_id)
+                .await;
+            approvals.retain(|approval| approval.run_id == task.id);
+            child_view(state, &child, Some(task.status), approvals).await?
+        };
         return Ok(json!({
             "parent_session_id": meta.parent_session_id,
             "run_id": task.id,
@@ -1531,7 +1575,10 @@ pub(crate) async fn cancel_subagent(
         .into_iter()
         .filter(|t| {
             t.session_id.as_deref() == Some(child_session_id)
-                && matches!(t.status.as_str(), "running" | "queued" | "cancel_requested")
+                && matches!(
+                    t.status.as_str(),
+                    "running" | "queued" | "retry_wait" | "cancel_requested"
+                )
         })
         .map(|t| t.id)
         .collect();
@@ -1581,6 +1628,8 @@ pub(super) async fn inspect_handler(
 #[serde(deny_unknown_fields)]
 pub(super) struct SubagentFollowupInput {
     message: String,
+    #[serde(default, alias = "key")]
+    idempotency_key: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -1590,19 +1639,33 @@ pub(super) struct SubagentFollowupInput {
 pub(super) async fn send_message_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     Path((parent_id, child_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     Json(input): Json<SubagentFollowupInput>,
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &parent_id).await?;
-    let meta = load_child_metadata(&state, &child_id)
+    load_child_metadata(&state, &child_id)
         .await?
         .filter(|m| m.parent_session_id == parent_id)
         .ok_or_else(|| {
             ServerError::NotFound(format!("subagent '{child_id}' under session '{parent_id}'"))
         })?;
-    let _ = meta;
+    let header = conversations::request_key(&headers)?;
+    let body = input.idempotency_key.as_deref();
+    if matches!((header, body), (Some(a), Some(b)) if a != b) {
+        return Err(ServerError::InvalidRequest(
+            "conflicting idempotency keys".into(),
+        ));
+    }
     Ok(Json(
-        send_subagent_followup(&state, &child_id, &input.message, input.model, input.effort)
-            .await?,
+        send_subagent_followup(
+            &state,
+            &child_id,
+            &input.message,
+            input.model,
+            input.effort,
+            header.or(body),
+        )
+        .await?,
     ))
 }
 

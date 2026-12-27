@@ -239,7 +239,7 @@ async fn target(
 }
 
 async fn origin(scope: &Scope) -> Result<TaskRecord, ServerError> {
-    let task = scope.live_claim().await?;
+    let task = scope.live_task().await?;
     let session = task.session_id.as_deref().ok_or(ServerError::Forbidden)?;
     if matches!(task.source.as_str(), handoff::WAKE_SOURCE | ledger::SOURCE) {
         return Err(ServerError::Forbidden);

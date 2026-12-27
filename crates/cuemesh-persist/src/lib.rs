@@ -305,7 +305,21 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         admission: &Admission,
         new: &NewHandoff,
         fingerprint: &str,
-    ) -> Result<(), PersistError>;
+    ) -> Result<(), PersistError> {
+        self.admit_handoff_turn(task, admission, new, fingerprint)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the committed task (which can be an earlier run on replay)
+    /// and whether this call admitted new work.
+    async fn admit_handoff_turn(
+        &self,
+        task: &TaskRecord,
+        admission: &Admission,
+        new: &NewHandoff,
+        fingerprint: &str,
+    ) -> Result<(TaskRecord, bool), PersistError>;
 
     async fn handoffs(&self, session: &str) -> Result<Vec<Handoff>, PersistError>;
 
@@ -1253,13 +1267,13 @@ impl Store for RelationalStore {
         handoff::check(&*self.connection()?, request)
     }
 
-    async fn admit_handoff(
+    async fn admit_handoff_turn(
         &self,
         task: &TaskRecord,
         admission: &Admission,
         new: &NewHandoff,
         fingerprint: &str,
-    ) -> Result<(), PersistError> {
+    ) -> Result<(TaskRecord, bool), PersistError> {
         turns::enqueue(
             &mut *self.connection()?,
             task,
@@ -1267,7 +1281,6 @@ impl Store for RelationalStore {
             Some(admission),
             Some(new),
         )
-        .map(|_| ())
     }
 
     async fn handoffs(&self, session: &str) -> Result<Vec<Handoff>, PersistError> {
