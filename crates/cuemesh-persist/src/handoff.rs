@@ -5,7 +5,7 @@ use super::*;
 use serde::Serialize;
 #[path = "handoff_limits.rs"]
 mod limits;
-pub(super) use limits::{check, insert};
+pub(super) use limits::{check, inherit, insert};
 pub use limits::{HandoffRequest, ReturnReason};
 
 #[derive(Clone, Debug)]
@@ -146,44 +146,6 @@ fn audit(db: &Connection, run: &str) -> Result<(), PersistError> {
     Ok(())
 }
 
-/// A queued correction runs in the same child session under the original
-/// delegation. Keep the previous run immutable and give the new result its
-/// own receipt, without opening another level of delegation.
-pub(super) fn inherit(
-    db: &Connection,
-    parent: &str,
-    task: &TaskRecord,
-    at: &str,
-) -> Result<(), PersistError> {
-    if !matches!(task.source.as_str(), "subagent" | "subagent_followup") {
-        return Ok(());
-    }
-    let id = format!("handoff_{}", task.id);
-    if db.execute(
-        &format!(
-            "INSERT INTO handoffs({COLUMNS})
-        SELECT ?1,root_id,parent_handoff_id,depth,source_session_id,source_run_id,
-        target_session_id,?2,target_agent_id,target_dcc_instance,?3,'queued',1,NULL,NULL,?4,?4
-        FROM handoffs WHERE target_run_id=?5 AND target_session_id=?6"
-        ),
-        params![
-            id,
-            task.id,
-            format!("steer:{}", task.id),
-            at,
-            parent,
-            task.session_id
-        ],
-    )? != 0
-    {
-        db.execute("INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint)
-            SELECT ?1,s.agent_id,?2 FROM handoff_senders s JOIN handoffs h ON s.handoff_id=h.handoff_id
-            WHERE h.target_run_id=?3", params![id,task.id,parent])?;
-        audit(db, &task.id)?;
-    }
-    Ok(())
-}
-
 pub(super) fn transition(
     db: &Connection,
     task: &TaskRecord,
@@ -197,15 +159,17 @@ pub(super) fn transition(
     ) {
         return Ok(());
     }
-    // A question can be resolved between admission and claim. Invalidate the
-    // queued snapshot under the same write reservation as the revision change.
-    // Release its other results so the dispatcher builds a fresh batch.
+    // A question can be resolved after claim but before the provider send.
+    // Invalidate unsent snapshots under the revision's write reservation.
+    // Never release other results from a report that may already have run.
     if status != "needs_input" {
         if let Some(wake) = db
             .query_row(
                 "SELECT t.id FROM handoffs h JOIN tasks t ON t.id=h.wake_run_id
              WHERE h.target_run_id=?1 AND h.status='needs_input'
-               AND t.source='handoff_wake' AND t.status='queued' AND t.attempts=0",
+               AND t.source='handoff_wake' AND t.status IN ('queued','retry_wait','running')
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id=t.session_id
+                   AND e.event_type='prompt.started' AND json_extract(e.data_json,'$.run_id')=t.id)",
                 [&task.id],
                 |row| row.get::<String>(0),
             )
@@ -284,7 +248,7 @@ pub(super) fn pending(db: &Connection) -> Result<Vec<String>, PersistError> {
     // PostgreSQL locks every relation at statement planning time, even if the
     // handoff side of the join is empty. Leave sessions available to readers.
     if !db.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM handoffs WHERE {PENDING})"),
+        &format!("SELECT EXISTS(SELECT 1 FROM handoffs WHERE source_session_id IS NOT NULL AND {PENDING})"),
         params![],
         |row| row.get::<bool>(0),
     )? {
@@ -364,4 +328,34 @@ pub(super) fn wake(
     }
     tx.commit()?;
     Ok(true)
+}
+
+/// The worker may spend time preparing a turn after claim. Recheck the
+/// idle/approval gates before staging and again at the durable send marker.
+/// The caller has verified the lease and that no send has been recorded.
+pub(super) fn defer_busy_wake(
+    db: &Connection,
+    task: &TaskRecord,
+    at: &str,
+) -> Result<bool, PersistError> {
+    if task.source != "handoff_wake" {
+        return Ok(false);
+    }
+    let blocked = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')
+         OR EXISTS(SELECT 1 FROM tasks WHERE session_id=?1 AND id<>?2
+             AND status IN ('running','cancel_requested'))",
+        params![task.session_id, task.id],
+        |r| r.get::<bool>(0),
+    )?;
+    if blocked {
+        // Keep the original wake receipt. Releasing this lease fences its
+        // worker and a later claim advances the generation, even on restart.
+        db.execute(
+            "UPDATE tasks SET status='queued', attempts=attempts-1, lease_until=NULL,
+             lease_owner=NULL, worker_id=NULL, updated_at=?2 WHERE id=?1",
+            params![task.id, at],
+        )?;
+    }
+    Ok(blocked)
 }

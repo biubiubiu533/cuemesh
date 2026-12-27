@@ -15,13 +15,20 @@ $env:CARGO_TARGET_DIR = Join-Path $PWD 'target/handoff'
 $env:CARGO_BUILD_JOBS = '3'
 $env:CARGO_PROFILE_TEST_DEBUG = '0'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
-vx cargo test -p cuemesh-server --lib handoff::tests -- --nocapture
-vx cargo test -p cuemesh-persist --test handoff
+vx cargo test --locked -p cuemesh-server --lib handoff:: -- --nocapture
+vx cargo test --locked -p cuemesh-persist --test handoff --test handoff_sender --test goals
 ```
 
 The first command prints the child run, handoff and parent report IDs.
-The PostgreSQL contract is opt-in and requires a disposable test database
-in `CUEMESH_TEST_POSTGRES_DSN`.
+The [server recovery tests](../crates/cuemesh-server/src/handoff_tests/recovery.rs)
+exercise HTTP and MCP retries, cancellation and the approval checks around
+a provider send. The [store tests](../crates/cuemesh-persist/tests/handoff/guardrails.rs)
+check competing SQLite writers and verify the same sender, ancestor and
+rolling-window rules on both backends.
+
+For the same recovery and lineage contract on PostgreSQL, point
+`CUEMESH_TEST_POSTGRES_DSN` at an empty disposable test database and run
+`vx cargo test --locked -p cuemesh-persist --test handoff postgres_handoff_contract -- --ignored --exact`.
 
 ## Read a live handoff
 
@@ -44,6 +51,21 @@ second parent turn.
 }
 ```
 
+For a follow-up, send `POST /api/v1/sessions/{id}/subagents/{child_id}/messages`
+with a stable `Idempotency-Key` header or a JSON body such as
+`{"message":"Check the second sample.","idempotency_key":"sample-2"}`.
+If both keys are present they must match. The MCP `cuemesh_subagent` action
+`send` accepts the same `idempotency_key`. Reuse it on the same child to get
+the original run, even after a later follow-up or a restart. Changed content
+or options with an admitted key return 409. Another child can use the same
+key independently. Omitting the key requests a new turn each time.
+
+For MCP `spawn`, a `parent_run_id` identifies its own session. An explicit
+`parent_session_id` must match it. Only a spawn without either identifier
+can create an implicit parent. For a keyed standalone spawn, CueMesh stores
+that parent binding before making the child runnable. A failed binding
+write leaves no child to duplicate on retry.
+
 - `GET /api/v1/sessions/{id}/handoffs` returns `{"handoffs":[...]}` for
   incoming and outgoing runs in creation order.
 - `GET /api/v1/handoffs/{handoff_id}` returns the record and ordered
@@ -63,8 +85,13 @@ second parent turn.
 The scheduler groups unreported terminal results and current input requests
 by parent. Queued, running, retrying or cancelling parent work, a pending
 approval or a closed parent defers admission. Progress never wakes the parent.
-An approval resolution supersedes an unsent question. Only the approval
-flow can decide the request.
+Only the approval flow can decide a request. If a parent approval arrives
+after claim and before the provider send, CueMesh releases the claim and
+keeps the same report queued. If a child's question is resolved before
+that send, CueMesh cancels the unsent report and batches its other results
+again. This includes recovery after a worker lost its lease. Once a report
+has a durable `prompt.started` marker, its results are never reissued just
+because the question was resolved.
 
 The wake key hashes sorted handoff IDs and their revisions. A single transaction
 rechecks the batch, admits one normal turn and records its ID. After restart,
@@ -84,16 +111,28 @@ one round trip. Reporting a result consumes no slot. A session cannot send
 work to itself or back to an ancestor session or agent. A direct assignment
 may use the same runtime in a fresh child session.
 
-Children of one source turn share a root. With no source turn, a new direct
-assignment starts a tree. Follow-ups retain the child's root and depth.
+Children of one source turn share a root, even if the first request was
+returned. The source run identifies the sending agent even if the session
+owner changed. With no source turn, a new direct assignment starts a tree.
+Follow-ups retain the child's root and depth.
 Checks run again under the admission write lock. Rejected work creates no
 task, prompt request, cancellation link or child index update. Existing goal
 limits still apply independently at claim time.
 
+An input delivered to a running agent stays within its existing handoff.
+If the [steering queue](steer.md) promotes the input to a new child turn,
+it checks the original branch's limits before creating that run. Repeat
+the input request with its key to read the final receipt. A blocked input
+returns `outcome: "refused"`, a typed `reason`, the `handoff_id` and a null
+`next_run_id`. The main conversation receives one note for that return.
+
 HTTP assignment refusals return 409 with `code: "handoff_returned"`,
 `handoff_id` and `return_reason` (`depth_limit`, `ancestor`, `round_trip_limit`,
-`total_limit` or `missing_owner`). Provide an explicit `agent_id` for a handoff from an existing parent, including `"auto"` to request routing. A legacy standalone MCP spawn without any parent retains its automatic selection default. Reusing a rejected key in the
-same session returns its original decision. Use a new key for a new request.
+`total_limit` or `missing_owner`). Provide an explicit `agent_id` for a handoff
+from an existing parent. MCP spawn also accepts `"auto"` to request routing.
+A standalone MCP spawn without a parent retains its automatic selection
+default. Reusing a rejected key in the same session returns its original
+decision. Use a new key for a new request.
 
 The failed ledger entry and its final audit revision expose the reason.
 Declined entries omit the target session and run IDs and reference the

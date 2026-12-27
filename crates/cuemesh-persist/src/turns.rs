@@ -414,10 +414,11 @@ fn enqueue_in(
             Some(&new.source_session_id),
             new.source_run_id.as_deref(),
             &new.key,
+            idempotency.map(|(_, fingerprint)| fingerprint),
         )
     } else if task.source == "team-workflow" && task.kind == "prompt" {
         if let (Some((run, _)), Some((key, _))) = (parent, idempotency) {
-            handoff::insert(&transaction, task, None, Some(run), key)
+            handoff::insert(&transaction, task, None, Some(run), key, None)
         } else {
             Ok(())
         }
@@ -433,20 +434,6 @@ fn enqueue_in(
     admit_new(&transaction, task, admission)?;
     if let Some(new) = handoff {
         write_checkpoint(&transaction, &new.checkpoint)?;
-        let (_, fingerprint) = idempotency.ok_or(PersistError::InvalidInput(
-            "managed handoff requires a receipt",
-        ))?;
-        // Under the same write reservation as the pair check, freeze the
-        // sender even for direct assignments with no source run.
-        let written = transaction.execute(
-            "INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint)
-             SELECT h.handoff_id,s.agent_id,?2 FROM handoffs h
-             JOIN sessions s ON s.id=h.source_session_id WHERE h.target_run_id=?1",
-            params![task.id, fingerprint],
-        )?;
-        if written != 1 {
-            return Err(PersistError::Conflict("missing handoff sender"));
-        }
     } else if let Some((key, fingerprint)) = idempotency {
         transaction.execute(
             "INSERT INTO prompt_requests(session_id, key, fingerprint, task_id) VALUES (?1, ?2, ?3, ?4)",
@@ -504,6 +491,10 @@ pub(super) fn stage_attempt(
     }
     if started(&transaction, task)? {
         return Ok(false); // A repeated start is not permission to invoke the runtime again.
+    }
+    if handoff::defer_busy_wake(&transaction, task, &message.created_at)? {
+        transaction.commit()?;
+        return Ok(false);
     }
     // A claim can outlive another run in the same session becoming uncertain, so
     // recheck here: a fenced session must not stage or dispatch a new prompt even
