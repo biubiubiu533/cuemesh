@@ -448,8 +448,12 @@ pub(super) fn codex_config_args(
         // An ID such as `...` sanitizes to an empty string. Fall back to a
         // deterministic, nonempty key derived from the full ID so an enabled
         // server is never silently dropped from the Codex configuration.
-        let base_key = sanitize_codex_toml_key(&entry.id)
-            .unwrap_or_else(|| format!("server_{}", &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]));
+        let base_key = sanitize_codex_toml_key(&entry.id).unwrap_or_else(|| {
+            format!(
+                "server_{}",
+                &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]
+            )
+        });
         // Distinct catalog IDs can sanitize to the same TOML key (e.g. `a.b`
         // and `ab`). Append a short digest of the full ID on collision so both
         // bindings remain distinct and stable across restarts; IDs with no
@@ -845,4 +849,597 @@ agents:
             "the two mcp_servers keys must differ"
         );
     }
+
+    #[test]
+    fn classify_plugin_diagnostic_covers_disabled_failed_and_ready() {
+        use crate::plugin_capability::EffectiveCapability;
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Disabled, true, true, false);
+        assert_eq!(readiness, "disabled");
+        assert!(reason.unwrap().starts_with("disabled:"));
+        assert!(remediation.is_some());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Declared, true, false, false);
+        assert_eq!(readiness, "failed");
+        assert!(reason.unwrap().starts_with("missing_dependency:"));
+        assert!(remediation.is_some());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Callable, true, true, false);
+        assert_eq!(readiness, "ready");
+        assert!(reason.is_none());
+        assert!(remediation.is_none());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Authorized, true, true, true);
+        assert_eq!(readiness, "offline_host");
+        assert!(reason.unwrap().starts_with("offline_host:"));
+        assert!(remediation.is_some());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Unsupported, false, true, false);
+        assert_eq!(readiness, "unavailable");
+        assert!(reason.unwrap().starts_with("denied_access:"));
+        assert!(remediation.is_some());
+    }
+
+    #[tokio::test]
+    async fn query_plugin_availability_evaluates_catalog_and_installed_entries() {
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": {"name": "plugin-test"},
+                "catalogs": {
+                    "mcpServers": [
+                        {
+                            "id": "disabled-plugin",
+                            "transport": "streamable-http",
+                            "workspace": "proj-a",
+                            "endpoint": "https://plugins.example.com/disabled"
+                        },
+                        {
+                            "id": "broken-plugin",
+                            "transport": "streamable-http",
+                            "workspace": "proj-a"
+                        },
+                        {
+                            "id": "ok-plugin",
+                            "transport": "streamable-http",
+                            "workspace": "proj-a",
+                            "endpoint": "https://plugins.example.com/ok"
+                        },
+                        {
+                            "id": "other-proj",
+                            "transport": "streamable-http",
+                            "workspace": "proj-b",
+                            "endpoint": "https://plugins.example.com/other"
+                        }
+                    ]
+                },
+                "agents": [{
+                    "id": "buddy",
+                    "type": "generic",
+                    "entrypoints": {"acp": {"command": ["echo"]}},
+                    "mcpServers": {
+                        "items": [
+                            {"ref": "disabled-plugin", "enabled": false},
+                            {"ref": "broken-plugin", "enabled": true},
+                            {"ref": "ok-plugin", "enabled": true},
+                            {"ref": "other-proj", "enabled": true}
+                        ]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+
+        // Seed installed plugins: one disabled catalog entry and one uncataloged valid entry.
+        let (revision, _) = state.store.settings(INSTALLED_KEY).await.unwrap();
+        state
+            .store
+            .merge_settings(
+                INSTALLED_KEY,
+                revision,
+                json!({
+                    "disabled-plugin": {
+                        "id": "disabled-plugin",
+                        "version": "1.0.0",
+                        "endpoint": "https://plugins.example.com/disabled"
+                    },
+                    "uncataloged-plugin": {
+                        "id": "uncataloged-plugin",
+                        "version": "2.0.0",
+                        "endpoint": "https://plugins.example.com/uncataloged"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let before_installed = installed_map(&state).await.unwrap();
+        let before_overrides = state.store.plugin_overrides("buddy").await.unwrap();
+
+        // Full inventory (no project/host filter, includeDisabled = true).
+        let full = query_plugin_availability(&state, "buddy", None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(full["readOnly"], true);
+        let plugins = full["plugins"].as_array().unwrap();
+        let by_id = |id: &str| plugins.iter().find(|p| p["id"] == id).unwrap();
+
+        assert_eq!(by_id("disabled-plugin")["readiness"], "disabled");
+        assert_eq!(by_id("disabled-plugin")["installed"], true);
+        assert_eq!(by_id("disabled-plugin")["bound"], true);
+        assert_eq!(by_id("broken-plugin")["readiness"], "failed");
+        assert!(by_id("broken-plugin")["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("missing_dependency:"));
+        assert_eq!(by_id("ok-plugin")["readiness"], "authorized");
+        assert_eq!(by_id("ok-plugin")["bound"], true);
+        assert_eq!(by_id("uncataloged-plugin")["readiness"], "disabled");
+        assert_eq!(by_id("uncataloged-plugin")["bound"], false);
+        assert_eq!(by_id("uncataloged-plugin")["enabled"], false);
+        assert_eq!(by_id("uncataloged-plugin")["version"], "2.0.0");
+        assert!(by_id("uncataloged-plugin")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not bound"));
+
+        // Offline host marks connectable bound entries offline_host and counts them separately from failed.
+        let offline = query_plugin_availability(&state, "buddy", None, Some("maya"), true)
+            .await
+            .unwrap();
+        assert_eq!(offline["hostOffline"], true);
+        assert_eq!(offline["hostStatus"], "offline");
+        assert_eq!(offline["hostSnapshotStale"], false);
+        assert_eq!(offline["summary"]["offlineHost"], 2);
+        assert_eq!(offline["summary"]["failed"], 1);
+        assert_eq!(offline["summary"]["disabled"], 2);
+        let offline_ok = offline["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "ok-plugin")
+            .unwrap();
+        assert_eq!(offline_ok["readiness"], "offline_host");
+
+        // Project filter + includeDisabled = false keeps only enabled proj-a entries.
+        let filtered = query_plugin_availability(&state, "buddy", Some("proj-a"), None, false)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = filtered["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["broken-plugin", "ok-plugin"]);
+
+        // Read-only query must not mutate installed registry or overrides.
+        let after_installed = installed_map(&state).await.unwrap();
+        let after_overrides = state.store.plugin_overrides("buddy").await.unwrap();
+        assert_eq!(before_installed.len(), after_installed.len());
+        assert_eq!(before_overrides, after_overrides);
+    }
+
+    #[tokio::test]
+    async fn query_plugin_availability_resolves_custom_agent_inheritance() {
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": {"name": "custom-plugin-test"},
+                "catalogs": {
+                    "mcpServers": [
+                        {
+                            "id": "tpl-plugin",
+                            "transport": "streamable-http",
+                            "endpoint": "https://plugins.example.com/tpl"
+                        }
+                    ]
+                },
+                "agents": [{
+                    "id": "buddy-tpl",
+                    "type": "generic",
+                    "capabilities": {"acp": "supported"},
+                    "entrypoints": {"acp": {"command": ["echo"]}},
+                    "mcpServers": {
+                        "items": [
+                            {"ref": "tpl-plugin"}
+                        ]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        store
+            .merge_settings(
+                "custom-agents",
+                0,
+                json!({
+                    "custom-my-buddy": {
+                        "template_id": "buddy-tpl",
+                        "name": "My Buddy"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+
+        let res = query_plugin_availability(&state, "custom-my-buddy", None, None, true)
+            .await
+            .unwrap();
+        let plugin = res["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "tpl-plugin")
+            .unwrap();
+        assert_eq!(plugin["bound"], true);
+        assert_eq!(plugin["enabled"], true);
+        assert_eq!(plugin["readiness"], "authorized");
+    }
+
+    #[tokio::test]
+    async fn query_plugin_availability_marks_disconnected_host_snapshot_unknown() {
+        use crate::surface_bridge::{SurfaceDccInfo, SurfaceSnapshot};
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": {"name": "snapshot-test"},
+                "catalogs": {
+                    "mcpServers": [
+                        {
+                            "id": "ok-plugin",
+                            "transport": "streamable-http",
+                            "endpoint": "https://plugins.example.com/ok"
+                        }
+                    ]
+                },
+                "agents": [{
+                    "id": "buddy",
+                    "type": "generic",
+                    "entrypoints": {"acp": {"command": ["echo"]}},
+                    "mcpServers": {
+                        "items": [
+                            {"ref": "ok-plugin", "enabled": true}
+                        ]
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+
+        state
+            .surface_bridge
+            .update_snapshot(SurfaceSnapshot {
+                online_dccs: vec![SurfaceDccInfo {
+                    id: "maya-1".into(),
+                    dcc_app: "maya".into(),
+                    name: "Maya".into(),
+                    scene: None,
+                    port: None,
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        // Connected Desktop subscriber + fresh snapshot reports host online.
+        let sub = state.surface_bridge.subscribe();
+        let online = query_plugin_availability(&state, "buddy", None, Some("maya"), true)
+            .await
+            .unwrap();
+        assert_eq!(online["hostStatus"], "online");
+        assert_eq!(online["hostOffline"], false);
+        assert_eq!(online["hostSnapshotStale"], false);
+        assert_eq!(online["plugins"][0]["readiness"], "authorized");
+
+        // After Desktop disconnects, the cached snapshot must be treated as unknown/stale.
+        drop(sub);
+        let stale = query_plugin_availability(&state, "buddy", None, Some("maya"), true)
+            .await
+            .unwrap();
+        assert_eq!(stale["hostStatus"], "unknown");
+        assert_eq!(stale["hostSnapshotStale"], true);
+        assert_eq!(stale["summary"]["unknownHost"], 1);
+        assert_eq!(stale["plugins"][0]["readiness"], "unknown_host");
+    }
+}
+
+const HOST_SNAPSHOT_MAX_AGE_SECS: i64 = 120;
+
+fn host_snapshot_is_stale(updated_at: &str, subscribers: usize) -> bool {
+    if subscribers == 0 {
+        return true;
+    }
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(updated_at) else {
+        return true;
+    };
+    let age = chrono::Utc::now()
+        .signed_duration_since(ts.with_timezone(&chrono::Utc))
+        .num_seconds();
+    age > HOST_SNAPSHOT_MAX_AGE_SECS
+}
+
+/// Sanitized readiness and diagnostic classification for a single plugin entry.
+pub(super) fn classify_plugin_diagnostic(
+    capability: crate::plugin_capability::EffectiveCapability,
+    transport_supported: bool,
+    connectable: bool,
+    host_offline: bool,
+) -> (&'static str, Option<&'static str>, Option<&'static str>) {
+    use crate::plugin_capability::EffectiveCapability;
+    match capability {
+        EffectiveCapability::Unsupported => {
+            if !transport_supported {
+                (
+                    "unavailable",
+                    Some("denied_access: agent does not support MCP or plugin transport is unsupported"),
+                    Some("Use an agent with MCP support and a streamable-http plugin binding."),
+                )
+            } else {
+                (
+                    "unavailable",
+                    Some("unavailable: plugin is not supported in this runtime"),
+                    Some("Check the plugin manifest transport and agent capabilities."),
+                )
+            }
+        }
+        EffectiveCapability::Disabled => (
+            "disabled",
+            Some("disabled: plugin is installed or declared but disabled for this agent"),
+            Some("Enable the plugin for this agent in the Plugins view before using it."),
+        ),
+        EffectiveCapability::Declared => {
+            if !connectable {
+                (
+                    "failed",
+                    Some("missing_dependency: plugin endpoint or required credential is missing or invalid"),
+                    Some("Configure a valid HTTPS endpoint and required credentials in plugin settings."),
+                )
+            } else {
+                (
+                    "failed",
+                    Some("failed: plugin is declared but not connectable from this host"),
+                    Some("Verify the plugin endpoint configuration and network reachability."),
+                )
+            }
+        }
+        EffectiveCapability::Authorized if host_offline => (
+            "offline_host",
+            Some("offline_host: requested host is currently offline"),
+            Some("Start or reconnect the target host application and retry inspection."),
+        ),
+        EffectiveCapability::Authorized => ("authorized", None, None),
+        EffectiveCapability::Callable if host_offline => (
+            "offline_host",
+            Some("offline_host: requested host is currently offline"),
+            Some("Start or reconnect the target host application and retry inspection."),
+        ),
+        EffectiveCapability::Callable => ("ready", None, None),
+    }
+}
+
+/// Read-only projection of effective plugin availability and diagnostics for an
+/// agent, optional project, and optional host. Never installs or activates plugins.
+pub(super) async fn query_plugin_availability(
+    state: &AppState,
+    agent_id: &str,
+    project: Option<&str>,
+    host: Option<&str>,
+    include_disabled: bool,
+) -> Result<Value, ServerError> {
+    let installed = installed_map(state).await?;
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    let overrides = state.store.plugin_overrides(agent_id).await?;
+    let agent = directory.agent(agent_id).ok();
+    let snap = state.surface_bridge.snapshot().await;
+    let subscribers = state.surface_bridge.subscriber_count();
+
+    let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
+    let host_filter = host.map(str::trim).filter(|s| !s.is_empty());
+    let (host_status, host_offline, host_snapshot_stale, host_snapshot_updated_at) =
+        match host_filter {
+            None => (None, false, false, None),
+            Some(target) => match &snap {
+                None => (Some("offline"), true, false, None),
+                Some(s) if host_snapshot_is_stale(&s.updated_at, subscribers) => {
+                    (Some("unknown"), false, true, Some(s.updated_at.clone()))
+                }
+                Some(s) => {
+                    let online = s.online_dccs.iter().any(|d| {
+                        d.dcc_app.eq_ignore_ascii_case(target)
+                            || d.id.eq_ignore_ascii_case(target)
+                            || d.name.eq_ignore_ascii_case(target)
+                    });
+                    if online {
+                        (Some("online"), false, false, Some(s.updated_at.clone()))
+                    } else {
+                        (Some("offline"), true, false, Some(s.updated_at.clone()))
+                    }
+                }
+            },
+        };
+
+    let mut entries = Vec::new();
+    let mut ready_count = 0usize;
+    let mut authorized_count = 0usize;
+    let mut disabled_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut offline_host_count = 0usize;
+    let mut unknown_host_count = 0usize;
+    let mut unavailable_count = 0usize;
+
+    for entry in &directory.set().team.catalogs.mcp_servers {
+        let entry_project = entry.workspace.as_deref().or_else(|| {
+            entry
+                .extra
+                .get("workspace")
+                .or_else(|| entry.extra.get("project"))
+                .and_then(Value::as_str)
+        });
+        if let Some(target_project) = project_filter {
+            let matches = entry_project.is_some_and(|w| w.eq_ignore_ascii_case(target_project));
+            if !matches {
+                continue;
+            }
+        }
+        let is_installed = installed.contains_key(&entry.id);
+        let version = installed
+            .get(&entry.id)
+            .map(|p| p.version.clone())
+            .or_else(|| {
+                entry
+                    .extra
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            });
+
+        let binding =
+            agent.and_then(|a| a.mcp_servers.items.iter().find(|b| b.reference == entry.id));
+        let is_bound = binding.is_some();
+
+        let transport_supported =
+            crate::plugin_capability::transport_supported(&directory, agent_id, entry);
+        let enabled = match binding {
+            Some(b) => {
+                crate::plugin_capability::effective_enabled(&overrides, b.enabled, &entry.id)
+            }
+            None => false,
+        };
+        let connectable = crate::plugin_capability::connectable(entry);
+        let observed_callable =
+            crate::plugin_capability::observed_callable(&state.mcp_apps, agent_id, &entry.id).await;
+
+        let cap = crate::plugin_capability::effective_capability(
+            crate::plugin_capability::CapabilityGates {
+                transport_supported,
+                enabled,
+                connectable,
+                observed_callable,
+            },
+        );
+        let (mut readiness, mut reason, mut remediation) =
+            classify_plugin_diagnostic(cap, transport_supported, connectable, host_offline);
+
+        if cap == crate::plugin_capability::EffectiveCapability::Disabled && !is_bound {
+            reason = Some("disabled: plugin is installed or declared but not bound to this agent");
+            remediation =
+                Some("Bind this plugin to the agent in its configuration before enabling it.");
+        } else if host_snapshot_stale
+            && matches!(
+                cap,
+                crate::plugin_capability::EffectiveCapability::Authorized
+                    | crate::plugin_capability::EffectiveCapability::Callable
+            )
+        {
+            readiness = "unknown_host";
+            reason = Some("unknown_host: Desktop snapshot is stale or disconnected; target host status is unknown");
+            remediation = Some("Reconnect DCC Buddy Desktop to refresh live host availability and retry inspection.");
+        }
+
+        if !include_disabled && !enabled {
+            continue;
+        }
+        match readiness {
+            "ready" => ready_count += 1,
+            "authorized" => authorized_count += 1,
+            "disabled" => disabled_count += 1,
+            "offline_host" => offline_host_count += 1,
+            "unknown_host" => unknown_host_count += 1,
+            "failed" => failed_count += 1,
+            _ => unavailable_count += 1,
+        }
+
+        entries.push(json!({
+            "id": entry.id,
+            "name": entry.name.as_deref().unwrap_or(&entry.id),
+            "version": version,
+            "source": entry.source.as_deref().unwrap_or(if is_installed { "installed" } else { "catalog" }),
+            "transport": entry.transport,
+            "agentId": agent_id,
+            "project": entry_project,
+            "host": host_filter,
+            "installed": is_installed,
+            "bound": is_bound,
+            "enabled": enabled,
+            "capability": cap,
+            "readiness": readiness,
+            "reason": reason,
+            "remediation": remediation,
+        }));
+    }
+
+    Ok(json!({
+        "agentId": agent_id,
+        "project": project_filter,
+        "host": host_filter,
+        "hostStatus": host_status,
+        "hostOffline": host_offline,
+        "hostSnapshotStale": host_snapshot_stale,
+        "hostSnapshotUpdatedAt": host_snapshot_updated_at,
+        "readOnly": true,
+        "summary": {
+            "total": entries.len(),
+            "ready": ready_count,
+            "authorized": authorized_count,
+            "disabled": disabled_count,
+            "failed": failed_count,
+            "offlineHost": offline_host_count,
+            "unknownHost": unknown_host_count,
+            "unavailable": unavailable_count,
+        },
+        "plugins": entries,
+    }))
 }

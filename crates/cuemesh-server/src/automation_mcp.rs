@@ -794,6 +794,15 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             }
         }
     }
+    let active_project = {
+        let _guard = projects_lock().lock().await;
+        let store = load_projects_store(&root)?;
+        store
+            .active_project_id
+            .as_deref()
+            .and_then(|id| store.projects.iter().find(|p| p.id == id))
+            .cloned()
+    };
     Ok(json!({
         "cuemesh": {
             "bind": scope.state.bind,
@@ -802,6 +811,7 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "sessionId": scope.session_id,
             "scheduleCount": schedule_count,
             "projectContext": project_context,
+            "activeProject": active_project,
         },
         "clientConnected": scope.state.surface_bridge.subscriber_count() > 0 || snap.is_some(),
         "liveSubscribers": scope.state.surface_bridge.subscriber_count(),
@@ -855,6 +865,30 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     .await
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListPluginsArgs {
+    project: Option<String>,
+    host: Option<String>,
+    include_disabled: Option<bool>,
+}
+
+async fn list_plugins_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ListPluginsArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid list_plugins arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    crate::plugins::query_plugin_availability(
+        &scope.state,
+        &scope.agent,
+        request.project.as_deref(),
+        request.host.as_deref(),
+        request.include_disabled.unwrap_or(true),
+    )
+    .await
+}
+
 async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: CreateThreadArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid create_thread arguments: {error}")))?;
@@ -878,6 +912,12 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // Pin the selected project at creation, so a later selection cannot
+    // redirect a new thread's first message into another workspace.
+    let project_dir = match project_dir {
+        Some(path) => Some(path),
+        None => active_project_dir_for_agent(&scope.state, &agent_id).await,
+    };
     let git_branch = request
         .git_branch
         .as_deref()
@@ -1201,6 +1241,20 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "annotations": {"readOnlyHint": true}
         },
         {
+            "name": "list_plugins",
+            "description": "Read-only query of effective DCC Buddy plugin availability and diagnostics by agent, project, and host. Returns version, enabled state, readiness, and sanitized failure reasons/remediation without installing or activating plugins.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Optional project/workspace filter"},
+                    "host": {"type": "string", "description": "Optional target DCC host name to check live online readiness"},
+                    "includeDisabled": {"type": "boolean", "description": "Include disabled plugins in the inventory (default true)"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
             "name": "list_hotspots",
             "description": "List DCC Buddy and CueMesh hotspots with stable IDs, subscriptions, independent liked and read states, and unreadCount before pagination. A null read or unreadCount means unknown. Listing never marks items read.",
             "inputSchema": {
@@ -1395,8 +1449,726 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }));
+        list.push(json!({
+            "name": "list_projects",
+            "description": "List existing DCC Buddy projects with stable identifiers (`local_workspace` from the projects store and session metadata), plus the currently selected active project. `tracker_project` is accepted as a filter but returns empty until tracker project sources are connected.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": { "type": "string", "enum": ["all", "local_workspace", "tracker_project"], "description": "Optional filter by project kind." }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }));
+        list.push(json!({
+            "name": "create_project",
+            "description": "Create a new local workspace project under an authorized root or attach an existing folder without overwriting files. Resolves name collisions explicitly and is idempotent when retrying the same name and path.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string", "description": "Display name for the project (e.g. 'Lighting')." },
+                    "root": { "type": "string", "description": "Optional authorized parent directory under the agent workspace when creating a new folder." },
+                    "path": { "type": "string", "description": "Optional existing directory path to attach without overwriting files." },
+                    "on_collision": { "type": "string", "enum": ["error", "reuse", "suffix"], "description": "How to handle a name collision with a different project (default: 'error')." },
+                    "select": { "type": "boolean", "description": "Whether to select the project as active after creating/attaching (default: false)." }
+                },
+                "required": ["name"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+        }));
+        list.push(json!({
+            "name": "select_project",
+            "description": "Select an existing registered project by id, name, or path so Desktop and new conversations observe the same active project identity and location.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": { "type": "string", "description": "Stable project ID." },
+                    "name": { "type": "string", "description": "Project display name." },
+                    "path": { "type": "string", "description": "Project directory path." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+        }));
     }
     catalog
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RegisteredProject {
+    id: String,
+    name: String,
+    kind: String,
+    path: String,
+    source: String,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProjectsStore {
+    #[serde(default)]
+    active_project_id: Option<String>,
+    #[serde(default)]
+    projects: Vec<RegisteredProject>,
+}
+
+fn projects_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn projects_store_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("projects.json")
+}
+
+fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerError> {
+    let path = projects_store_path(root);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectsStore::default());
+        }
+        Err(error) => {
+            return Err(invalid(format!("Failed to read projects store: {error}")));
+        }
+    };
+    serde_json::from_str(&raw)
+        .map_err(|error| invalid(format!("Failed to parse projects store: {error}")))
+}
+
+pub(crate) async fn active_project_dir_for_agent(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<String> {
+    let root = workspace_root(state, agent_id);
+    let _guard = projects_lock().lock().await;
+    let store = load_projects_store(&root).ok()?;
+    let active_id = store.active_project_id.as_deref()?;
+    let project = store.projects.iter().find(|p| p.id == active_id)?;
+    let path = std::path::Path::new(&project.path);
+    if path.is_dir() {
+        Some(project.path.clone())
+    } else {
+        None
+    }
+}
+
+fn is_numeric_suffix_of(candidate: &str, base: &str) -> bool {
+    let Some((prefix, suffix)) = candidate.rsplit_once('-') else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(base)
+        && !suffix.is_empty()
+        && suffix.chars().all(|c| c.is_ascii_digit())
+}
+
+fn save_projects_store(root: &std::path::Path, store: &ProjectsStore) -> Result<(), ServerError> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| invalid(format!("Failed to prepare workspace: {e}")))?;
+    let path = projects_store_path(root);
+    let body = serde_json::to_string_pretty(store)
+        .map_err(|e| invalid(format!("Failed to serialize projects store: {e}")))?;
+    crate::personal::workspace::atomic_write_raw(&path, &body)
+}
+
+fn normalize_path_for_id(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+fn paths_equal(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn stable_project_id(kind: &str, canonical_path: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = crate::Sha256::new();
+    hasher.update(kind.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(normalize_path_for_id(canonical_path).as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("proj-{hex}")
+}
+
+fn slugify_project_name(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+fn resolve_canonical_path(path: &std::path::Path) -> Result<std::path::PathBuf, ServerError> {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .map(strip_windows_verbatim)
+            .map_err(|e| {
+                invalid(format!(
+                    "Failed to canonicalize path '{}': {e}",
+                    path.display()
+                ))
+            });
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            let name_str = name.to_string_lossy();
+            if name_str == ".." {
+                return Err(invalid("Path must not contain '..' traversal segments"));
+            }
+            if name_str != "." {
+                suffix.push(name.to_os_string());
+            }
+        }
+        match cursor.parent() {
+            Some(parent) if parent != cursor => cursor = parent,
+            _ => break,
+        }
+    }
+    if cursor
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid("Path must not contain '..' traversal segments"));
+    }
+    let mut resolved = if cursor.exists() {
+        std::fs::canonicalize(cursor)
+            .map(strip_windows_verbatim)
+            .map_err(|e| {
+                invalid(format!(
+                    "Failed to canonicalize path '{}': {e}",
+                    cursor.display()
+                ))
+            })?
+    } else {
+        cursor.to_path_buf()
+    };
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn is_path_within(candidate: &std::path::Path, root: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        let mut cand_it = candidate.components();
+        for root_comp in root.components() {
+            let Some(cand_comp) = cand_it.next() else {
+                return false;
+            };
+            if !cand_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        candidate.starts_with(root)
+    }
+}
+
+fn canonical_path_string(path: &std::path::Path) -> String {
+    let raw = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+async fn collect_session_meta_projects(
+    state: &AppState,
+    existing: &[RegisteredProject],
+) -> Vec<RegisteredProject> {
+    let mut discovered = Vec::new();
+    if let Ok((_, meta_map)) = super::load_session_threads_meta(state).await {
+        if let Some(map) = meta_map.as_object() {
+            for meta in map.values() {
+                if let Some(dir) = meta
+                    .get("project_dir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let canon = canonical_path_string(std::path::Path::new(dir));
+                    if !existing.iter().any(|p| paths_equal(&p.path, &canon))
+                        && !discovered
+                            .iter()
+                            .any(|p: &RegisteredProject| paths_equal(&p.path, &canon))
+                    {
+                        let name = std::path::Path::new(dir)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(dir)
+                            .to_string();
+                        discovered.push(RegisteredProject {
+                            id: stable_project_id("local_workspace", &canon),
+                            name,
+                            kind: "local_workspace".to_string(),
+                            path: canon,
+                            source: "session_meta".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    discovered
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListProjectsArgs {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateProjectArgs {
+    name: String,
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    on_collision: Option<String>,
+    #[serde(default)]
+    select: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectProjectArgs {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ListProjectsArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid list_projects arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let root = workspace_root(&scope.state, &scope.agent);
+    let store = {
+        let _guard = projects_lock().lock().await;
+        load_projects_store(&root)?
+    };
+    let mut projects = store.projects.clone();
+    // Surface existing session_meta project_dir entries as local workspaces if not already registered.
+    projects.extend(collect_session_meta_projects(&scope.state, &projects).await);
+    let filter_kind = request.kind.as_deref().unwrap_or("all");
+    let filtered: Vec<Value> = projects
+        .into_iter()
+        .filter(|p| filter_kind == "all" || p.kind == filter_kind)
+        .map(|p| {
+            let active = store.active_project_id.as_deref() == Some(p.id.as_str());
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "kind": p.kind,
+                "path": p.path,
+                "source": p.source,
+                "active": active,
+            })
+        })
+        .collect();
+    let active_project = store
+        .active_project_id
+        .as_deref()
+        .and_then(|id| store.projects.iter().find(|p| p.id == id))
+        .cloned();
+    Ok(json!({
+        "projects": filtered,
+        "activeProjectId": store.active_project_id,
+        "activeProject": active_project,
+    }))
+}
+
+async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: CreateProjectArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid create_project arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let name = request.name.trim();
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "Project name must be 1 to 128 printable characters",
+        ));
+    }
+    let on_collision = request.on_collision.as_deref().unwrap_or("error");
+    if !matches!(on_collision, "error" | "reuse" | "suffix") {
+        return Err(invalid(format!(
+            "Invalid on_collision value '{on_collision}'; expected 'error', 'reuse', or 'suffix'"
+        )));
+    }
+    let workspace = workspace_root(&scope.state, &scope.agent);
+    let resolved_ws = resolve_canonical_path(&workspace)?;
+    let mut created = false;
+    let mut reused = false;
+
+    let (target_name, target_path, source, pending_root) = if let Some(attach_path) = request
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = std::path::Path::new(attach_path);
+        if !p.exists() || !p.is_dir() {
+            return Err(invalid(format!(
+                "Attach path does not exist or is not a directory: {attach_path}"
+            )));
+        }
+        let resolved = resolve_canonical_path(p)?;
+        if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
+            && !is_path_within(&resolved, &resolved_ws)
+        {
+            return Err(invalid(
+                "Attached project is outside this account's workspace",
+            ));
+        }
+        (
+            name.to_string(),
+            canonical_path_string(&resolved),
+            "attached",
+            None,
+        )
+    } else {
+        let raw_root = if let Some(custom_root) = request
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            std::path::PathBuf::from(custom_root)
+        } else {
+            workspace.join("projects")
+        };
+        let resolved_root = resolve_canonical_path(&raw_root)?;
+        if !is_path_within(&resolved_root, &resolved_ws) {
+            return Err(invalid(
+                "root must be within the authorized agent workspace",
+            ));
+        }
+        let candidate_dir = resolved_root.join(slugify_project_name(name));
+        let resolved_target = resolve_canonical_path(&candidate_dir)?;
+        if !is_path_within(&resolved_target, &resolved_ws) {
+            return Err(invalid(
+                "project directory must be within the authorized agent workspace",
+            ));
+        }
+        (
+            name.to_string(),
+            resolved_target.to_string_lossy().into_owned(),
+            "created",
+            Some(resolved_root),
+        )
+    };
+
+    let _guard = projects_lock().lock().await;
+    let mut store = load_projects_store(&workspace)?;
+
+    // Idempotent retry: same normalized name and same canonical path.
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&target_name) && paths_equal(&p.path, &target_path))
+    {
+        reused = true;
+        let project = existing.clone();
+        if request.select.unwrap_or(false) {
+            store.active_project_id = Some(project.id.clone());
+            save_projects_store(&workspace, &store)?;
+        }
+        return Ok(json!({
+            "project": project,
+            "created": false,
+            "reused": reused,
+            "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+        }));
+    }
+
+    // Prevent duplicate project IDs when the same canonical path is registered under a different name.
+    // On retry with on_collision='suffix', reuse the previously suffixed entry for the same path.
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| paths_equal(&p.path, &target_path))
+    {
+        if on_collision == "reuse"
+            || (on_collision == "suffix" && is_numeric_suffix_of(&existing.name, &target_name))
+        {
+            let project = existing.clone();
+            if request.select.unwrap_or(false) {
+                store.active_project_id = Some(project.id.clone());
+                save_projects_store(&workspace, &store)?;
+            }
+            return Ok(json!({
+                "project": project,
+                "created": false,
+                "reused": true,
+                "collision": true,
+                "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+            }));
+        }
+        return Err(invalid(format!(
+            "Project path is already registered as '{}' (id: {}, path: {})",
+            existing.name, existing.id, existing.path
+        )));
+    }
+
+    // Handle name collision with a different path.
+    let mut final_name = target_name.clone();
+    let mut final_path = target_path.clone();
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&target_name))
+    {
+        match on_collision {
+            "reuse" => {
+                let project = existing.clone();
+                if request.select.unwrap_or(false) {
+                    store.active_project_id = Some(project.id.clone());
+                    save_projects_store(&workspace, &store)?;
+                }
+                return Ok(json!({
+                    "project": project,
+                    "created": false,
+                    "reused": true,
+                    "collision": true,
+                    "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+                }));
+            }
+            "suffix" => {
+                let mut n = 2usize;
+                loop {
+                    let cand_name = format!("{target_name}-{n}");
+                    let cand_path = if source == "created" {
+                        if let Some(parent) = std::path::Path::new(&target_path).parent() {
+                            let raw_cand = parent.join(slugify_project_name(&cand_name));
+                            let resolved_cand = resolve_canonical_path(&raw_cand)?;
+                            if !is_path_within(&resolved_cand, &resolved_ws) {
+                                return Err(invalid(
+                                    "project directory must be within the authorized agent workspace",
+                                ));
+                            }
+                            resolved_cand.to_string_lossy().into_owned()
+                        } else {
+                            target_path.clone()
+                        }
+                    } else {
+                        target_path.clone()
+                    };
+                    // Idempotent retry: reuse an existing suffixed project created at the exact same path.
+                    if source == "created" {
+                        if let Some(prior) = store.projects.iter().find(|p| {
+                            p.name.eq_ignore_ascii_case(&cand_name)
+                                && paths_equal(&p.path, &cand_path)
+                                && p.source == "created"
+                        }) {
+                            let project = prior.clone();
+                            if request.select.unwrap_or(false) {
+                                store.active_project_id = Some(project.id.clone());
+                                save_projects_store(&workspace, &store)?;
+                            }
+                            return Ok(json!({
+                                "project": project,
+                                "created": false,
+                                "reused": true,
+                                "collision": true,
+                                "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+                            }));
+                        }
+                    }
+                    let name_taken = store
+                        .projects
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&cand_name));
+                    let path_taken = source == "created"
+                        && store
+                            .projects
+                            .iter()
+                            .any(|p| paths_equal(&p.path, &cand_path));
+                    if !name_taken && !path_taken {
+                        final_name = cand_name;
+                        final_path = cand_path;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "Project name collision for '{target_name}' (existing id: {}, path: {})",
+                    existing.id, existing.path
+                )));
+            }
+        }
+    }
+
+    if source == "created" {
+        if let Some(root_dir) = pending_root.as_deref() {
+            let resolved_root = resolve_canonical_path(root_dir)?;
+            if !is_path_within(&resolved_root, &resolved_ws) {
+                return Err(invalid(
+                    "root must be within the authorized agent workspace",
+                ));
+            }
+            std::fs::create_dir_all(&resolved_root)
+                .map_err(|e| invalid(format!("Failed to create projects root: {e}")))?;
+        }
+        let resolved_dir = resolve_canonical_path(std::path::Path::new(&final_path))?;
+        if !is_path_within(&resolved_dir, &resolved_ws) {
+            return Err(invalid(
+                "project directory must be within the authorized agent workspace",
+            ));
+        }
+        if resolved_dir.exists() {
+            return Err(invalid(
+                "Project location already exists. Attach the folder explicitly with path.",
+            ));
+        }
+        std::fs::create_dir(&resolved_dir)
+            .map_err(|e| invalid(format!("Failed to create project directory: {e}")))?;
+        created = true;
+        final_path = canonical_path_string(&resolved_dir);
+    }
+
+    let project = RegisteredProject {
+        id: stable_project_id("local_workspace", &final_path),
+        name: final_name,
+        kind: "local_workspace".to_string(),
+        path: final_path,
+        source: source.to_string(),
+    };
+    store.projects.push(project.clone());
+    if request.select.unwrap_or(false) {
+        store.active_project_id = Some(project.id.clone());
+    }
+    save_projects_store(&workspace, &store)?;
+    Ok(json!({
+        "project": project,
+        "created": created,
+        "reused": reused,
+        "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
+    }))
+}
+
+async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: SelectProjectArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid select_project arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let workspace = workspace_root(&scope.state, &scope.agent);
+    let _guard = projects_lock().lock().await;
+    let mut store = load_projects_store(&workspace)?;
+    let matches_request = |p: &RegisteredProject| {
+        if let Some(id) = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.id == id;
+        }
+        if let Some(name) = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return p.name.eq_ignore_ascii_case(name);
+        }
+        if let Some(path) = request
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let canon = canonical_path_string(std::path::Path::new(path));
+            return paths_equal(&p.path, &canon);
+        }
+        false
+    };
+    let project = if let Some(existing) = store.projects.iter().find(|p| matches_request(p)) {
+        existing.clone()
+    } else {
+        let discovered = collect_session_meta_projects(&scope.state, &store.projects).await;
+        let Some(found) = discovered.into_iter().find(|p| matches_request(p)) else {
+            return Err(invalid(
+                "Project not found; provide a valid id, name, or path",
+            ));
+        };
+        store.projects.push(found.clone());
+        found
+    };
+    let path = std::path::Path::new(&project.path);
+    let canonical = resolve_canonical_path(path)?;
+    if !canonical.is_dir() || !paths_equal(&project.path, &canonical.to_string_lossy()) {
+        return Err(invalid(
+            "Project location is missing or changed. Reattach the intended folder.",
+        ));
+    }
+    if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
+        && !is_path_within(&canonical, &resolve_canonical_path(&workspace)?)
+    {
+        return Err(invalid(
+            "Selected project is outside this account's workspace",
+        ));
+    }
+    store.active_project_id = Some(project.id.clone());
+    save_projects_store(&workspace, &store)?;
+    let persisted = load_projects_store(&workspace)?;
+    let verified = persisted.active_project_id.as_deref() == Some(project.id.as_str())
+        && std::path::Path::new(&project.path).is_dir();
+    Ok(json!({
+        "project": project,
+        "verified": verified,
+        "activeProjectId": persisted.active_project_id,
+        "activeProjectPath": project.path,
+        "sessionId": scope.session_id,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1629,6 +2401,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "can_read_external_sessions": can_read_external_sessions
         },
         "domains": {
+            "projects": {
+                "read": session_active,
+                "write": session_active,
+                "state": base_state,
+                "scope": "agent",
+                "freshness": freshness_label
+            },
             "schedules": {
                 "read": session_active,
                 "write": session_active,
@@ -1752,6 +2531,7 @@ async fn rpc(
                     context_tool(&scope, name, args).await
                 }
                 "get_workspace_environment" => get_workspace_environment_tool(&scope, args).await,
+                "list_plugins" => list_plugins_tool(&scope, args).await,
                 "list_hotspots" => list_hotspots_tool(&scope, args).await,
                 "list_external_providers" => list_external_providers_tool(&scope, args).await,
                 "list_external_sessions" => list_external_sessions_tool(&scope, args).await,
@@ -1761,6 +2541,9 @@ async fn rpc(
                 "list_command_receipts" => list_command_receipts_tool(&scope, args).await,
                 "read_command_output" => read_command_output_tool(&scope, args).await,
                 "get_effective_capabilities" => get_effective_capabilities_tool(&scope, args).await,
+                "list_projects" => list_projects_tool(&scope, args).await,
+                "create_project" => create_project_tool(&scope, args).await,
+                "select_project" => select_project_tool(&scope, args).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -2157,6 +2940,7 @@ mod tests {
                 "search_conversations",
                 "read_conversation",
                 "get_workspace_environment",
+                "list_plugins",
                 "list_hotspots",
                 "create_thread",
                 "control_desktop_ui",
@@ -2166,6 +2950,9 @@ mod tests {
                 "list_command_receipts",
                 "read_command_output",
                 "get_effective_capabilities",
+                "list_projects",
+                "create_project",
+                "select_project",
             ]
         );
 
@@ -2238,6 +3025,27 @@ mod tests {
         assert!(err);
         let (err, text) = call(7, "list_schedules", json!({})).await;
         assert!(!err && text.contains(&sched_id));
+        let (err, _) = call(70, "list_plugins", json!({"agentId": "other"})).await;
+        assert!(err, "list_plugins must reject caller-supplied agentId");
+        let (err, text) = call(71, "list_plugins", json!({})).await;
+        assert!(!err, "list_plugins should succeed: {text}");
+        let plugins_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(plugins_payload["readOnly"], true);
+        assert_eq!(plugins_payload["agentId"], "buddy");
+        let (err, text) = call(72, "list_plugins", json!({"host": "maya"})).await;
+        assert!(!err, "list_plugins host query should succeed: {text}");
+        let host_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(host_payload["host"], "maya");
+        assert_eq!(host_payload["hostOffline"], true);
+        let (err, text) = call(
+            73,
+            "list_plugins",
+            json!({"project": "nonexistent", "includeDisabled": false}),
+        )
+        .await;
+        assert!(!err, "list_plugins project filter should succeed: {text}");
+        let filtered_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(filtered_payload["summary"]["total"], 0);
         let (err, _) = call(8, "delete_schedule", json!({"id": sched_id})).await;
         assert!(!err);
         assert!(load_schedules(&workspace_root(&state, "buddy")).is_empty());
@@ -2932,6 +3740,354 @@ mod tests {
         assert_eq!(refreshed["versions"]["protocol_version"], "2025-11-25");
         assert_eq!(refreshed["versions"]["version_match"], "matched");
         assert_eq!(refreshed["freshness"]["refreshed"], true);
+    }
+
+    #[tokio::test]
+    async fn project_create_attach_collision_retry_and_select_round_trip() {
+        use crate::context_recall::tests::state;
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = state().await;
+        root.accounts = Arc::new(accounts::AccountRegistry::new(
+            Some(dir.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        root.accounts
+            .create_account("work", None, Default::default(), false)
+            .unwrap();
+        let isolated = root.for_account_id("work").await.unwrap();
+        let scope = Scope {
+            state: isolated,
+            agent: "buddy".into(),
+            run: "run_proj_1".into(),
+            lease_generation: 1,
+            session_id: Some("sess-proj".into()),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // Create a local project under the authorized default root and select it.
+        let created_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "select": true }
+            }),
+        )
+        .await;
+        assert_eq!(created_resp["isError"], false, "{}", created_resp);
+        let created: Value =
+            serde_json::from_str(created_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(created["created"], true);
+        assert_eq!(created["selected"], true);
+        let project_id = created["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["project"]["kind"], "local_workspace");
+
+        // Retrying the same name/path must be idempotent and not duplicate it.
+        let retry_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting" }
+            }),
+        )
+        .await;
+        assert_eq!(retry_resp["isError"], false);
+        let retry: Value =
+            serde_json::from_str(retry_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(retry["created"], false);
+        assert_eq!(retry["reused"], true);
+        assert_eq!(retry["project"]["id"], project_id);
+
+        // Attaching an existing folder with the same name triggers an explicit collision error by default.
+        let outside =
+            create_project_tool(&scope, json!({"name":"Unsafe", "path":dir.path()})).await;
+        assert!(outside.is_err());
+        let external_dir = workspace_root(&scope.state, &scope.agent).join("existing-lighting");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::write(external_dir.join("keep.txt"), "do-not-overwrite").unwrap();
+        let collision_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "path": external_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(collision_resp["isError"], true);
+
+        // Suffix collision mode attaches cleanly without overwriting existing files.
+        let attach_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "path": external_dir.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(attach_resp["isError"], false);
+        let attached: Value =
+            serde_json::from_str(attach_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(attached["project"]["name"], "Lighting-2");
+        assert_eq!(
+            std::fs::read_to_string(external_dir.join("keep.txt")).unwrap(),
+            "do-not-overwrite"
+        );
+
+        // Select the attached project and verify from get_workspace_environment.
+        let select_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "select_project",
+                "arguments": { "id": attached["project"]["id"] }
+            }),
+        )
+        .await;
+        assert_eq!(select_resp["isError"], false);
+        let env_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_workspace_environment", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(env_resp["isError"], false);
+        let env: Value =
+            serde_json::from_str(env_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            env["cuemesh"]["activeProject"]["id"],
+            attached["project"]["id"]
+        );
+
+        // Invalid on_collision value must be rejected.
+        let bad_collision_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "BadMode", "on_collision": "overwrite" }
+            }),
+        )
+        .await;
+        assert_eq!(bad_collision_resp["isError"], true);
+
+        // Reuse collision mode returns the existing project without creating a new entry.
+        let reuse_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "path": external_dir.to_string_lossy(), "on_collision": "reuse" }
+            }),
+        )
+        .await;
+        assert_eq!(reuse_resp["isError"], false);
+        let reused: Value =
+            serde_json::from_str(reuse_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reused["reused"], true);
+        assert_eq!(reused["collision"], true);
+        assert_eq!(reused["project"]["id"], attached["project"]["id"]);
+
+        // Attaching the same path under a different name must not create a duplicate ID.
+        let dup_path_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lookdev", "path": external_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(dup_path_resp["isError"], true);
+
+        // Root authorization boundary rejects sibling prefix and '..' traversal.
+        let ws = workspace_root(&scope.state, &scope.agent);
+        let sibling = ws.with_file_name(format!(
+            "{}-evil",
+            ws.file_name().unwrap().to_string_lossy()
+        ));
+        let sibling_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Escape1", "root": sibling.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(sibling_resp["isError"], true);
+
+        let traversal = ws.join("..").join("other-agent").join("sub");
+        let traversal_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Escape2", "root": traversal.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(traversal_resp["isError"], true);
+
+        // list_projects supports kind filtering and reports active flag.
+        let list_all_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "list_projects", "arguments": { "kind": "all" } }),
+        )
+        .await;
+        assert_eq!(list_all_resp["isError"], false);
+        let list_all: Value =
+            serde_json::from_str(list_all_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_all["activeProjectId"], attached["project"]["id"]);
+        let tracker_list_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "list_projects", "arguments": { "kind": "tracker_project" } }),
+        )
+        .await;
+        assert_eq!(tracker_list_resp["isError"], false);
+        let tracker_list: Value =
+            serde_json::from_str(tracker_list_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tracker_list["projects"].as_array().unwrap().len(), 0);
+
+        // Select by name and by path, then verify from a different session_id.
+        let by_name_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "select_project", "arguments": { "name": "Lighting" } }),
+        )
+        .await;
+        assert_eq!(by_name_resp["isError"], false);
+        let other_scope = Scope {
+            state: scope.state.clone(),
+            agent: scope.agent.clone(),
+            run: "run_proj_2".into(),
+            lease_generation: 1,
+            session_id: Some("sess-proj-other".into()),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+        let env_other_resp = invoke(
+            &other_scope,
+            "tools/call",
+            json!({ "name": "get_workspace_environment", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(env_other_resp["isError"], false);
+        let env_other: Value =
+            serde_json::from_str(env_other_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(env_other["cuemesh"]["activeProject"]["id"], project_id);
+
+        let by_path_resp = invoke(
+            &other_scope,
+            "tools/call",
+            json!({ "name": "select_project", "arguments": { "path": external_dir.to_string_lossy() } }),
+        )
+        .await;
+        assert_eq!(by_path_resp["isError"], false);
+        let active_dir = active_project_dir_for_agent(&scope.state, &scope.agent).await;
+        assert_eq!(
+            active_dir.as_deref(),
+            attached["project"]["path"].as_str(),
+            "new conversations must inherit the selected project directory"
+        );
+
+        // Retrying suffix attach for the same path must reuse Lighting-2 instead of erroring or duplicating.
+        let attach_retry_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "path": external_dir.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(attach_retry_resp["isError"], false, "{}", attach_retry_resp);
+        let attach_retry: Value =
+            serde_json::from_str(attach_retry_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(attach_retry["reused"], true);
+        assert_eq!(attach_retry["created"], false);
+        assert_eq!(attach_retry["project"]["id"], attached["project"]["id"]);
+
+        // Retrying suffix create in another authorized root must reuse the first suffixed entry.
+        let alt_root = ws.join("alt-projects");
+        std::fs::create_dir_all(&alt_root).unwrap();
+        let suffix_create_1_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "root": alt_root.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            suffix_create_1_resp["isError"], false,
+            "{}",
+            suffix_create_1_resp
+        );
+        let suffix_create_1: Value =
+            serde_json::from_str(suffix_create_1_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(suffix_create_1["created"], true);
+        assert_eq!(suffix_create_1["project"]["name"], "Lighting-3");
+
+        let suffix_create_2_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_project",
+                "arguments": { "name": "Lighting", "root": alt_root.to_string_lossy(), "on_collision": "suffix" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            suffix_create_2_resp["isError"], false,
+            "{}",
+            suffix_create_2_resp
+        );
+        let suffix_create_2: Value =
+            serde_json::from_str(suffix_create_2_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(suffix_create_2["created"], false);
+        assert_eq!(suffix_create_2["reused"], true);
+        assert_eq!(
+            suffix_create_2["project"]["id"],
+            suffix_create_1["project"]["id"]
+        );
+
+        // Corrupted projects.json must error rather than being silently overwritten.
+        let store_file = projects_store_path(&ws);
+        std::fs::write(&store_file, "{not valid json").unwrap();
+        let corrupt_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "create_project", "arguments": { "name": "AfterCorrupt" } }),
+        )
+        .await;
+        assert_eq!(corrupt_resp["isError"], true);
+        assert_eq!(
+            std::fs::read_to_string(&store_file).unwrap(),
+            "{not valid json"
+        );
     }
 
     #[tokio::test]

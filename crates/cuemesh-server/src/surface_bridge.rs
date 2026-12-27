@@ -288,6 +288,11 @@ impl SurfaceBridgeRegistry {
     }
 
     #[cfg(test)]
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<SurfaceActionEvent> {
+        self.tx.subscribe()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn history_snapshot(&self) -> Vec<SurfaceActionEvent> {
         self.history.lock().await.1.clone()
     }
