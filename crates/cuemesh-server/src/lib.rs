@@ -32,7 +32,7 @@ mod integrations;
 mod issues;
 mod leader_recall;
 mod library;
-pub mod hotspot_read_state;
+mod hotspot_read_state;
 mod live_call;
 mod local_recall;
 mod manifest_changes;

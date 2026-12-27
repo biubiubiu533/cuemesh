@@ -1,115 +1,84 @@
-//! Bounded, account-scoped persistent read/unread state for CueMesh and
-//! DCC Buddy Desktop hotspots.
-//!
-//! Storage layout mirrors `user_schedules.rs`:
-//! `<personal_root>/hotspot_read_state/<sanitized_account_id>.json`.
-//!
-//! Design invariants:
-//! - Read queries (`load_read_states`) are strictly read-only: missing files
-//!   return an empty map without creating directories or files.
-//! - Missing state (`None`) is preserved as unknown so legacy clients that do
-//!   not report `read` are never misreported as `0` unread or all-unread.
-//! - Entries store explicit `read: bool` so both "marked read" and "explicitly
-//!   restored to unread" survive refresh, repeated sync, and restart.
-//! - Total entries per account are bounded to `MAX_TRACKED_HOTSPOTS` (oldest
-//!   `updated_at` evicted first).
-
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-
-use super::personal::workspace::personal_base_dir;
+//! Account-private Desktop reading state. Calls are serialized with snapshot
+//! updates by the surface registry. A successful read query never writes.
 use super::surface_bridge::SurfaceHotspotItem;
-use super::{now, AppState, ServerError};
+use super::{now, ServerError, Store};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-pub(crate) const MAX_TRACKED_HOTSPOTS: usize = 512;
-const SCHEMA_VERSION: u32 = 1;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct HotspotReadEntry {
-    pub read: bool,
-    pub updated_at: String,
-}
+pub(crate) const KEY: &str = "hotspot.read.desktop.v1";
+const MAX_TRACKED_HOTSPOTS: usize = 512;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct HotspotReadStateFile {
-    version: u32,
-    entries: BTreeMap<String, HotspotReadEntry>,
+struct HotspotReadEntry {
+    read: bool,
+    updated_at: String,
+    pending: bool,
 }
 
-impl Default for HotspotReadStateFile {
-    fn default() -> Self {
-        Self {
-            version: SCHEMA_VERSION,
-            entries: BTreeMap::new(),
+type Entries = BTreeMap<String, HotspotReadEntry>;
+
+async fn load(store: &dyn Store) -> Result<(i64, Entries), ServerError> {
+    let (revision, value) = store.settings(KEY).await?;
+    Ok((revision, serde_json::from_value(value)?))
+}
+
+pub(crate) async fn mark(store: &dyn Store, id: &str, read: bool) -> Result<(), ServerError> {
+    let (revision, mut entries) = load(store).await?;
+    entries.insert(
+        id.to_owned(),
+        HotspotReadEntry {
+            read,
+            pending: true,
+            updated_at: now(),
+        },
+    );
+    trim_to_cap(&mut entries, Some(id));
+    store
+        .replace_settings(KEY, revision, serde_json::to_value(entries)?)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn reconcile(
+    store: &dyn Store,
+    items: &mut [SurfaceHotspotItem],
+) -> Result<(), ServerError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let (revision, mut entries) = load(store).await?;
+    let mut dirty = false;
+    for item in items {
+        if item.id.is_empty() {
+            continue;
+        }
+        let previous = entries.get(&item.id);
+        match (previous, item.read) {
+            (Some(saved), None) => item.read = Some(saved.read),
+            (Some(saved), Some(incoming)) if saved.pending && saved.read != incoming => {
+                // A duplicate pre-action snapshot is not an acknowledgement.
+                item.read = Some(saved.read);
+            }
+            (Some(saved), Some(incoming)) if !saved.pending && saved.read == incoming => {}
+            (_, Some(read)) => {
+                entries.insert(
+                    item.id.clone(),
+                    HotspotReadEntry {
+                        read,
+                        updated_at: now(),
+                        pending: false,
+                    },
+                );
+                dirty = true;
+            }
+            (None, None) => {}
         }
     }
-}
-
-fn sanitize_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "default".to_string()
-    } else {
-        cleaned
-    }
-}
-
-pub(crate) fn state_file_path(state: &AppState) -> PathBuf {
-    let base = personal_base_dir(state);
-    let root = base
-        .parent()
-        .map(|p| p.join("hotspot_read_state"))
-        .unwrap_or_else(|| base.join("hotspot_read_state"));
-    root.join(format!("{}.json", sanitize_id(&state.account_id)))
-}
-
-fn load_from_path(path: &Path) -> BTreeMap<String, HotspotReadEntry> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return BTreeMap::new(),
-        Err(_) => return BTreeMap::new(),
-    };
-    serde_json::from_str::<HotspotReadStateFile>(&raw)
-        .map(|file| file.entries)
-        .unwrap_or_default()
-}
-
-fn save_to_path(
-    path: &Path,
-    entries: &BTreeMap<String, HotspotReadEntry>,
-) -> Result<(), ServerError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| ServerError::Unavailable(format!("create hotspot_read_state dir: {e}")))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let payload = HotspotReadStateFile {
-        version: SCHEMA_VERSION,
-        entries: entries.clone(),
-    };
-    let data = serde_json::to_vec_pretty(&payload)?;
-    fs::write(&tmp, data)
-        .map_err(|e| ServerError::Unavailable(format!("write hotspot_read_state tmp: {e}")))?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ServerError::Unavailable(format!(
-            "rename hotspot_read_state file: {err}"
-        )));
+    if dirty {
+        trim_to_cap(&mut entries, None);
+        store
+            .replace_settings(KEY, revision, serde_json::to_value(entries)?)
+            .await?;
     }
     Ok(())
 }
@@ -130,86 +99,6 @@ fn trim_to_cap(entries: &mut BTreeMap<String, HotspotReadEntry>, protected_id: O
     }
 }
 
-/// Strictly read-only load of the current account's persisted hotspot read states.
-pub(crate) fn load_read_states(state: &AppState) -> BTreeMap<String, HotspotReadEntry> {
-    let path = state_file_path(state);
-    load_from_path(&path)
-}
-
-/// Idempotently persist an explicit read/unread state for a single hotspot ID.
-pub(crate) async fn set_read_state(
-    state: &AppState,
-    id: &str,
-    read: bool,
-) -> Result<(), ServerError> {
-    let target = id.trim();
-    if target.is_empty() {
-        return Err(ServerError::InvalidRequest(
-            "set_hotspot_read requires a valid `id`".into(),
-        ));
-    }
-    let _guard = state.surface_bridge.read_state_lock.lock().await;
-    let path = state_file_path(state);
-    let mut entries = load_from_path(&path);
-    if entries.get(target).is_some_and(|e| e.read == read) {
-        return Ok(());
-    }
-    entries.insert(
-        target.to_owned(),
-        HotspotReadEntry {
-            read,
-            updated_at: now(),
-        },
-    );
-    trim_to_cap(&mut entries, Some(target));
-    save_to_path(&path, &entries)
-}
-
-/// Reconcile an incoming desktop snapshot with persisted account read states.
-/// - Items with explicit `read: Some(v)` persist their value when it differs.
-/// - Items with `read: None` inherit the persisted value if one exists, and
-///   otherwise remain `None` (unknown).
-pub(crate) async fn sync_read_states_from_snapshot(
-    state: &AppState,
-    hotspots: &mut [SurfaceHotspotItem],
-) -> Result<(), ServerError> {
-    let _guard = state.surface_bridge.read_state_lock.lock().await;
-    let path = state_file_path(state);
-    let mut entries = load_from_path(&path);
-    let mut dirty = false;
-    let ts = now();
-    for item in hotspots.iter_mut() {
-        let id = item.id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        match item.read {
-            Some(val) => {
-                if !entries.get(id).is_some_and(|e| e.read == val) {
-                    entries.insert(
-                        id.to_owned(),
-                        HotspotReadEntry {
-                            read: val,
-                            updated_at: ts.clone(),
-                        },
-                    );
-                    dirty = true;
-                }
-            }
-            None => {
-                if let Some(saved) = entries.get(id) {
-                    item.read = Some(saved.read);
-                }
-            }
-        }
-    }
-    if dirty {
-        trim_to_cap(&mut entries, None);
-        save_to_path(&path, &entries)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +111,7 @@ mod tests {
                 format!("item-{idx:04}"),
                 HotspotReadEntry {
                     read: idx % 2 == 0,
+                    pending: false,
                     updated_at: format!("2026-12-28T00:{:02}:{:02}Z", idx / 60, idx % 60),
                 },
             );
@@ -233,14 +123,5 @@ mod tests {
         assert!(entries.contains_key("item-0000"));
         assert!(entries.contains_key(&newest));
         assert!(!entries.contains_key("item-0001"));
-    }
-
-    #[test]
-    fn load_from_missing_path_does_not_create_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("hotspot_read_state").join("acct.json");
-        let entries = load_from_path(&path);
-        assert!(entries.is_empty());
-        assert!(!path.exists());
     }
 }

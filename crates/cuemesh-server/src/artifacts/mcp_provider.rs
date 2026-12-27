@@ -2087,15 +2087,16 @@ async fn call_super_surface(
                 .unwrap_or(15)
                 .clamp(1, 60) as usize;
             let sort = args.get("sort").and_then(Value::as_str);
-            let unread_only = args
-                .get("unread_only")
-                .or_else(|| args.get("unreadOnly"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            Ok(
-                surface_bridge::query_hotspots_core(state, query, topic, limit, sort, unread_only)
-                    .await,
-            )
+            let unread_only = match args.get("unread_only") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => {
+                    return Err(ServerError::InvalidRequest(
+                        "unread_only must be boolean".into(),
+                    ))
+                }
+            };
+            surface_bridge::query_hotspots_core(state, query, topic, limit, sort, unread_only).await
         }
         "dispatch" => {
             let ui_action = args
@@ -2114,7 +2115,7 @@ async fn call_super_surface(
                 .filter(|s| !s.is_empty());
             let (ev, delivered) = state
                 .surface_bridge
-                .dispatch_with_state(state, ui_action, params, caller, None, None)
+                .dispatch(ui_action, params, caller, None, None)
                 .await?;
             record_mcp_audit(
                 state,
@@ -2744,7 +2745,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "cuemesh_surface",
-            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed, set_hotspot_like).",
+            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed, set_hotspot_like, set_hotspot_read).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2755,11 +2756,12 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     },
                     "query": { "type": "string", "description": "Keyword filter for action='hotspots'." },
                     "topic": { "type": "string", "description": "Topic filter for action='hotspots'." },
+                    "unread_only": {"type":"boolean", "description":"Return confirmed unread items. unreadCount is computed before limit, or null if unknown."},
                     "sort": { "type": "string", "enum": ["latest", "liked_first"], "default": "latest" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
                     "ui_action": {
                         "type": "string",
-                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"],
+                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like", "set_hotspot_read"],
                         "description": "Allowlisted Desktop UI command for action='dispatch'."
                     },
                     "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report or {session_id, label, model, pane} for open_session_tab)." }
