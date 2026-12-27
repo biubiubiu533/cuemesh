@@ -120,6 +120,18 @@ identities. Read-only describes the requests. The mapped account retains
 its normal permissions. This exercised the real Blender runtime without a
 panel, rendering or Desktop UI automation.
 
+An additional Mem0 run used the already verified
+P:/codex/cuemesh-1227/e5-isolated lab. The test copied no model assets and
+did not alter that directory. A disposable Mem0 worker launched the lab's
+venv/Scripts/python.exe and tools/context_recall/embed.py --stdio
+against the lab's read-only model directory. A small in-process Mem0
+embedder adapter forwarded only query and passage JSONL requests to
+that worker. The Desktop save, Blender read-back and delete flow passed with
+real multilingual-e5-small CPU vectors. The run observed 13 query and 2
+passage vectors. Its provider and vector data stayed in the test's private
+directory. The normal Mem0 test keeps its deterministic loopback embedder
+and remains the default CI fixture, so it needs no model or shared cache.
+
 With the local provider dependencies from the reproduction steps below,
 set `$desktopCheckout` to an unmodified Desktop checkout with its dependencies
 installed. Omit either provider argument to run only the other one. Omit
@@ -131,6 +143,11 @@ vx python -IB -X utf8 tests/e2e/desktop-memory.py --binary $binary `
   --mem0-python $mem0Python --memorycore $memoryCoreDirectory `
   --blender 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe'
 ```
+
+To add the already verified offline E5 run, append
+--mem0-e5 P:/codex/cuemesh-1227/e5-isolated. The harness requires
+--mem0-python as well. It reads the existing model and venv and never
+writes to that directory.
 
 ## Plugin hosts
 

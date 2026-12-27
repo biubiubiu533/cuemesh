@@ -102,6 +102,7 @@ class DesktopMemory(unittest.TestCase):
         self.exercise("tencentdb", Path(sys.executable))
 
     def exercise(self, provider, python):
+        self.e5 = provider == "mem0" and options.mem0_e5 is not None
         folder = tempfile.TemporaryDirectory(prefix="desktop contract ")
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
@@ -209,6 +210,11 @@ class DesktopMemory(unittest.TestCase):
         self.assertEqual(self.mcp(op="search", **SEARCH)["hits"][0]["source"], source)
         second = self.desktop({"action": "remember", "content": "Keep blue fill lights"})[0]["source"]
         self.assertNotEqual(second, source)
+        if self.e5:
+            # Neither fact contains either query word. Verify the real E5
+            # embedder participates in provider ranking.
+            ranked = self.records(op="search", query="patio illumination", limit=1)
+            self.assertEqual(ranked["hits"][0]["source"], source)
         self.assertEqual(self.desktop(SEARCH, token=self.tokens["other"])[0]["results"], [])
         forget = {"action": "forget", "content": source}
         before = calls()
@@ -276,11 +282,14 @@ class DesktopMemory(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blender", type=Path, help="optional Blender binary for isolated background SDK reads")
+    parser.add_argument("--mem0-e5", type=Path, help="optional offline E5 lab with venv/ and model/")
     for name in ("binary", "desktop", "node", "memorycore", "mem0-python"):
         parser.add_argument("--" + name, type=Path, required=name in ("binary", "desktop", "node"))
     options, tests = parser.parse_known_args()
     if not options.mem0_python and not options.memorycore:
         parser.error("provide at least one local provider")
+    if options.mem0_e5 and not options.mem0_python:
+        parser.error("--mem0-e5 requires --mem0-python")
     for name, path in vars(options).items():
         if path:
             setattr(options, name, path.absolute())

@@ -59,6 +59,9 @@ def provider_process(root, provider, python, secret, options):
     data.mkdir()
     env = isolated_env(data)
     env.update(PATH=str(python.parent), CUEMESH_MEMORY_TOKEN=secret)
+    e5 = provider == "mem0" and getattr(options, "mem0_e5", None)
+    if e5:
+        env["TEST_MEM0_E5"] = str(e5)
     with ExitStack() as stack:
         if provider == "tencentdb":
             port, key = stack.enter_context(memorycore(data, options.node, options.memorycore))
@@ -83,9 +86,13 @@ def provider_process(root, provider, python, secret, options):
             code = proc.wait(timeout=30)
         if code:
             raise RuntimeError("provider worker failed its offline checks")
+        if e5:
+            print("Mem0 offline E5 CPU", (data / "e5-counts.json").read_text(encoding="utf-8").strip(), flush=True)
 
 
-def worker(provider):
+def worker(provider, embedder=None):
+    if provider == "mem0" and os.environ.get("TEST_MEM0_E5") and embedder is None:
+        raise RuntimeError("E5 environment is present but encoder was not passed")
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/memory"))
     from test_offline_sdk import adapter, Embeddings, guard_network, serve
     denied = guard_network()
@@ -119,7 +126,7 @@ def worker(provider):
             endpoint = f"http://{HOST}:{model.server_port}/v1"
             os.environ.update(OPENAI_BASE_URL=endpoint, MEMORY_EMBEDDER_BASE_URL=endpoint,
                               MEMORY_LLM_BASE_URL=endpoint)
-            sdk = stack.enter_context(adapter(provider))
+            sdk = stack.enter_context(adapter(provider, embedder=embedder))
         db = stack.enter_context(closing(sqlite3.connect("receipts.sqlite", check_same_thread=False)))
         server = stack.enter_context(HTTPServer((HOST, 0), ObservedHandler))
         server.auth = "Bearer " + os.environ["CUEMESH_MEMORY_TOKEN"]
@@ -128,9 +135,16 @@ def worker(provider):
         Path("port.tmp").write_text(str(server.server_port))
         Path("port.tmp").replace("port")
         sys.stdin.buffer.read(1)
-    if denied or (provider != "tencentdb" and (model.unexpected or not model.embedded)):
+    if denied or (provider != "tencentdb" and embedder is None
+                  and (model.unexpected or not model.embedded)):
         raise RuntimeError("unexpected SDK traffic or missing fixture embeddings")
 
 
 if __name__ == "__main__":
-    worker(sys.argv[1])
+    if sys.argv[1] == "mem0" and "TEST_MEM0_E5" in os.environ:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from mem0_e5 import encoder
+        with encoder(Path(os.environ["TEST_MEM0_E5"])) as e5:
+            worker("mem0", e5)
+    else:
+        worker(sys.argv[1])
