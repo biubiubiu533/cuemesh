@@ -33,10 +33,6 @@ check-crate-boundaries:
     vx python -m unittest tests.test_crate_boundaries -v
     vx python scripts/check_crate_boundaries.py
 
-check-server-layers:
-    vx python -m unittest tests.test_server_layers -v
-    vx python scripts/check_server_layers.py
-
 check-rust-targets:
     vx cargo check --locked --workspace --all-targets
 

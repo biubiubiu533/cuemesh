@@ -1,10 +1,5 @@
 # Runtime adapter boundaries
 
-The [server scheduling boundaries](adr/0010-server-scheduling-layers.md)
-cover task admission, runtime execution, node calls and channel replies.
-Register new modules in the [layer inventory](../scripts/server_layers.toml)
-and wire new protocols in the host.
-
 ## Service ingress
 
 See [Run admission and resource access](deployment-contract.md) for
