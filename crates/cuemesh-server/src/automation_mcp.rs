@@ -881,31 +881,42 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
 
     // Deduplicate repeated voice requests for an identical active empty thread.
     let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
-    for (existing_id, meta) in &meta_map {
-        if meta.get("deleted").and_then(Value::as_bool).unwrap_or(false)
-            || meta.get("archived").and_then(Value::as_bool).unwrap_or(false)
-        {
-            continue;
-        }
-        let meta_title = meta.get("title").and_then(Value::as_str).map(str::trim);
-        let meta_project = meta
-            .get("projectDir")
-            .or_else(|| meta.get("project_dir"))
-            .and_then(Value::as_str)
-            .map(str::trim);
-        if meta_title == Some(title) && meta_project == project_dir.as_deref() {
-            if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
-                if existing.agent_id == agent_id && existing.message_count == 0 {
-                    return Ok(json!({
-                        "ok": true,
-                        "sessionId": existing.id,
-                        "agentId": existing.agent_id,
-                        "title": title,
-                        "projectDir": project_dir,
-                        "gitBranch": git_branch,
-                        "dispatched": false,
-                        "deduplicated": true,
-                    }));
+    if let Some(entries) = meta_map.as_object() {
+        for (existing_id, meta) in entries {
+            if meta.get("deleted").and_then(Value::as_bool).unwrap_or(false)
+                || meta.get("archived").and_then(Value::as_bool).unwrap_or(false)
+            {
+                continue;
+            }
+            let meta_title = meta.get("title").and_then(Value::as_str).map(str::trim);
+            let meta_project = meta
+                .get("projectDir")
+                .or_else(|| meta.get("project_dir"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if meta_title == Some(title) && meta_project == project_dir.as_deref() {
+                if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
+                    if existing.agent_id == agent_id {
+                        let is_empty = scope
+                            .state
+                            .store
+                            .list_messages(existing_id)
+                            .await
+                            .map(|msgs| msgs.is_empty())
+                            .unwrap_or(false);
+                        if is_empty {
+                            return Ok(json!({
+                                "ok": true,
+                                "sessionId": existing.id,
+                                "agentId": existing.agent_id,
+                                "title": title,
+                                "projectDir": project_dir,
+                                "gitBranch": git_branch,
+                                "dispatched": false,
+                                "deduplicated": true,
+                            }));
+                        }
+                    }
                 }
             }
         }
