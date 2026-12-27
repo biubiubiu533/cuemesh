@@ -1736,6 +1736,27 @@ mod tests {
         assert!(err);
         let (err, text) = call(7, "list_schedules", json!({})).await;
         assert!(!err && text.contains(&sched_id));
+        let (err, _) = call(70, "list_plugins", json!({"agentId": "other"})).await;
+        assert!(err, "list_plugins must reject caller-supplied agentId");
+        let (err, text) = call(71, "list_plugins", json!({})).await;
+        assert!(!err, "list_plugins should succeed: {text}");
+        let plugins_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(plugins_payload["readOnly"], true);
+        assert_eq!(plugins_payload["agentId"], "buddy");
+        let (err, text) = call(72, "list_plugins", json!({"host": "maya"})).await;
+        assert!(!err, "list_plugins host query should succeed: {text}");
+        let host_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(host_payload["host"], "maya");
+        assert_eq!(host_payload["hostOffline"], true);
+        let (err, text) = call(
+            73,
+            "list_plugins",
+            json!({"project": "nonexistent", "includeDisabled": false}),
+        )
+        .await;
+        assert!(!err, "list_plugins project filter should succeed: {text}");
+        let filtered_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(filtered_payload["summary"]["total"], 0);
         let (err, _) = call(8, "delete_schedule", json!({"id": sched_id})).await;
         assert!(!err);
         assert!(load_schedules(&workspace_root(&state, "buddy")).is_empty());
