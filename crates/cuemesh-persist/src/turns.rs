@@ -10,6 +10,10 @@ const BLOCKED_BY_PREDECESSOR: &str =
     "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
 
 pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
+    // A caller-controlled source label must never confer coding-run privileges.
+    if task.source == coding_thread::SOURCE {
+        coding_thread::verify_receipt(connection, task)?;
+    }
     // Admission and the fence are serialized by the caller's write transaction. Existing
     // idempotency keys are resolved before this point, so the original receipt stays readable.
     if let Some(session) = &task.session_id {
@@ -983,6 +987,9 @@ fn update_finished(
             &task.updated_at,
         )?;
         work::finish_run(connection, task)?;
+        if task.source == coding_thread::SOURCE {
+            coding_thread::report(connection, task, output.map(|message| message.id.as_str()))?;
+        }
         crate::feed::project_terminal(connection, task)?;
         crate::sync::capture_run(connection, &task.id)?;
     }

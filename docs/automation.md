@@ -28,6 +28,9 @@ For interactive turns, [connect and verify a collaboration project](collaboratio
 in Multica, GitHub or ShotGrid (Flow Production Tracking) through the same
 automation endpoint.
 
+For a one-off coding task that runs alongside the current conversation,
+see [Start a separate coding thread](coding-threads.md).
+
 ## A five-minute check, end to end
 
 1. Create (or reuse) a bot whose workflow runs the check with

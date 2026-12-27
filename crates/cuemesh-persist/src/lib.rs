@@ -1,5 +1,6 @@
 pub mod backup;
 mod bots;
+pub mod coding_thread;
 pub mod context_index;
 pub mod history_embeddings;
 pub mod live;
@@ -248,6 +249,11 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         enabled: bool,
     ) -> Result<(), PersistError>;
     async fn upsert_session(&self, session: &SessionRecord) -> Result<(), PersistError>;
+    /// Atomically publish a separate coding thread, its first run and the originating receipt.
+    async fn admit_coding_run(
+        &self,
+        request: &coding_thread::Admission,
+    ) -> Result<TaskRecord, PersistError>;
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError>;
     async fn session_titles(&self) -> Result<BTreeMap<String, String>, PersistError>;
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError>;
@@ -1169,6 +1175,13 @@ impl Store for RelationalStore {
         sync::capture_session(&transaction, &session.id)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    async fn admit_coding_run(
+        &self,
+        request: &coding_thread::Admission,
+    ) -> Result<TaskRecord, PersistError> {
+        coding_thread::admit(&*self.connection()?, request)
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError> {

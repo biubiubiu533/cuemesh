@@ -1013,6 +1013,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let prepared = async {
         let directory = custom_agents::for_agent(state, &task.agent_id).await?;
         let agent = directory.agent(&task.agent_id)?;
+        if task.source == cuemesh_persist::coding_thread::SOURCE {
+            coding_run::check(state, &task, agent).await?;
+        }
         match agent
             .entrypoints
             .get("acp")
@@ -1150,7 +1153,12 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         super::superagent::on_task_finished(state, &task).await;
     }
     // A report is a leaf even if the model echoes a delegation plan.
-    if completed && task.source != handoff::WAKE_SOURCE {
+    if completed
+        && !matches!(
+            task.source.as_str(),
+            handoff::WAKE_SOURCE | cuemesh_persist::coding_thread::SOURCE
+        )
+    {
         subagents::on_task_completed(state, &task, output.as_ref()).await;
     }
     if usage.is_some() && !completed {

@@ -604,6 +604,14 @@ impl Store for PostgresStore {
         dispatch!(self, Store::upsert_session, &session)
     }
 
+    async fn admit_coding_run(
+        &self,
+        request: &super::coding_thread::Admission,
+    ) -> Result<TaskRecord, PersistError> {
+        let request = request.clone();
+        dispatch!(self, Store::admit_coding_run, &request)
+    }
+
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError> {
         dispatch!(self, Store::list_sessions)
     }

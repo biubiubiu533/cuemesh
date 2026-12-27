@@ -16,6 +16,7 @@ use crate::personal::workspace::{
 use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) mod coding_thread;
 mod tracker_connections;
 
 /// Most schedules one agent may hold, so a looping turn cannot grow without bound.
@@ -171,6 +172,7 @@ pub(super) fn append_instructions(
          the workspace and project before saving and report a connection to DCC Buddy as \
          verified only after a fresh verified receipt."
     );
+    let note = format!("{note}\n{}", coding_thread::GUIDANCE);
     match existing.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => format!("{text}\n\n{note}"),
         None => note,
@@ -194,7 +196,7 @@ impl Connection {
         task: &TaskRecord,
         entrypoint: &cuemesh_manifest::Entrypoint,
     ) -> Result<Option<Self>, ServerError> {
-        if !enabled(entrypoint) {
+        if !enabled(entrypoint) || task.source == cuemesh_persist::coding_thread::SOURCE {
             return Ok(None);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1516,6 +1518,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool, can_connect: bool) 
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
         }));
+        list.extend(coding_thread::tools());
     }
     catalog
 }
@@ -2428,6 +2431,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "can_read_external_sessions": can_read_external_sessions
         },
         "domains": {
+            "coding_threads": {
+                "read": session_active && scope.session_id.is_some(),
+                "write": session_active && scope.session_id.is_some(),
+                "scope": "origin_session",
+                "state": base_state,
+                "freshness": freshness_label
+            },
             "projects": {
                 "read": session_active,
                 "write": session_active,
@@ -2573,6 +2583,9 @@ async fn rpc(
                 "list_projects" => list_projects_tool(&scope, args).await,
                 "create_project" => create_project_tool(&scope, args).await,
                 "select_project" => select_project_tool(&scope, args).await,
+                "start_coding_thread" => coding_thread::start(&scope, args).await,
+                "get_coding_run" => coding_thread::track(&scope, args, false).await,
+                "cancel_coding_run" => coding_thread::track(&scope, args, true).await,
                 name if tracker_connections::handles(name) => {
                     let result = tracker_connections::call(&scope, name, args).await;
                     return Json(json!({"jsonrpc":"2.0", "id":id, "result":result}))
@@ -2987,6 +3000,9 @@ mod tests {
                 "list_projects",
                 "create_project",
                 "select_project",
+                "start_coding_thread",
+                "get_coding_run",
+                "cancel_coding_run",
             ]
         );
 

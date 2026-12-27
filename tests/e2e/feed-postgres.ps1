@@ -1,5 +1,5 @@
 # Requires PowerShell 7, cargo and PostgreSQL 16+ binaries (no running service needed).
-# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
+# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
 # Run as a normal user on platforms where initdb refuses to run as root.
 [CmdletBinding(DefaultParameterSetName='Full')]
 param(
@@ -7,6 +7,7 @@ param(
     [Parameter(ParameterSetName='Subscriptions')][switch]$SubscriptionsOnly,
     [Parameter(ParameterSetName='Sync')][switch]$SyncOnly,
     [Parameter(ParameterSetName='Evolution')][switch]$EvolutionOnly,
+    [Parameter(ParameterSetName='Coding')][switch]$CodingOnly,
     [switch]$UseVx,
     [string]$PgBin,
     [string]$Toolchain,
@@ -105,6 +106,11 @@ port = $port
     $started = $true
     $dsn = "postgresql://${role}:${secret}@127.0.0.1:${port}/postgres?sslmode=disable"
     Write-Host "Testing on $version, loopback only."
+    if ($CodingOnly) {
+        $test = 'automation_mcp::coding_thread::tests::postgres_coding_dispatch_and_delivery_are_durable_across_connections'
+        Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'
+        return
+    }
     if ($EvolutionOnly) {
         $test = 'context_recall::tests::evolution::independent_postgres_writers_cannot_commit_the_same_approval'
         Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'
