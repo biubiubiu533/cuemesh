@@ -1,6 +1,7 @@
 //! Explicit retained facts. Historical messages, SQL and workspace files are never
 //! provider input. Policy is read from the account's operator-owned directory.
 use crate::{personal::workspace::personal_base_dir, AppState, ServerError};
+use cuemesh_core::platform::{AuthMethod, Principal};
 use cuemesh_persist::NewMemory;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,6 +58,8 @@ struct Binding {
     capabilities: Vec<Op>,
     allow: Vec<Op>,
     allow_egress: bool,
+    #[serde(default)]
+    desktop_explicit_facts: bool,
 }
 
 pub(crate) struct ScopedMemory<'a> {
@@ -74,6 +77,37 @@ impl<'a> ScopedMemory<'a> {
 
     pub(crate) fn agent(state: &'a AppState, agent: &str) -> Self {
         Self::new(state, Namespace::Agent, agent)
+    }
+
+    /// The legacy personal endpoints retain their existing owner/mapping
+    /// middleware. Require the same account grant as records before egress.
+    /// Hold the chosen binding through dispatch so a policy reload cannot
+    /// turn an external request into a local write.
+    pub(crate) fn desktop_agent(
+        state: &'a AppState,
+        principal: Option<&Principal>,
+        headers: &http::HeaderMap,
+        agent: &str,
+        mutation: bool,
+    ) -> Result<Option<Self>> {
+        let provider = Self::agent(state, agent);
+        if !provider
+            .selected()?
+            .is_some_and(|b| b.desktop_explicit_facts)
+        {
+            return Ok(None);
+        }
+        let principal = principal.ok_or(ServerError::Unauthorized)?;
+        if state.account_id != crate::accounts::DEFAULT_ACCOUNT_ID
+            && !matches!(
+                principal.auth_method,
+                AuthMethod::OidcJwt | AuthMethod::ExternalGateway
+            )
+        {
+            return Err(ServerError::Forbidden);
+        }
+        authorize_agent(state, principal, headers, agent, mutation)?;
+        Ok(Some(provider))
     }
 
     fn new(state: &'a AppState, kind: Namespace, scope: &str) -> Self {
@@ -153,7 +187,7 @@ impl<'a> ScopedMemory<'a> {
 
     // Agent memory IDs are native positive row numbers locally. Bridge IDs
     // carry a prefix so a stale reference cannot select an unrelated local row.
-    async fn retain(&self, source: &str, text: &str) -> Result<String> {
+    pub(crate) async fn retain(&self, source: &str, text: &str) -> Result<String> {
         let target = self.authorize(Op::Write)?;
         if source.trim().is_empty()
             || source.len() > 256
@@ -306,16 +340,15 @@ pub(crate) enum Request {
     Forget { source: String },
 }
 
-pub(crate) async fn execute(
+fn authorize_agent(
     state: &AppState,
-    principal: Option<&cuemesh_core::platform::Principal>,
+    principal: &Principal,
     headers: &http::HeaderMap,
     agent: &str,
-    req: Request,
-) -> Result<Value> {
-    let principal = principal.ok_or(ServerError::Unauthorized)?;
+    mutation: bool,
+) -> Result<()> {
     crate::context_recall::Recall::http(state, Some(axum::Extension(principal.clone())), headers)?;
-    if matches!(req, Request::Write { .. } | Request::Forget { .. })
+    if mutation
         && !principal
             .scopes
             .iter()
@@ -326,6 +359,23 @@ pub(crate) async fn execute(
     if !crate::context_recall::valid_id(agent) {
         return Err(invalid());
     }
+    Ok(())
+}
+
+pub(crate) async fn execute(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &http::HeaderMap,
+    agent: &str,
+    req: Request,
+) -> Result<Value> {
+    authorize_agent(
+        state,
+        principal.ok_or(ServerError::Unauthorized)?,
+        headers,
+        agent,
+        matches!(req, Request::Write { .. } | Request::Forget { .. }),
+    )?;
     let provider = ScopedMemory::agent(state, agent);
     match req {
         Request::Write { source, text } => {

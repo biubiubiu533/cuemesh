@@ -50,6 +50,63 @@ Separate SDK restart tests in [test_offline_sdk.py](../examples/memory/test_offl
 found that both Mem0 and Hy-Memory retained the sample in native history
 after it disappeared from active reads and search. See [retention and setup](memory-providers.md).
 
+## Desktop client module
+
+A follow-up run on Windows x64 build 26100 used the changes on top of
+`c451f62` and the original DCC Buddy Desktop 0.1.15
+`src/api/cuemeshClient.ts` (SHA-256
+`3f1221ba3191de0fd992437971784cb70c6be43080743de65d368bc867e74d2c`).
+The [Node harness](../tests/e2e/fixtures/desktop_memory.mjs) used the
+Desktop checkout's esbuild 0.25.12 to bundle that entry into an isolated
+temporary directory. Node 22.22.3 invoked only the public constructor,
+`updatePersonalMemory` and `recallPersonalMemory`. It used the module's
+normal fetch transport without aliases, stubs or request interception.
+The CueMesh debug binary had SHA-256
+`2719c3334d40940796d590b6a07d9373fec84d18657a2262e3a5eb99a1d2c659`.
+
+The [test](../tests/e2e/desktop-memory.py) used the client's default
+`voxy-lead` agent and confirmed a different agent remained local.
+It started a local issuer, signed
+separate short-lived credentials for the Desktop module and an HTTP records
+client, and verified both mappings through `/api/v1/accounts/me`. Both were
+authorized for the same account, tenant and workspace. A third process used
+the isolated account's own static token with `cuemesh mcp`. No credential
+for a provider was placed in any client environment.
+
+| Provider | Verified end to end | Test boundary |
+| --- | --- | --- |
+| Mem0 OSS 2.2.1 | Passed with the SDK, Qdrant client 1.20.1 and the loopback bridge. | Synthetic embeddings, no hosted model. |
+| TencentDB Agent Memory | Passed with standalone MemoryCore 1.0.2-beta.1, SQLite FTS5 and v3 strict isolation. | No cloud backend, model extraction or external credentials. |
+
+On both providers, the module saved one text fact and returned its opaque
+source. Both independent clients found and read that source. Exact deletion
+from Desktop removed it from all three clients while a second fact survived.
+Deleting the second fact via MCP left all searches empty. A different
+account's delete returned 404. A keyword delete returned 400. Neither
+attempt reached the provider. Revoking the workstation mapping returned
+401 on its next save and search while the independent HTTP identity remained
+authorized. Egress denial returned 403 and a closed bridge port returned 503.
+The test compared the local memory file before and after remote changes.
+Topics, generated index links, browser events, feed saves, summaries and
+pre-existing notes produced no bridge writes.
+
+On the original binary, recall returned a local topic despite the requested
+opt-in. With the change, provider recall excluded the topic and returned
+an empty list before the first external save. Turning the flag off restored
+the local result. This verifies a client module running headlessly. It does
+not test the installed Desktop UI, Tauri native HTTP transport, a browser
+view, DCC panels, or the text of any confirmation shown to a user.
+
+With the local provider dependencies from the reproduction steps below,
+set `$desktopCheckout` to an unmodified Desktop checkout with its dependencies
+installed. Omit either provider argument to run only the other one.
+
+```powershell
+vx python -IB -X utf8 tests/e2e/desktop-memory.py --binary $binary `
+  --desktop $desktopCheckout --node $nodeExecutable `
+  --mem0-python $mem0Python --memorycore $memoryCoreDirectory
+```
+
 ## Plugin hosts
 
 [The plugin test](../tests/e2e/plugin-capability.py) starts an authenticated,

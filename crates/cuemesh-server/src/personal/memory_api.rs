@@ -1,15 +1,16 @@
 use super::types::default_personal_source;
 use super::workspace::*;
-use crate::{
-    custom_agents, redact_secrets, settings, settings::validate_profile, ServerError,
-};
+use crate::{custom_agents, redact_secrets, settings, settings::validate_profile, ServerError};
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
+
+pub(super) mod desktop;
 
 pub(crate) async fn memory_records(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
@@ -67,13 +68,9 @@ pub(crate) async fn put_personal_identity(
     // Resolve every profile input before mutating the workspace. If the
     // settings read or profile lookup fails, the operation stays retryable and
     // never reports `profile_synced: true` for a partially applied rename.
-    let (revision, current_settings) = state
-        .store
-        .settings(&format!("agent:{agent_id}"))
-        .await?;
+    let (revision, current_settings) = state.store.settings(&format!("agent:{agent_id}")).await?;
     let directory = custom_agents::for_agent(&state, &agent_id).await?;
-    let (_, manifest_view) =
-        settings::profile_in_directory(&state, &directory, &agent_id).await?;
+    let (_, manifest_view) = settings::profile_in_directory(&state, &directory, &agent_id).await?;
 
     let (synced_name, memory_sync) = sync_identity_across_memory(&root, &req.name)?;
     let identity_path = root.join("IDENTITY.md");
@@ -164,8 +161,7 @@ pub(crate) async fn put_personal_identity(
             .map(str::to_string)
             .or_else(|| manifest_view.instructions.clone());
         if let Some(effective_inst) = effective_inst {
-            let rewritten =
-                replace_self_name_in_prose(&effective_inst, &prev_names, &synced_name);
+            let rewritten = replace_self_name_in_prose(&effective_inst, &prev_names, &synced_name);
             if rewritten != effective_inst {
                 patch.insert("instructions".into(), json!(rewritten));
             }
@@ -174,7 +170,10 @@ pub(crate) async fn put_personal_identity(
 
     // Validate the effective patch with the same field limits as PATCH before
     // committing, so a rewritten description cannot exceed persistence limits.
-    let eff_name = patch.get("name").and_then(Value::as_str).map(str::to_string);
+    let eff_name = patch
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let eff_desc = patch
         .get("description")
         .and_then(Value::as_str)
@@ -183,7 +182,12 @@ pub(crate) async fn put_personal_identity(
         .get("instructions")
         .and_then(Value::as_str)
         .map(str::to_string);
-    validate_profile([eff_name.as_ref(), None, eff_desc.as_ref(), eff_inst.as_ref()])?;
+    validate_profile([
+        eff_name.as_ref(),
+        None,
+        eff_desc.as_ref(),
+        eff_inst.as_ref(),
+    ])?;
     let profile_synced = state
         .store
         .merge_settings(&format!("agent:{agent_id}"), revision, Value::Object(patch))
@@ -430,8 +434,8 @@ pub(crate) async fn delete_memory_file(
 pub(crate) struct UpdateMemoryRequest {
     action: String,
     content: String,
-    #[serde(default = "default_personal_source")]
-    source: String,
+    #[serde(default, deserialize_with = "desktop::provided_source")]
+    source: Option<String>,
     topic: Option<String>,
     until: Option<String>,
     /// Optional L2 provenance pointer (e.g. `msg_xxx` or `node_pc8#seq42`) attached to L0 cache entry.
@@ -440,14 +444,32 @@ pub(crate) struct UpdateMemoryRequest {
     /// Optional keyword/fragment to invalidate an older L0 cached fact before writing the new one.
     #[serde(default)]
     supersedes: Option<String>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 pub(crate) async fn update_memory(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    principal: Option<axum::Extension<cuemesh_core::platform::Principal>>,
+    headers: axum::http::HeaderMap,
     Path(agent_id): Path<String>,
     Json(req): Json<UpdateMemoryRequest>,
+) -> Result<Response, ServerError> {
+    if let Some(response) =
+        desktop::update(&state, principal.as_deref(), &headers, &agent_id, &req).await?
+    {
+        return Ok(response);
+    }
+    Ok(update_local_memory(&state, &agent_id, req)?.into_response())
+}
+
+fn update_local_memory(
+    state: &crate::AppState,
+    agent_id: &str,
+    req: UpdateMemoryRequest,
 ) -> Result<Json<Value>, ServerError> {
-    let root = workspace_root(&state, &agent_id);
+    let source = req.source.unwrap_or_else(default_personal_source);
+    let root = workspace_root(state, agent_id);
     ensure_workspace_dirs(&root)?;
     match req.action.as_str() {
         "remember" => {
@@ -471,7 +493,7 @@ pub(crate) async fn update_memory(
                 None => req.content.clone(),
             };
             let gauge =
-                append_memory_fact(&root, &content_with_ref, &req.source, req.until.as_deref())?;
+                append_memory_fact(&root, &content_with_ref, &source, req.until.as_deref())?;
             Ok(Json(json!({
                 "ok": true,
                 "action": "remember",
@@ -509,7 +531,7 @@ pub(crate) async fn update_memory(
             txt.push_str(&format!(
                 "- {} · [{}] {}\n",
                 Utc::now().format("%Y-%m-%d"),
-                req.source,
+                source,
                 redact_secrets(req.content.trim())
             ));
             atomic_write(&full, &txt)?;
@@ -517,8 +539,8 @@ pub(crate) async fn update_memory(
                 &root,
                 "memory",
                 "memory.topic_appended",
-                &format!("Appended note to {rel} from [{}]", req.source),
-                json!({ "path": rel, "source": req.source }),
+                &format!("Appended note to {rel} from [{source}]"),
+                json!({ "path": rel, "source": source }),
             );
             Ok(Json(json!({ "ok": true, "action": "topic", "path": rel })))
         }

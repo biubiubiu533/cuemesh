@@ -72,11 +72,16 @@ def provider_process(root, provider, python, secret, options):
         proc = stack.enter_context(child([python, "-IB", "-X", "utf8", Path(__file__).resolve(),
                                           provider], data, env))
         endpoint = data / "port"
-        ready(proc, endpoint.is_file)
-        calls = data / "calls"
-        yield int(endpoint.read_text()), lambda: calls.read_text().splitlines()
-        proc.stdin.close()
-        if proc.wait(timeout=30):
+        try:
+            ready(proc, endpoint.is_file)
+            calls = data / "calls"
+            yield int(endpoint.read_text()), lambda: calls.read_text().splitlines()
+        finally:
+            # A Windows venv launcher can outlive its child or be terminated
+            # before the child releases SQLite. Send EOF and wait on failure too.
+            proc.stdin.close()
+            code = proc.wait(timeout=30)
+        if code:
             raise RuntimeError("provider worker failed its offline checks")
 
 
