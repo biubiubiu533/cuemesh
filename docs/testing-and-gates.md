@@ -20,6 +20,9 @@ fail for the regression it claims to prevent.
   lockfile is verified and protocol-neutral crates must keep their declared
   dependency direction (the CLI is the executable composition root). Adding a
   new library crate or dependency edge requires an explicit boundary decision.
+  The [server scheduling layers](adr/0010-server-scheduling-layers.md) check
+  also requires an owner for every server module and rejects dependencies
+  from scheduling to adapters or between independent integrations.
   Rust-affecting changes also compile all workspace targets with the default
   feature set; the packaged distribution job builds the embedded Web Chat
   feature. Persistence or server changes additionally start an isolated
@@ -60,6 +63,8 @@ vx lock --check
 vx python -m unittest tests.test_ci_plan -v
 vx python -m unittest tests.test_crate_boundaries -v
 vx python scripts/check_crate_boundaries.py
+vx just check-server-layers
+vx cargo test --locked -p cuemesh-server --lib scheduling::tests
 vx cargo check --locked --workspace --all-targets
 rustfmt --edition 2021 --config skip_children=true --check <changed-rust-files>
 ```
