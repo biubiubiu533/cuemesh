@@ -1284,7 +1284,8 @@ fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerEr
 }
 
 fn save_projects_store(root: &std::path::Path, store: &ProjectsStore) -> Result<(), ServerError> {
-    std::fs::create_dir_all(root).map_err(|e| invalid(format!("Failed to prepare workspace: {e}")))?;
+    std::fs::create_dir_all(root)
+        .map_err(|e| invalid(format!("Failed to prepare workspace: {e}")))?;
     let path = projects_store_path(root);
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| invalid(format!("Failed to serialize projects store: {e}")))?;
@@ -1322,10 +1323,20 @@ fn slugify_project_name(name: &str) -> String {
     let slug: String = name
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let trimmed = slug.trim_matches('-').to_string();
-    if trimmed.is_empty() { "project".to_string() } else { trimmed }
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed
+    }
 }
 
 fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
@@ -1341,7 +1352,12 @@ fn resolve_canonical_path(path: &std::path::Path) -> Result<std::path::PathBuf, 
     if path.exists() {
         return std::fs::canonicalize(path)
             .map(strip_windows_verbatim)
-            .map_err(|e| invalid(format!("Failed to canonicalize path '{}': {e}", path.display())));
+            .map_err(|e| {
+                invalid(format!(
+                    "Failed to canonicalize path '{}': {e}",
+                    path.display()
+                ))
+            });
     }
     let mut suffix = Vec::new();
     let mut cursor = path;
@@ -1360,13 +1376,21 @@ fn resolve_canonical_path(path: &std::path::Path) -> Result<std::path::PathBuf, 
             _ => break,
         }
     }
-    if cursor.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if cursor
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(invalid("Path must not contain '..' traversal segments"));
     }
     let mut resolved = if cursor.exists() {
         std::fs::canonicalize(cursor)
             .map(strip_windows_verbatim)
-            .map_err(|e| invalid(format!("Failed to canonicalize path '{}': {e}", cursor.display())))?
+            .map_err(|e| {
+                invalid(format!(
+                    "Failed to canonicalize path '{}': {e}",
+                    cursor.display()
+                ))
+            })?
     } else {
         cursor.to_path_buf()
     };
@@ -1421,7 +1445,9 @@ async fn collect_session_meta_projects(
                 {
                     let canon = canonical_path_string(std::path::Path::new(dir));
                     if !existing.iter().any(|p| paths_equal(&p.path, &canon))
-                        && !discovered.iter().any(|p: &RegisteredProject| paths_equal(&p.path, &canon))
+                        && !discovered
+                            .iter()
+                            .any(|p: &RegisteredProject| paths_equal(&p.path, &canon))
                     {
                         let name = std::path::Path::new(dir)
                             .file_name()
@@ -1537,20 +1563,34 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     let mut created = false;
     let mut reused = false;
 
-    let (target_name, target_path, source) = if let Some(attach_path) = request.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let (target_name, target_path, source) = if let Some(attach_path) = request
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let p = std::path::Path::new(attach_path);
         if !p.exists() || !p.is_dir() {
-            return Err(invalid(format!("Attach path does not exist or is not a directory: {attach_path}")));
+            return Err(invalid(format!(
+                "Attach path does not exist or is not a directory: {attach_path}"
+            )));
         }
         (name.to_string(), canonical_path_string(p), "attached")
     } else {
         let default_root = workspace.join("projects");
-        let auth_root = if let Some(custom_root) = request.root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let auth_root = if let Some(custom_root) = request
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let candidate = std::path::PathBuf::from(custom_root);
             let resolved_ws = resolve_canonical_path(&workspace)?;
             let resolved_candidate = resolve_canonical_path(&candidate)?;
             if !is_path_within(&resolved_candidate, &resolved_ws) {
-                return Err(invalid("root must be within the authorized agent workspace"));
+                return Err(invalid(
+                    "root must be within the authorized agent workspace",
+                ));
             }
             resolved_candidate
         } else {
@@ -1559,16 +1599,22 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         std::fs::create_dir_all(&auth_root)
             .map_err(|e| invalid(format!("Failed to create projects root: {e}")))?;
         let candidate_dir = auth_root.join(slugify_project_name(name));
-        (name.to_string(), canonical_path_string(&candidate_dir), "created")
+        (
+            name.to_string(),
+            canonical_path_string(&candidate_dir),
+            "created",
+        )
     };
 
     let _guard = projects_lock().lock().await;
     let mut store = load_projects_store(&workspace)?;
 
     // Idempotent retry: same normalized name and same canonical path.
-    if let Some(existing) = store.projects.iter().find(|p| {
-        p.name.eq_ignore_ascii_case(&target_name) && paths_equal(&p.path, &target_path)
-    }) {
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&target_name) && paths_equal(&p.path, &target_path))
+    {
         reused = true;
         let project = existing.clone();
         if request.select.unwrap_or(false) {
@@ -1584,7 +1630,11 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     }
 
     // Prevent duplicate project IDs when the same canonical path is registered under a different name.
-    if let Some(existing) = store.projects.iter().find(|p| paths_equal(&p.path, &target_path)) {
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| paths_equal(&p.path, &target_path))
+    {
         if on_collision == "reuse" {
             let project = existing.clone();
             if request.select.unwrap_or(false) {
@@ -1608,7 +1658,11 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     // Handle name collision with a different path.
     let mut final_name = target_name.clone();
     let mut final_path = target_path.clone();
-    if let Some(existing) = store.projects.iter().find(|p| p.name.eq_ignore_ascii_case(&target_name)) {
+    if let Some(existing) = store
+        .projects
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&target_name))
+    {
         match on_collision {
             "reuse" => {
                 let project = existing.clone();
@@ -1628,11 +1682,17 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                 let mut n = 2usize;
                 loop {
                     let cand_name = format!("{target_name}-{n}");
-                    if !store.projects.iter().any(|p| p.name.eq_ignore_ascii_case(&cand_name)) {
+                    if !store
+                        .projects
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&cand_name))
+                    {
                         final_name = cand_name;
                         if source == "created" {
                             if let Some(parent) = std::path::Path::new(&target_path).parent() {
-                                final_path = canonical_path_string(&parent.join(slugify_project_name(&final_name)));
+                                final_path = canonical_path_string(
+                                    &parent.join(slugify_project_name(&final_name)),
+                                );
                             }
                         }
                         break;
@@ -1688,13 +1748,28 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     let _guard = projects_lock().lock().await;
     let mut store = load_projects_store(&workspace)?;
     let matches_request = |p: &RegisteredProject| {
-        if let Some(id) = request.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(id) = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return p.id == id;
         }
-        if let Some(name) = request.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return p.name.eq_ignore_ascii_case(name);
         }
-        if let Some(path) = request.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(path) = request
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let canon = canonical_path_string(std::path::Path::new(path));
             return paths_equal(&p.path, &canon);
         }
@@ -1705,7 +1780,9 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     } else {
         let discovered = collect_session_meta_projects(&scope.state, &store.projects).await;
         let Some(found) = discovered.into_iter().find(|p| matches_request(p)) else {
-            return Err(invalid("Project not found; provide a valid id, name, or path"));
+            return Err(invalid(
+                "Project not found; provide a valid id, name, or path",
+            ));
         };
         store.projects.push(found.clone());
         found
@@ -3366,7 +3443,10 @@ mod tests {
         let attached: Value =
             serde_json::from_str(attach_resp["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(attached["project"]["name"], "Lighting-2");
-        assert_eq!(std::fs::read_to_string(external_dir.join("keep.txt")).unwrap(), "do-not-overwrite");
+        assert_eq!(
+            std::fs::read_to_string(external_dir.join("keep.txt")).unwrap(),
+            "do-not-overwrite"
+        );
 
         // Select the attached project and verify from get_workspace_environment.
         let select_resp = invoke(
@@ -3388,7 +3468,10 @@ mod tests {
         assert_eq!(env_resp["isError"], false);
         let env: Value =
             serde_json::from_str(env_resp["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(env["cuemesh"]["activeProject"]["id"], attached["project"]["id"]);
+        assert_eq!(
+            env["cuemesh"]["activeProject"]["id"],
+            attached["project"]["id"]
+        );
 
         // Invalid on_collision value must be rejected.
         let bad_collision_resp = invoke(
@@ -3479,7 +3562,8 @@ mod tests {
         .await;
         assert_eq!(tracker_list_resp["isError"], false);
         let tracker_list: Value =
-            serde_json::from_str(tracker_list_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+            serde_json::from_str(tracker_list_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(tracker_list["projects"].as_array().unwrap().len(), 0);
 
         // Select by name and by path, then verify from a different session_id.
@@ -3528,6 +3612,9 @@ mod tests {
         )
         .await;
         assert_eq!(corrupt_resp["isError"], true);
-        assert_eq!(std::fs::read_to_string(&store_file).unwrap(), "{not valid json");
+        assert_eq!(
+            std::fs::read_to_string(&store_file).unwrap(),
+            "{not valid json"
+        );
     }
 }
