@@ -930,12 +930,14 @@ agents:
                     "id": "buddy",
                     "type": "generic",
                     "entrypoints": {"acp": {"command": ["echo"]}},
-                    "mcpServers": [
-                        {"ref": "disabled-plugin", "enabled": false},
-                        {"ref": "broken-plugin", "enabled": true},
-                        {"ref": "ok-plugin", "enabled": true},
-                        {"ref": "other-proj", "enabled": true}
-                    ]
+                    "mcpServers": {
+                        "items": [
+                            {"ref": "disabled-plugin", "enabled": false},
+                            {"ref": "broken-plugin", "enabled": true},
+                            {"ref": "ok-plugin", "enabled": true},
+                            {"ref": "other-proj", "enabled": true}
+                        ]
+                    }
                 }]
             }))
             .unwrap(),
