@@ -16,6 +16,7 @@ const id = value => {
 }
 const describe = run => id(run.id) + ' ' + run.status
 const note = 'What is still running?'
+const originalRequest = 'Check frames 1 through 16.'
 const correction = 'Use frames 1 through 8 instead.'
 const assignment = 'Count odd frames from 1 through 8.'
 
@@ -53,11 +54,16 @@ async function model(prompt) {
     await workerGate.hold()
     return 'Frame scan finished.'
   }
-  if (prompt.includes('Check frames 1 through 16.')) {
+  if (prompt.endsWith(originalRequest)) {
     await projectGate.hold()
     return '16 frames.'
   }
-  if (prompt.includes(correction)) return '8 frames.'
+  if (prompt.endsWith(correction)) {
+    const [history, current] = prompt.split('[End checkpoint]\n\n')
+    check(history.includes(originalRequest) && current === correction,
+      'Expected the original request in history and the correction as new input')
+    return '8 frames.'
+  }
   if (prompt.includes(assignment)) {
     await childGate.hold()
     const [, first, last] = prompt.match(/odd frames from (\d+) through (\d+)/)
@@ -119,7 +125,7 @@ async function project(api, dir) {
   console.log('\n02   Project   |  ' + correction)
   const session = await api('sessions', { agent_id: 'local', title: 'Frame review', project_dir: dir })
   check(session.project_dir === dir, 'Project directory was not retained')
-  const task = await api('sessions/' + session.id + '/runs', { content: 'Check frames 1 through 16.' })
+  const task = await api('sessions/' + session.id + '/runs', { content: originalRequest })
   const before = await liveRun(api, task.id, projectGate)
   check(before.session_id === session.id && before.steer === 'none', 'Expected a non-steerable project run')
   console.log('     Original    ' + describe(before) + '  |  steer=' + before.steer)
