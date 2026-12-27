@@ -849,6 +849,30 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     .await)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListPluginsArgs {
+    project: Option<String>,
+    host: Option<String>,
+    include_disabled: Option<bool>,
+}
+
+async fn list_plugins_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ListPluginsArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid list_plugins arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    crate::plugins::query_plugin_availability(
+        &scope.state,
+        &scope.agent,
+        request.project.as_deref(),
+        request.host.as_deref(),
+        request.include_disabled.unwrap_or(true),
+    )
+    .await
+}
+
 async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: CreateThreadArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid create_thread arguments: {error}")))?;
@@ -1191,6 +1215,20 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "name": "get_workspace_environment",
             "description": "Inspect the live DCC Buddy Desktop environment: current workspace mode (muse/grok-bots/codex-dots), active sidebar view, open right-pane tabs, online DCC instances, project directory/branch, schedule count, hotspot count, and available UI control actions.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "list_plugins",
+            "description": "Read-only query of effective DCC Buddy plugin availability and diagnostics by agent, project, and host. Returns version, enabled state, readiness, and sanitized failure reasons/remediation without installing or activating plugins.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Optional project/workspace filter"},
+                    "host": {"type": "string", "description": "Optional target DCC host name to check live online readiness"},
+                    "includeDisabled": {"type": "boolean", "description": "Include disabled plugins in the inventory (default true)"}
+                },
+                "additionalProperties": false
+            },
             "annotations": {"readOnlyHint": true}
         },
         {
@@ -1743,6 +1781,7 @@ async fn rpc(
                     context_tool(&scope, name, args).await
                 }
                 "get_workspace_environment" => get_workspace_environment_tool(&scope, args).await,
+                "list_plugins" => list_plugins_tool(&scope, args).await,
                 "list_hotspots" => list_hotspots_tool(&scope, args).await,
                 "list_external_providers" => list_external_providers_tool(&scope, args).await,
                 "list_external_sessions" => list_external_sessions_tool(&scope, args).await,
@@ -2148,6 +2187,7 @@ mod tests {
                 "search_conversations",
                 "read_conversation",
                 "get_workspace_environment",
+                "list_plugins",
                 "list_hotspots",
                 "create_thread",
                 "control_desktop_ui",
@@ -2229,6 +2269,27 @@ mod tests {
         assert!(err);
         let (err, text) = call(7, "list_schedules", json!({})).await;
         assert!(!err && text.contains(&sched_id));
+        let (err, _) = call(70, "list_plugins", json!({"agentId": "other"})).await;
+        assert!(err, "list_plugins must reject caller-supplied agentId");
+        let (err, text) = call(71, "list_plugins", json!({})).await;
+        assert!(!err, "list_plugins should succeed: {text}");
+        let plugins_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(plugins_payload["readOnly"], true);
+        assert_eq!(plugins_payload["agentId"], "buddy");
+        let (err, text) = call(72, "list_plugins", json!({"host": "maya"})).await;
+        assert!(!err, "list_plugins host query should succeed: {text}");
+        let host_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(host_payload["host"], "maya");
+        assert_eq!(host_payload["hostOffline"], true);
+        let (err, text) = call(
+            73,
+            "list_plugins",
+            json!({"project": "nonexistent", "includeDisabled": false}),
+        )
+        .await;
+        assert!(!err, "list_plugins project filter should succeed: {text}");
+        let filtered_payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(filtered_payload["summary"]["total"], 0);
         let (err, _) = call(8, "delete_schedule", json!({"id": sched_id})).await;
         assert!(!err);
         assert!(load_schedules(&workspace_root(&state, "buddy")).is_empty());
