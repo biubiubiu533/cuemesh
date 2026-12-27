@@ -21,6 +21,7 @@ use tokio_stream::Stream;
 const MAX_TABS: usize = 20;
 const MAX_DCCS: usize = 24;
 const MAX_HOTSPOTS: usize = 60;
+const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_ACTION_HISTORY: usize = 128;
 const MAX_REPORT_MARKDOWN_BYTES: usize = 64 * 1024;
 
@@ -92,6 +93,8 @@ pub struct SurfaceSnapshot {
     pub online_dccs: Vec<SurfaceDccInfo>,
     #[serde(default)]
     pub hotspots: Vec<SurfaceHotspotItem>,
+    #[serde(default)]
+    pub subscriptions: Vec<String>,
     #[serde(default)]
     pub supported_actions: Vec<String>,
     #[serde(default)]
@@ -205,6 +208,19 @@ impl SurfaceBridgeRegistry {
         }
         sort_and_dedup_hotspots(&mut incoming.hotspots);
         incoming.hotspots.truncate(MAX_HOTSPOTS);
+        let mut seen_subs = std::collections::HashSet::new();
+        let mut clean_subs =
+            Vec::with_capacity(incoming.subscriptions.len().min(MAX_SUBSCRIPTIONS));
+        for sub in incoming.subscriptions.drain(..) {
+            let trimmed = clamp_text(&sub, 64);
+            if !trimmed.is_empty() && seen_subs.insert(trimmed.to_ascii_lowercase()) {
+                clean_subs.push(trimmed);
+                if clean_subs.len() >= MAX_SUBSCRIPTIONS {
+                    break;
+                }
+            }
+        }
+        incoming.subscriptions = clean_subs;
         incoming.supported_actions.truncate(24);
         for act in &mut incoming.supported_actions {
             *act = clamp_text(act, 48);
@@ -218,6 +234,26 @@ impl SurfaceBridgeRegistry {
         self.snapshot.lock().await.clone()
     }
 
+    pub async fn set_hotspot_liked(&self, id: &str, liked: bool) -> bool {
+        let target = id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let mut guard = self.snapshot.lock().await;
+        if let Some(snap) = guard.as_mut() {
+            if let Some(item) = snap
+                .hotspots
+                .iter_mut()
+                .find(|item| item.id.trim() == target)
+            {
+                item.liked = liked;
+                snap.updated_at = now();
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.tx.receiver_count()
     }
@@ -225,6 +261,11 @@ impl SurfaceBridgeRegistry {
     #[cfg(test)]
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<SurfaceActionEvent> {
         self.tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn history_snapshot(&self) -> Vec<SurfaceActionEvent> {
+        self.history.lock().await.1.clone()
     }
 
     pub async fn dispatch(
@@ -237,6 +278,19 @@ impl SurfaceBridgeRegistry {
     ) -> Result<(SurfaceActionEvent, usize), ServerError> {
         let validated_params = validate_surface_action(action, params)?;
         let mut guard = self.history.lock().await;
+        if action == "set_hotspot_like" {
+            if let (Some(id), Some(liked)) = (
+                validated_params.get("id").and_then(Value::as_str),
+                validated_params.get("liked").and_then(Value::as_bool),
+            ) {
+                let updated = self.set_hotspot_liked(id, liked).await;
+                if !updated && id.starts_with("feed_") {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "set_hotspot_like is not supported for native feed item '{id}'"
+                    )));
+                }
+            }
+        }
         guard.0 += 1;
         let ev = SurfaceActionEvent {
             seq: guard.0,
@@ -253,8 +307,8 @@ impl SurfaceBridgeRegistry {
             let drain = guard.1.len() - MAX_ACTION_HISTORY;
             guard.1.drain(0..drain);
         }
-        drop(guard);
         let delivered = self.tx.send(ev.clone()).unwrap_or(0);
+        drop(guard);
         Ok((ev, delivered))
     }
 }
@@ -378,6 +432,15 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 .map(str::trim)
                 .filter(|p| matches!(*p, "right" | "main"))
                 .unwrap_or("right");
+            let activate = obj
+                .get("activate")
+                .and_then(Value::as_bool)
+                .unwrap_or(pane == "main");
+            let preserve_call = obj
+                .get("preserve_call")
+                .or_else(|| obj.get("preserveCall"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             Ok(json!({
                 "sessionId": session_id,
                 "label": label,
@@ -387,6 +450,8 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 "role": role,
                 "parentSessionId": parent_session_id,
                 "pane": pane,
+                "activate": activate,
+                "preserveCall": preserve_call,
             }))
         }
         "navigate_view" => {
@@ -439,11 +504,41 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 .filter(|q| !q.is_empty());
             Ok(json!({ "query": query }))
         }
+        "set_hotspot_like" => {
+            let id = obj
+                .get("id")
+                .or_else(|| obj.get("item_id"))
+                .or_else(|| obj.get("itemId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().count() <= 128
+                        && !s.chars().any(char::is_control)
+                        && !contains_credential_assignment(s)
+                })
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("set_hotspot_like requires a valid `id`".into())
+                })?;
+            let liked = obj.get("liked").and_then(Value::as_bool).ok_or_else(|| {
+                ServerError::InvalidRequest(
+                    "set_hotspot_like requires explicit boolean `liked`".into(),
+                )
+            })?;
+            Ok(json!({ "id": id, "liked": liked }))
+        }
         "schedules_updated" => Ok(Value::Object(obj)),
         other => Err(ServerError::InvalidRequest(format!(
             "Unsupported desktop UI action '{other}'"
         ))),
     }
+}
+
+fn contains_credential_assignment(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    ["token=", "api_key=", "apikey=", "secret=", "password="]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
@@ -676,11 +771,17 @@ pub(crate) async fn query_hotspots_core(
     ranked.truncate(cap);
     let items: Vec<Value> = ranked.into_iter().map(|(_, _, _, v)| v).collect();
 
+    let subscriptions = snapshot
+        .as_ref()
+        .map(|s| s.subscriptions.clone())
+        .unwrap_or_default();
+
     json!({
         "sort": sort,
         "count": items.len(),
         "updatedAt": snapshot.as_ref().map(|s| s.updated_at.clone()),
         "clientConnected": state.surface_bridge.subscriber_count() > 0 || snapshot.is_some(),
+        "subscriptions": subscriptions,
         "hotspots": items,
     })
 }
@@ -973,5 +1074,116 @@ mod tests {
             !saved.hotspots.iter().any(|h| h.id == "undated"),
             "undated item must sink behind 60 dated items and be truncated last"
         );
+    }
+
+    #[tokio::test]
+    async fn set_hotspot_like_and_subscriptions_are_explicit_and_idempotent() {
+        let bridge = SurfaceBridgeRegistry::default();
+        let saved = bridge
+            .update_snapshot(SurfaceSnapshot {
+                client_id: "desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                subscriptions: vec![
+                    "Blender".into(),
+                    "blender".into(),
+                    "  ".into(),
+                    "MCP".into(),
+                ],
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "item-1".into(),
+                        title: "First".into(),
+                        liked: false,
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "item-2".into(),
+                        title: "Second".into(),
+                        liked: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(saved.subscriptions, vec!["Blender", "MCP"]);
+
+        assert!(validate_surface_action("set_hotspot_like", json!({ "id": "item-2" })).is_err());
+        assert!(
+            validate_surface_action("set_hotspot_like", json!({ "id": " ", "liked": true }))
+                .is_err()
+        );
+        assert!(validate_surface_action(
+            "set_hotspot_like",
+            json!({ "id": "token=supersecret", "liked": true })
+        )
+        .is_err());
+        let unicode_128 = "项".repeat(128);
+        assert!(validate_surface_action(
+            "set_hotspot_like",
+            json!({ "id": unicode_128, "liked": true })
+        )
+        .is_ok());
+        assert!(bridge
+            .dispatch(
+                "set_hotspot_like",
+                json!({ "id": "feed_1", "liked": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err());
+        let ok =
+            validate_surface_action("set_hotspot_like", json!({ "id": "item-2", "liked": true }))
+                .unwrap();
+        assert_eq!(ok, json!({ "id": "item-2", "liked": true }));
+
+        assert!(bridge.set_hotspot_liked("item-2", true).await);
+        // Retry with liked=true must remain true (no toggle semantics).
+        assert!(bridge.set_hotspot_liked("item-2", true).await);
+        assert!(!bridge.set_hotspot_liked("missing-id", true).await);
+        let snap = bridge.snapshot().await.unwrap();
+        assert!(!snap.hotspots[0].liked);
+        assert!(snap.hotspots[1].liked);
+
+        assert!(bridge.set_hotspot_liked("item-2", false).await);
+        let snap = bridge.snapshot().await.unwrap();
+        assert!(!snap.hotspots[1].liked);
+
+        // Dispatch path must update the snapshot cache synchronously before broadcasting.
+        let mut rx = bridge.tx.subscribe();
+        let snap_guard = bridge.snapshot.lock().await;
+        let bridge_for_task = bridge.clone();
+        let handle = tokio::spawn(async move {
+            bridge_for_task
+                .dispatch(
+                    "set_hotspot_like",
+                    json!({ "id": "item-1", "liked": true }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "broadcast must wait for snapshot update"
+        );
+        drop(snap_guard);
+        let (ev, delivered) = handle.await.unwrap().unwrap();
+        assert_eq!(delivered, 1);
+        assert_eq!(ev.action, "set_hotspot_like");
+        let received = rx.recv().await.unwrap();
+        assert_eq!(received.action, "set_hotspot_like");
+        let snap = bridge.snapshot().await.unwrap();
+        assert!(
+            snap.hotspots[0].liked,
+            "dispatch must update snapshot before broadcast"
+        );
+        assert!(!snap.hotspots[1].liked);
     }
 }

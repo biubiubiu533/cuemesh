@@ -22,6 +22,13 @@ pub(crate) const MAX_SCHEDULES: usize = 50;
 /// not carry data.
 const MAX_SCHEDULE_PROMPT: usize = 8 * 1024;
 const SERVER_KEY: &str = "cuemesh_automation";
+pub(crate) const TOOL_CONTRACT_VERSION: &str = "cuemesh-automation/v1";
+
+#[derive(Default)]
+struct SessionMeta {
+    protocol_version: Option<String>,
+    client_version: Option<String>,
+}
 
 #[derive(Clone)]
 struct Scope {
@@ -31,6 +38,7 @@ struct Scope {
     lease_generation: i64,
     session_id: Option<String>,
     active: Arc<AtomicBool>,
+    session_meta: Arc<std::sync::Mutex<SessionMeta>>,
 }
 
 impl Scope {
@@ -191,6 +199,7 @@ impl Connection {
             lease_generation: task.lease_generation,
             session_id: task.session_id.clone(),
             active: active.clone(),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         });
         let listener = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -371,6 +380,18 @@ struct ReadExternalSessionArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CreateThreadArgs {
+    title: String,
+    #[serde(default)]
+    project_dir: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    git_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ControlDesktopUiArgs {
     action: String,
     #[serde(default)]
@@ -384,6 +405,14 @@ struct ControlDesktopUiArgs {
     #[serde(default)]
     artifact_id: Option<String>,
     #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    pane: Option<String>,
+    #[serde(default)]
+    activate: Option<bool>,
+    #[serde(default)]
+    preserve_call: Option<bool>,
+    #[serde(default)]
     view: Option<String>,
     #[serde(default)]
     mode: Option<String>,
@@ -391,6 +420,10 @@ struct ControlDesktopUiArgs {
     open: Option<bool>,
     #[serde(default)]
     query: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    liked: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -789,11 +822,13 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "open_file",
             "open_report",
             "open_artifact",
+            "open_session_tab",
             "navigate_view",
             "toggle_right_pane",
             "toggle_sidebar",
             "switch_workspace_mode",
-            "refresh_feed"
+            "refresh_feed",
+            "set_hotspot_like"
         ]
     }))
 }
@@ -838,6 +873,119 @@ async fn list_plugins_tool(scope: &Scope, args: Value) -> Result<Value, ServerEr
     .await
 }
 
+async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: CreateThreadArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid create_thread arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let title = request.title.trim();
+    if title.is_empty() || title.chars().any(char::is_control) {
+        return Err(invalid("create_thread requires a non-empty `title`"));
+    }
+    let agent_id = request
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&scope.agent)
+        .to_string();
+    let project_dir = request
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let git_branch = request
+        .git_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Deduplicate repeated voice requests for an identical active empty thread.
+    let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
+    if let Some(entries) = meta_map.as_object() {
+        for (existing_id, meta) in entries {
+            if meta
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || meta
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let meta_title = meta.get("title").and_then(Value::as_str).map(str::trim);
+            let meta_project = meta
+                .get("projectDir")
+                .or_else(|| meta.get("project_dir"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let meta_branch = meta
+                .get("gitBranch")
+                .or_else(|| meta.get("git_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if meta_title == Some(title)
+                && meta_project == project_dir.as_deref()
+                && meta_branch == git_branch.as_deref()
+            {
+                if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
+                    if existing.agent_id == agent_id {
+                        let is_empty = scope
+                            .state
+                            .store
+                            .list_messages(existing_id)
+                            .await
+                            .map(|msgs| msgs.is_empty())
+                            .unwrap_or(false);
+                        if is_empty {
+                            return Ok(json!({
+                                "ok": true,
+                                "sessionId": existing.id,
+                                "agentId": existing.agent_id,
+                                "title": title,
+                                "projectDir": project_dir,
+                                "gitBranch": meta_branch,
+                                "dispatched": false,
+                                "deduplicated": true,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let session = crate::open_session_for_agent(&scope.state, &agent_id).await?;
+    let updated = crate::apply_session_meta_patch(
+        &scope.state,
+        &session,
+        crate::UpdateSessionRequest {
+            title: Some(title.to_string()),
+            archived: Some(false),
+            project_dir: project_dir.clone(),
+            git_branch: git_branch.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "sessionId": updated.get("id").and_then(Value::as_str).unwrap_or(&session.id),
+        "agentId": agent_id,
+        "title": title,
+        "projectDir": project_dir,
+        "gitBranch": git_branch,
+        "dispatched": false,
+        "deduplicated": false,
+    }))
+}
+
 async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: ControlDesktopUiArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid control_desktop_ui arguments: {error}")))?;
@@ -848,16 +996,57 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
     if action == "schedules_updated" {
         return Err(invalid("schedules_updated is an internal system event"));
     }
+    if action == "open_session_tab" {
+        let target_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("open_session_tab requires `session_id`"))?;
+        let exists = scope.state.store.get_session(target_id).await?.is_some();
+        if !exists {
+            return Err(ServerError::NotFound(format!(
+                "Session '{target_id}' was not found"
+            )));
+        }
+        let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
+        if let Some(meta) = meta_map.get(target_id) {
+            if meta
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(ServerError::NotFound(format!(
+                    "Session '{target_id}' has been deleted"
+                )));
+            }
+            if meta
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(invalid(format!(
+                    "Session '{target_id}' is archived; unarchive it before opening a tab"
+                )));
+            }
+        }
+    }
     let params = json!({
         "url": request.url,
         "file_path": request.file_path,
         "title": request.title,
         "markdown": request.markdown,
         "artifact_id": request.artifact_id,
+        "session_id": request.session_id,
+        "pane": request.pane,
+        "activate": request.activate,
+        "preserve_call": request.preserve_call,
         "view": request.view,
         "mode": request.mode,
         "open": request.open,
         "query": request.query,
+        "id": request.id,
+        "liked": request.liked,
     });
     let (ev, delivered) = scope
         .state
@@ -1044,7 +1233,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         },
         {
             "name": "list_hotspots",
-            "description": "Read the user's current curated Feed / Hotspots synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Supports optional keyword `query`, `topic` filter, and `limit`.",
+            "description": "Read the user's current curated Feed / Hotspots and subscribed topics synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Returns stable item `id`s, explicit `liked` state, and `subscriptions`. Supports optional keyword `query`, `topic` filter, and `limit`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1058,24 +1247,45 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "annotations": {"readOnlyHint": true}
         },
         {
+            "name": "create_thread",
+            "description": "Create an empty titled CueMesh conversation thread scoped to an explicit project and agent without dispatching a message. Deduplicates identical active empty threads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Non-empty title for the new conversation thread"},
+                    "project_dir": {"type": "string", "description": "Optional project directory to bind the thread to"},
+                    "agent_id": {"type": "string", "description": "Optional target agent id (defaults to the current automation agent)"},
+                    "git_branch": {"type": "string", "description": "Optional git branch metadata for the thread"}
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "control_desktop_ui",
-            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); or refresh hotspots (`refresh_feed`).",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), interactive Space artifact (`open_artifact`), or existing conversation tab (`open_session_tab`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); or explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"]
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"]
                     },
                     "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
                     "file_path": {"type": "string", "description": "Local file path for `open_file`"},
-                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, or `open_artifact`"},
+                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, `open_artifact`, or `open_session_tab`"},
                     "markdown": {"type": "string", "description": "Markdown body for `open_report`"},
                     "artifact_id": {"type": "string", "description": "Optional artifact id for `open_artifact`"},
+                    "session_id": {"type": "string", "description": "Target CueMesh session id for `open_session_tab`"},
+                    "pane": {"type": "string", "enum": ["right", "main"], "description": "Target pane for `open_session_tab` ('right' opens a tab alongside without switching the active thread; 'main' switches active thread)"},
+                    "activate": {"type": "boolean", "description": "Whether `open_session_tab` switches the active thread (defaults to false for 'right' pane)"},
+                    "preserve_call": {"type": "boolean", "description": "Keep the current voice call active unless explicitly transferred (defaults to true)"},
                     "view": {"type": "string", "enum": ["home", "feed", "memory", "automations", "files", "plugins", "settings"]},
                     "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
                     "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
-                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"}
+                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"},
+                    "id": {"type": "string", "description": "Stable hotspot item ID for `set_hotspot_like`"},
+                    "liked": {"type": "boolean", "description": "Explicit like state (never toggles on retry) for `set_hotspot_like`"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1201,8 +1411,315 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }));
+        list.push(json!({
+            "name": "get_effective_capabilities",
+            "description": "Report negotiated client, service, and tool contract versions plus per-domain read/write availability, scope, freshness, and why any known tools are unavailable for this live session. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "client_version": { "type": "string", "description": "Optional client version to compare against the service version." },
+                    "refresh": { "type": "boolean", "description": "Re-evaluate live scope and availability." }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }));
     }
     catalog
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetEffectiveCapabilitiesArgs {
+    #[serde(default)]
+    client_version: Option<String>,
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+fn capability_version_match(service_version: &str, client_version: Option<&str>) -> &'static str {
+    match client_version.map(str::trim).filter(|v| !v.is_empty()) {
+        None => "unknown",
+        Some(client) if client == service_version => "matched",
+        Some(_) => "mismatch",
+    }
+}
+
+async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let req: GetEffectiveCapabilitiesArgs = serde_json::from_value(args).map_err(|error| {
+        invalid(format!(
+            "Invalid get_effective_capabilities arguments: {error}"
+        ))
+    })?;
+    let can_recall = scope.recall().await.is_ok();
+    let allows_external = allows_external_sessions(&scope.state);
+    let can_read_external_sessions = scope.can_read_external_sessions();
+    let session_active = scope.active.load(Ordering::SeqCst);
+    let refreshed = req.refresh.unwrap_or(false);
+    let requested_client_version = req
+        .client_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+
+    let (protocol_version, negotiated_client_version) = {
+        let meta = scope.session_meta.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            meta.protocol_version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            meta.client_version.clone(),
+        )
+    };
+    let service_version = env!("CARGO_PKG_VERSION");
+    let version_match =
+        capability_version_match(service_version, negotiated_client_version.as_deref());
+
+    let listed = tools(can_recall, can_read_external_sessions);
+    let available: Vec<String> = listed["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut unavailable = Vec::new();
+    if !can_read_external_sessions {
+        let state = if session_active {
+            "filtered"
+        } else {
+            "offline"
+        };
+        let reason = if session_active {
+            "restricted to owner account scope"
+        } else {
+            "session is not active"
+        };
+        for name in [
+            "list_external_providers",
+            "list_external_sessions",
+            "read_external_session",
+        ] {
+            unavailable.push(json!({
+                "name": name,
+                "domain": "external_sessions",
+                "state": state,
+                "reason": reason
+            }));
+        }
+    }
+    if !can_recall {
+        let state = if session_active {
+            "filtered"
+        } else {
+            "offline"
+        };
+        let reason = if session_active {
+            "requires an active personal turn with recall scope"
+        } else {
+            "session is not active"
+        };
+        for name in ["suggest_skill", "search_contexts", "read_context_record"] {
+            unavailable.push(json!({
+                "name": name,
+                "domain": "context_recall",
+                "state": state,
+                "reason": reason
+            }));
+        }
+    }
+
+    let surface_snap = scope.state.surface_bridge.snapshot().await;
+    let live_subscribers = scope.state.surface_bridge.subscriber_count();
+    let supported_actions: Vec<String> = surface_snap
+        .as_ref()
+        .map(|snap| snap.supported_actions.clone())
+        .unwrap_or_default();
+    let (workspace_read, workspace_write, workspace_state, workspace_freshness, workspace_reason) =
+        if !session_active {
+            (
+                false,
+                false,
+                "offline",
+                "stale",
+                Some("session is not active"),
+            )
+        } else if live_subscribers == 0 && surface_snap.is_none() {
+            (
+                false,
+                false,
+                "offline",
+                "stale",
+                Some("no desktop client is connected"),
+            )
+        } else if live_subscribers == 0 {
+            (
+                true,
+                false,
+                "stale",
+                "stale",
+                Some("no live desktop subscriber; snapshot only"),
+            )
+        } else {
+            (true, true, "available", "fresh", None)
+        };
+    if !workspace_write {
+        unavailable.push(json!({
+            "name": "control_desktop_ui",
+            "domain": "workspace",
+            "state": workspace_state,
+            "reason": workspace_reason.unwrap_or("desktop UI actions unavailable")
+        }));
+    }
+
+    let (receipt_read, receipt_state, receipt_reason): (bool, &'static str, Option<String>) =
+        if !session_active {
+            (false, "offline", Some("session is not active".to_string()))
+        } else if let Some(session_id) = scope.session_id.as_deref() {
+            let directory = custom_agents::for_agent(&scope.state, &scope.agent)
+                .await
+                .ok();
+            let agent = directory
+                .as_deref()
+                .and_then(|dir| dir.agent(&scope.agent).ok());
+            let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
+            let acp_caps = command_receipts::acp_agent_capabilities_for(
+                &scope.state,
+                &scope.agent,
+                session_id,
+            );
+            let cap = command_receipts::receipt_capability(agent, entrypoint, acp_caps.as_ref());
+            match cap.status {
+                command_receipts::ReceiptCapabilityStatus::Supported => (true, "available", None),
+                command_receipts::ReceiptCapabilityStatus::Partial => (true, "partial", cap.reason),
+                command_receipts::ReceiptCapabilityStatus::Unsupported => {
+                    (false, "unsupported", cap.reason)
+                }
+            }
+        } else {
+            (
+                false,
+                "unsupported",
+                Some("no active session id for command receipts".to_string()),
+            )
+        };
+    if !receipt_read {
+        let reason = receipt_reason
+            .as_deref()
+            .unwrap_or("command receipts unavailable");
+        for name in ["list_command_receipts", "read_command_output"] {
+            unavailable.push(json!({
+                "name": name,
+                "domain": "command_receipts",
+                "state": receipt_state,
+                "reason": reason
+            }));
+        }
+    }
+
+    let base_state = if session_active { "available" } else { "stale" };
+    let freshness_label = if session_active { "fresh" } else { "stale" };
+    let external_state = if can_read_external_sessions {
+        base_state
+    } else if session_active {
+        "filtered"
+    } else {
+        "offline"
+    };
+    let recall_state = if can_recall {
+        base_state
+    } else if session_active {
+        "filtered"
+    } else {
+        "offline"
+    };
+
+    Ok(json!({
+        "versions": {
+            "service_version": service_version,
+            "tool_contract_version": TOOL_CONTRACT_VERSION,
+            "protocol_version": protocol_version,
+            "client_version": negotiated_client_version,
+            "requested_client_version": requested_client_version,
+            "version_match": version_match
+        },
+        "freshness": {
+            "captured_at": now(),
+            "stale": !session_active || workspace_freshness == "stale",
+            "session_active": session_active,
+            "refreshed": refreshed
+        },
+        "scope": {
+            "account_scoped": !allows_external,
+            "can_recall": can_recall,
+            "can_read_external_sessions": can_read_external_sessions
+        },
+        "domains": {
+            "schedules": {
+                "read": session_active,
+                "write": session_active,
+                "state": base_state,
+                "scope": "agent",
+                "freshness": freshness_label
+            },
+            "conversations": {
+                "read": session_active,
+                "write": false,
+                "state": base_state,
+                "scope": "agent",
+                "freshness": freshness_label
+            },
+            "workspace": {
+                "read": workspace_read,
+                "write": workspace_write,
+                "state": workspace_state,
+                "scope": "session",
+                "freshness": workspace_freshness,
+                "live_subscribers": live_subscribers,
+                "supported_actions": supported_actions,
+                "updated_at": surface_snap.as_ref().map(|s| s.updated_at.clone()),
+                "reason": workspace_reason
+            },
+            "hotspots": {
+                "read": session_active,
+                "write": false,
+                "state": base_state,
+                "scope": "workspace",
+                "freshness": freshness_label
+            },
+            "command_receipts": {
+                "read": receipt_read,
+                "write": false,
+                "state": receipt_state,
+                "scope": "run",
+                "freshness": freshness_label,
+                "reason": receipt_reason
+            },
+            "external_sessions": {
+                "read": can_read_external_sessions,
+                "write": false,
+                "state": external_state,
+                "scope": if can_read_external_sessions { "owner" } else { "restricted" },
+                "freshness": freshness_label,
+                "reason": if can_read_external_sessions { Value::Null } else { json!("restricted to owner account scope") }
+            },
+            "context_recall": {
+                "read": can_recall,
+                "write": false,
+                "state": recall_state,
+                "scope": if can_recall { "personal_turn" } else { "restricted" },
+                "freshness": freshness_label,
+                "reason": if can_recall { Value::Null } else { json!("requires an active personal turn with recall scope") }
+            }
+        },
+        "tools": {
+            "available": available,
+            "unavailable": unavailable
+        }
+    }))
 }
 
 async fn rpc(
@@ -1234,6 +1751,16 @@ async fn rpc(
                     )
                 })
                 .unwrap_or("2025-03-26");
+            let client_version = request
+                .pointer("/params/clientInfo/version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            if let Ok(mut meta) = scope.session_meta.lock() {
+                meta.protocol_version = Some(version.to_string());
+                meta.client_version = client_version;
+            }
             json!({"protocolVersion":version,"serverInfo":{"name":"cuemesh-automation","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
@@ -1259,9 +1786,11 @@ async fn rpc(
                 "list_external_providers" => list_external_providers_tool(&scope, args).await,
                 "list_external_sessions" => list_external_sessions_tool(&scope, args).await,
                 "read_external_session" => read_external_session_tool(&scope, args).await,
+                "create_thread" => create_thread_tool(&scope, args).await,
                 "control_desktop_ui" => control_desktop_ui_tool(&scope, args).await,
                 "list_command_receipts" => list_command_receipts_tool(&scope, args).await,
                 "read_command_output" => read_command_output_tool(&scope, args).await,
+                "get_effective_capabilities" => get_effective_capabilities_tool(&scope, args).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -1320,6 +1849,7 @@ mod tests {
             session_id: claimed.session_id.clone(),
             lease_generation: claimed.lease_generation,
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
         let listed = invoke(&scope, "tools/list", json!({})).await;
         for name in ["search_contexts", "read_context_record", "suggest_skill"] {
@@ -1479,6 +2009,7 @@ mod tests {
             session_id: claimed.session_id.clone(),
             lease_generation: claimed.lease_generation,
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         let bad = invoke(
@@ -1658,12 +2189,14 @@ mod tests {
                 "get_workspace_environment",
                 "list_plugins",
                 "list_hotspots",
+                "create_thread",
                 "control_desktop_ui",
                 "list_external_providers",
                 "list_external_sessions",
                 "read_external_session",
                 "list_command_receipts",
                 "read_command_output",
+                "get_effective_capabilities",
             ]
         );
 
@@ -1786,6 +2319,7 @@ mod tests {
             lease_generation: task.lease_generation,
             session_id: Some("ses_1".into()),
             active: conn.active.clone(),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
         drop(conn);
         let revoked_err = create(
@@ -1894,6 +2428,7 @@ mod tests {
             lease_generation: 1,
             session_id: Some("ses_isolated".into()),
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
@@ -1974,6 +2509,7 @@ mod tests {
             session_id: claimed.session_id.clone(),
             lease_generation: claimed.lease_generation,
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         // Live claimed owner turn succeeds.
@@ -2083,6 +2619,7 @@ mod tests {
             lease_generation: t.lease_generation,
             session_id: Some("sess-cmd".into()),
             active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
         };
 
         let store = s.tool_output_store().unwrap();
@@ -2200,5 +2737,646 @@ mod tests {
         assert_eq!(payload_after["commands"].as_array().unwrap().len(), 2);
         assert_eq!(payload_after["commands"][1]["exit_code"], 0);
         assert_eq!(payload_after["commands"][1]["has_stderr_warning"], true);
+    }
+
+    #[tokio::test]
+    async fn effective_capabilities_report_versions_filters_and_reconnect_refresh() {
+        use crate::context_recall::tests::state;
+
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = state().await;
+        root.accounts = Arc::new(accounts::AccountRegistry::new(
+            Some(dir.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        root.accounts
+            .create_account("work", None, Default::default(), false)
+            .unwrap();
+        let isolated = root.for_account_id("work").await.unwrap();
+        let scope = Scope {
+            state: isolated,
+            agent: "voice_agent".into(),
+            run: "run_voice_1".into(),
+            lease_generation: 1,
+            session_id: Some("ses_voice_1".into()),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // 1. Initialize with a mismatched client version.
+        invoke(
+            &scope,
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "clientInfo": { "name": "dcc-buddy-voice", "version": "0.0.1-old" }
+            }),
+        )
+        .await;
+
+        let listed = invoke(&scope, "tools/list", json!({})).await;
+        let listed_names: Vec<String> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(listed_names.contains(&"get_effective_capabilities".to_string()));
+
+        let cap_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(cap_resp["isError"], false);
+        let cap: Value =
+            serde_json::from_str(cap_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+
+        assert_eq!(
+            cap["versions"]["service_version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            cap["versions"]["tool_contract_version"],
+            TOOL_CONTRACT_VERSION
+        );
+        assert_eq!(cap["versions"]["protocol_version"], "2024-11-05");
+        assert_eq!(cap["versions"]["client_version"], "0.0.1-old");
+        assert_eq!(cap["versions"]["version_match"], "mismatch");
+        // No desktop client connected yet -> workspace offline and freshness stale.
+        assert_eq!(cap["freshness"]["stale"], true);
+        assert_eq!(cap["freshness"]["session_active"], true);
+        assert_eq!(cap["domains"]["workspace"]["state"], "offline");
+        assert_eq!(cap["domains"]["workspace"]["read"], false);
+        assert_eq!(cap["domains"]["workspace"]["write"], false);
+
+        // Restricted voice session: external_sessions and context_recall are filtered.
+        assert_eq!(cap["scope"]["account_scoped"], true);
+        assert_eq!(cap["domains"]["external_sessions"]["state"], "filtered");
+        assert_eq!(cap["domains"]["external_sessions"]["read"], false);
+        assert_eq!(cap["domains"]["context_recall"]["state"], "filtered");
+        assert_eq!(cap["domains"]["context_recall"]["read"], false);
+
+        // Available list matches actual tools/list exactly.
+        let available: Vec<String> = cap["tools"]["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(available, listed_names);
+
+        let unavailable: Vec<&str> = cap["tools"]["unavailable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        for missing in [
+            "list_external_providers",
+            "list_external_sessions",
+            "read_external_session",
+            "suggest_skill",
+            "search_contexts",
+            "read_context_record",
+            "control_desktop_ui",
+        ] {
+            assert!(unavailable.contains(&missing), "missing {missing}");
+        }
+
+        // Caller-supplied client_version must not override negotiated version.
+        let spoof_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "get_effective_capabilities",
+                "arguments": { "client_version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await;
+        assert_eq!(spoof_resp["isError"], false);
+        let spoof: Value =
+            serde_json::from_str(spoof_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(spoof["versions"]["client_version"], "0.0.1-old");
+        assert_eq!(
+            spoof["versions"]["requested_client_version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(spoof["versions"]["version_match"], "mismatch");
+
+        // Invalid arguments are rejected by deny_unknown_fields / strict typing.
+        let bad_field = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "get_effective_capabilities",
+                "arguments": { "unexpected": true }
+            }),
+        )
+        .await;
+        assert_eq!(bad_field["isError"], true);
+        let bad_type = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "get_effective_capabilities",
+                "arguments": { "refresh": "yes" }
+            }),
+        )
+        .await;
+        assert_eq!(bad_type["isError"], true);
+
+        // Snapshot without live subscriber -> workspace stale (read-only) with supported_actions.
+        scope
+            .state
+            .surface_bridge
+            .update_snapshot(surface_bridge::SurfaceSnapshot {
+                client_id: "desktop-1".into(),
+                app_name: "DCC Buddy".into(),
+                supported_actions: vec!["open_url".into(), "navigate_view".into()],
+                ..Default::default()
+            })
+            .await;
+        let stale_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": { "refresh": true } }),
+        )
+        .await;
+        assert_eq!(stale_resp["isError"], false);
+        let stale_cap: Value =
+            serde_json::from_str(stale_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stale_cap["domains"]["workspace"]["state"], "stale");
+        assert_eq!(stale_cap["domains"]["workspace"]["read"], true);
+        assert_eq!(stale_cap["domains"]["workspace"]["write"], false);
+        assert_eq!(
+            stale_cap["domains"]["workspace"]["supported_actions"],
+            json!(["open_url", "navigate_view"])
+        );
+
+        // Scope without session_id -> command_receipts is unsupported.
+        let no_session_scope = Scope {
+            state: scope.state.clone(),
+            agent: "voice_agent".into(),
+            run: "run_voice_2".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+        let no_ses_resp = invoke(
+            &no_session_scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(no_ses_resp["isError"], false);
+        let no_ses_cap: Value =
+            serde_json::from_str(no_ses_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(no_ses_cap["versions"]["protocol_version"], "unknown");
+        assert_eq!(
+            no_ses_cap["domains"]["command_receipts"]["state"],
+            "unsupported"
+        );
+        assert_eq!(no_ses_cap["domains"]["command_receipts"]["read"], false);
+        let no_ses_unavail: Vec<&str> = no_ses_cap["tools"]["unavailable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert!(no_ses_unavail.contains(&"list_command_receipts"));
+        assert!(no_ses_unavail.contains(&"read_command_output"));
+
+        // 2. Refresh on reconnect with matching client version and newer protocol.
+        invoke(
+            &scope,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "clientInfo": { "name": "dcc-buddy-voice", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await;
+
+        let refreshed_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_effective_capabilities", "arguments": { "refresh": true } }),
+        )
+        .await;
+        assert_eq!(refreshed_resp["isError"], false);
+        let refreshed: Value =
+            serde_json::from_str(refreshed_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(refreshed["versions"]["protocol_version"], "2025-11-25");
+        assert_eq!(refreshed["versions"]["version_match"], "matched");
+        assert_eq!(refreshed["freshness"]["refreshed"], true);
+    }
+
+    #[tokio::test]
+    async fn create_thread_creates_empty_deduplicates_and_respects_state() {
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_thread_1".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // 1. Creates an empty titled thread without dispatching messages.
+        let created_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created_resp["isError"], false);
+        let created: Value =
+            serde_json::from_str(created_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_id = created["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["dispatched"], false);
+        assert_eq!(created["deduplicated"], false);
+        assert_eq!(created["gitBranch"], "feat/lighting");
+        assert!(state
+            .store
+            .list_messages(&first_id)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 2. Repeated request with matching title, project_dir, agent_id, git_branch deduplicates.
+        let dup_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(dup_resp["isError"], false);
+        let dup: Value =
+            serde_json::from_str(dup_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dup["sessionId"], first_id);
+        assert_eq!(dup["gitBranch"], "feat/lighting");
+        assert_eq!(dup["deduplicated"], true);
+
+        // 3. Different git_branch creates a new thread instead of colliding.
+        let branch_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/other"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(branch_resp["isError"], false);
+        let other: Value =
+            serde_json::from_str(branch_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let other_id = other["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(other_id, first_id);
+        assert_eq!(other["gitBranch"], "feat/other");
+        assert_eq!(other["deduplicated"], false);
+
+        // 4. Archived session is skipped by deduplication.
+        let first_session = state.store.get_session(&first_id).await.unwrap().unwrap();
+        crate::apply_session_meta_patch(
+            &state,
+            &first_session,
+            crate::UpdateSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let after_archive_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_archive_resp["isError"], false);
+        let after_archive: Value =
+            serde_json::from_str(after_archive_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(after_archive["sessionId"].as_str().unwrap(), first_id);
+        assert_eq!(after_archive["deduplicated"], false);
+
+        // 5. Non-empty session is skipped by deduplication.
+        let active_id = after_archive["sessionId"].as_str().unwrap().to_string();
+        state
+            .store
+            .append_message(&cuemesh_core::MessageRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: active_id.clone(),
+                role: "user".into(),
+                content: "hello".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                context: None,
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        let after_msg_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_msg_resp["isError"], false);
+        let after_msg: Value =
+            serde_json::from_str(after_msg_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(after_msg["sessionId"].as_str().unwrap(), active_id);
+        assert_eq!(after_msg["deduplicated"], false);
+
+        // 6. Deleted empty session is skipped by deduplication.
+        let deleted_id = after_msg["sessionId"].as_str().unwrap().to_string();
+        let (revision, current_map) = crate::load_session_threads_meta(&state).await.unwrap();
+        let mut entry = current_map
+            .get(&deleted_id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("deleted".into(), json!(true));
+        let mut patch = serde_json::Map::new();
+        patch.insert(deleted_id.clone(), Value::Object(entry));
+        state
+            .store
+            .merge_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+            .unwrap();
+        let after_delete_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_delete_resp["isError"], false);
+        let after_delete: Value =
+            serde_json::from_str(after_delete_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(after_delete["sessionId"].as_str().unwrap(), deleted_id);
+        assert_eq!(after_delete["deduplicated"], false);
+    }
+
+    #[tokio::test]
+    async fn open_session_tab_validates_target_and_defaults() {
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_tab_1".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // Missing session is rejected.
+        let missing = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": "non-existent" }
+            }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+
+        // Create an active session and open it alongside (default right pane, preserve_call).
+        let session = crate::open_session_for_agent(&state, "buddy")
+            .await
+            .unwrap();
+        let open_default = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": session.id }
+            }),
+        )
+        .await;
+        assert_eq!(open_default["isError"], false);
+        let payload: Value =
+            serde_json::from_str(open_default["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["deliveredSubscribers"], 0);
+        assert_eq!(payload["action"], "open_session_tab");
+        assert_eq!(payload["params"]["pane"], "right");
+        assert_eq!(payload["params"]["activate"], false);
+        assert_eq!(payload["params"]["preserveCall"], true);
+
+        // Explicit main-thread switch.
+        let open_main = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": {
+                    "action": "open_session_tab",
+                    "session_id": session.id,
+                    "pane": "main",
+                    "activate": true,
+                    "preserve_call": false
+                }
+            }),
+        )
+        .await;
+        assert_eq!(open_main["isError"], false);
+        let main_payload: Value =
+            serde_json::from_str(open_main["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(main_payload["params"]["pane"], "main");
+        assert_eq!(main_payload["params"]["activate"], true);
+        assert_eq!(main_payload["params"]["preserveCall"], false);
+
+        // Actions dispatched while disconnected are still recorded in bridge history.
+        let history = state.surface_bridge.history_snapshot().await;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].action, "open_session_tab");
+        assert_eq!(history[0].params["sessionId"], session.id);
+        assert_eq!(history[0].params["pane"], "right");
+        assert_eq!(history[0].params["activate"], false);
+        assert_eq!(history[0].params["preserveCall"], true);
+        assert_eq!(history[1].action, "open_session_tab");
+        assert_eq!(history[1].params["sessionId"], session.id);
+        assert_eq!(history[1].params["pane"], "main");
+        assert_eq!(history[1].params["activate"], true);
+        assert_eq!(history[1].params["preserveCall"], false);
+
+        // Deleted session is rejected.
+        let deleted_session = crate::open_session_for_agent(&state, "buddy")
+            .await
+            .unwrap();
+        let (revision, current_map) = crate::load_session_threads_meta(&state).await.unwrap();
+        let mut entry = current_map
+            .get(&deleted_session.id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("deleted".into(), json!(true));
+        let mut patch = serde_json::Map::new();
+        patch.insert(deleted_session.id.clone(), Value::Object(entry));
+        state
+            .store
+            .merge_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+            .unwrap();
+        let deleted = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": deleted_session.id }
+            }),
+        )
+        .await;
+        assert_eq!(deleted["isError"], true);
+
+        // Archived session is rejected.
+        crate::apply_session_meta_patch(
+            &state,
+            &session,
+            crate::UpdateSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let archived = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": session.id }
+            }),
+        )
+        .await;
+        assert_eq!(archived["isError"], true);
     }
 }
