@@ -294,6 +294,11 @@ pub fn compile_continuity_layer(state: &AppState, agent_id: &str, display_name: 
 }
 
 pub async fn get_status_value(state: &AppState, agent_id: &str) -> Value {
+    // This status includes a pairing credential. A scoped memory overview
+    // must never initialize or expose it on behalf of an isolated account.
+    if state.account_id != accounts::DEFAULT_ACCOUNT_ID {
+        return Value::Null;
+    }
     let root = personal::workspace_root(state, agent_id);
     let cfg = load_or_init_config(&root);
     let sid = personal::personal_session_id(agent_id);

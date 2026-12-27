@@ -27,6 +27,7 @@ pub use gateway::validate_gateway_registry;
 mod handoff;
 mod harness_runtime;
 mod hotspot_read_state;
+mod identity;
 mod images;
 mod inbox;
 mod integrations;
@@ -179,6 +180,7 @@ pub struct AppState {
     /// Pluggable audit destination for sensitive account operations (ADR 0001).
     pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
     pub(crate) accounts: Arc<accounts::AccountRegistry>,
+    identity: Option<Arc<identity::ExternalIdentity>>,
     // ---- Account-private resources (resolved through `Deref` to `AccountScope`) ----
     /// The active account's isolated resources. Swapping this single `Arc` is
     /// the only thing `for_account_id` does, so a newly scoped resource cannot
@@ -433,7 +435,8 @@ impl AppState {
         &self,
         principal: &cuemesh_core::platform::Principal,
     ) -> Result<Self, ServerError> {
-        self.for_account_id(&principal.tenant_id).await
+        let id = identity::account_id(principal).ok_or(ServerError::Unauthorized)?;
+        self.for_account_id(id).await
     }
 
     /// This state for a request that a Cloud Relay hub forwarded for a remote caller.
@@ -450,7 +453,10 @@ impl AppState {
     /// loopback-only (see [`validate_bind`]). A request forwarded by Cloud Relay
     /// reaches the same router for a remote caller, so it never gets that trust.
     pub(crate) fn allows_anonymous_owner(&self) -> bool {
-        self.token.is_none() && self.ingress == Ingress::Listener && !self.gateway.configured()
+        self.token.is_none()
+            && self.identity.is_none()
+            && self.ingress == Ingress::Listener
+            && !self.gateway.configured()
     }
 
     /// Record the process whose exit ends this service, for status reports.
@@ -559,6 +565,7 @@ impl AppState {
             harness,
             audit,
             accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
+            identity: identity::ExternalIdentity::from_env()?,
             scope,
         })
     }
@@ -1292,6 +1299,11 @@ async fn authenticate(
         return next.run(request).await;
     }
 
+    match identity::scope_request(&state, &mut request).await {
+        Ok(true) => return next.run(request).await,
+        Err(error) => return error.into_response(),
+        Ok(false) => {}
+    }
     if let Some(presented) = extract_presented_account_token(&headers, &request) {
         let Some(principal) = state.accounts.authenticate_token(&presented) else {
             return (
@@ -1319,6 +1331,7 @@ async fn authenticate(
         Some(cuemesh_core::platform::AuthMethod::StaticToken)
     } else if state.allows_anonymous_owner()
         || (state.token.is_none()
+            && state.identity.is_none()
             && state.ingress == Ingress::Listener
             && matches!(
                 request.uri().path(),

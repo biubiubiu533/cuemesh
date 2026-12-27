@@ -21,8 +21,10 @@ reference is sufficient to read a message, a plan, a task, an active memory or a
 ## HTTP
 
 Send the existing owner API token or the isolated account token as a bearer credential
-or in `X-CueMesh-Token`. Use the authenticated API base URL and percent-encode each
-path segment and query value. Do not put credentials in the URL.
+or in `X-CueMesh-Token`. With [external identity](external-identity.md) enabled,
+send a mapped JWT in `Authorization: Bearer`. Use the authenticated API base URL
+and percent-encode each path segment and query value. Do not put credentials
+in the URL.
 
 ```http
 GET /api/v1/contexts/search?q=lighting&clientId=maya&contextId=ses_42&limit=10
@@ -97,7 +99,7 @@ Omit `seq` when following `runReference`, `parentReference` or `receiptReference
 ```
 
 The HTTP handlers require `ScopedState`, an authenticated principal for the same
-tenant and `account:read` or the owner's wildcard. Anonymous loopback and a browser
+account and `account:read` or the owner's wildcard. Anonymous loopback and a browser
 cookie alone cannot read these routes. Only the account's Store is consulted.
 
 The MCP capability is scoped to the active turn. Discovery and calls verify a live

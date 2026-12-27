@@ -727,7 +727,7 @@ pub(crate) struct RecallQuery {
 }
 
 pub(crate) async fn recall_endpoint(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(query): Query<RecallQuery>,
 ) -> Result<Json<Value>, ServerError> {
