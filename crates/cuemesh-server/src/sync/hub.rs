@@ -133,6 +133,12 @@ pub(super) async fn guard(
     };
     match node {
         Ok(node) => {
+            if let Err(error) = state.policy().and_then(|p| {
+                p.device(&format!("sync:{node}"))
+                    .require(crate::Operation::Read)
+            }) {
+                return no_store(error.into_response()).await;
+            }
             request.extensions_mut().insert(NodeId(node));
             let response = next.run(request).await;
             no_store(response).await

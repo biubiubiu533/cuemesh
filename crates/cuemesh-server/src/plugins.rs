@@ -248,7 +248,7 @@ fn registry_entry(entry: &Value) -> Option<Value> {
     }))
 }
 
-fn parse_endpoint(endpoint: &str) -> Option<Url> {
+pub(super) fn parse_endpoint(endpoint: &str) -> Option<Url> {
     let url = Url::parse(endpoint).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.has_host()
@@ -284,6 +284,15 @@ pub(super) async fn set_enabled(
     plugin: &str,
     enabled: bool,
 ) -> Result<(), ServerError> {
+    if enabled {
+        let directory = custom_agents::for_agent(state, agent).await?;
+        let agent = directory.agent(agent)?;
+        state
+            .policy()?
+            .plugin(agent, plugin)
+            .require(Operation::Read)?;
+        state.require_mcp(plugin, None)?;
+    }
     state
         .store
         .set_plugin_enabled(agent, plugin, enabled)
@@ -346,20 +355,38 @@ pub(super) fn resolve_token(scope: &accounts::AccountScope, name: &str) -> Optio
         .filter(|value| value.bytes().all(|b| b.is_ascii_graphic()))
 }
 
-struct ResolvedRemoteMcp {
-    id: String,
-    url: String,
-    token_env: Option<String>,
+pub(super) struct ResolvedRemoteMcp {
+    pub(super) id: String,
+    pub(super) url: String,
+    pub(super) token_env: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct Projection {
     managed: bool,
-    servers: Vec<ResolvedRemoteMcp>,
+    pub(super) servers: Vec<ResolvedRemoteMcp>,
     pub(super) env: Environment,
 }
 
 impl Projection {
+    /// Grant the same live, account-scoped set at admission and at launch.
+    pub(super) async fn for_agent(
+        state: &AppState,
+        directory: &Directory,
+        agent: &AgentManifest,
+        policy: &resource_access::Policy,
+    ) -> Result<Self, ServerError> {
+        let mut overrides = state.store.plugin_overrides(&agent.id).await?;
+        for binding in &agent.mcp_servers.items {
+            let id = &binding.reference;
+            if state.plugin_access(policy, agent, id).access_mode == resource_access::Mode::Disabled
+            {
+                overrides.insert(id.clone(), false);
+            }
+        }
+        Self::resolve(&state.scope, directory, agent, &overrides)
+    }
+
     pub(super) fn resolve(
         scope: &accounts::AccountScope,
         directory: &Directory,
@@ -1367,6 +1394,7 @@ pub(super) async fn query_plugin_availability(
             },
         };
 
+    let policy = state.policy()?;
     let mut entries = Vec::new();
     let mut ready_count = 0usize;
     let mut authorized_count = 0usize;
@@ -1407,12 +1435,17 @@ pub(super) async fn query_plugin_availability(
         let is_bound = binding.is_some();
 
         use crate::plugin_capability::{effective_capability_for, EffectiveCapability};
+        let ceiling = agent.map_or_else(
+            || policy.mcp(&entry.id),
+            |agent| state.plugin_access(&policy, agent, &entry.id),
+        );
         let (enabled, cap) = match (agent, binding) {
             (Some(agent), Some(binding)) => {
-                effective_capability_for(state, agent, binding, entry, &overrides).await
+                effective_capability_for(state, agent, binding, entry, &overrides, &ceiling).await
             }
             _ => (false, EffectiveCapability::Disabled),
         };
+        let access = ceiling.clone().binding(&entry.id, enabled);
         let transport_supported = cap != EffectiveCapability::Unsupported;
         let connectable = matches!(
             cap,
@@ -1421,7 +1454,10 @@ pub(super) async fn query_plugin_availability(
         let (mut readiness, mut reason, mut remediation) =
             classify_plugin_diagnostic(cap, transport_supported, connectable, host_offline);
 
-        if cap == crate::plugin_capability::EffectiveCapability::Disabled && !is_bound {
+        if ceiling.access_mode == resource_access::Mode::Disabled {
+            reason = Some("disabled: resource access policy blocks this binding");
+            remediation = Some("Ask the operator to review the resource policy before retrying.");
+        } else if cap == crate::plugin_capability::EffectiveCapability::Disabled && !is_bound {
             reason = Some("disabled: plugin is installed or declared but not bound to this agent");
             remediation =
                 Some("Bind this plugin to the agent in its configuration before enabling it.");
@@ -1461,6 +1497,8 @@ pub(super) async fn query_plugin_availability(
             "host": host_filter,
             "installed": is_installed,
             "bound": is_bound,
+            "access_mode": access.access_mode,
+            "access_source": access.access_source,
             "enabled": enabled,
             "capability": cap,
             "readiness": readiness,

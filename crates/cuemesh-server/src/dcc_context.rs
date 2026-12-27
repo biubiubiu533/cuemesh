@@ -74,12 +74,18 @@ pub(super) fn requested_pid(value: Option<&Value>) -> Result<Option<u32>, Server
 }
 
 pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    state.require_dcc(None, Operation::Read)?;
     let instances = state.dcc_mcp_adapter.live_instances().await?;
     let mut views = instances
         .iter()
         .filter_map(InstanceView::from_gateway)
         .collect::<Vec<_>>();
     views.sort_unstable_by_key(|instance| (instance.app, instance.label, instance.id));
+    let policy = state.policy()?;
+    let mut views = json!(views);
+    for view in views.as_array_mut().into_iter().flatten() {
+        policy.dcc(view["id"].as_str()).annotate(view);
+    }
     Ok(Json(json!({ "instances": views })))
 }
 
@@ -115,6 +121,7 @@ pub(super) async fn confirm_turn_skill(
     if ctx["kind"] != "dcc" || ctx["attrs"]["dcc_lock"] != id {
         return Err(invalid());
     }
+    state.require_dcc(Some(id), Operation::Read)?;
     match state
         .dcc_mcp_adapter
         .confirm_instance_skill(app, id, pid, skill)
@@ -145,6 +152,7 @@ pub(super) async fn verify_run_host(
     let app = ctx["app"]
         .as_str()
         .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
+    state.require_dcc(Some(id), Operation::Read)?;
     state
         .dcc_mcp_adapter
         .verify_local_instance(app, id, pid)
@@ -208,6 +216,7 @@ pub(super) async fn canvas(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
+    state.require_dcc(Some(&id), Operation::Read)?;
     let context = state.dcc_mcp_adapter.instance_canvas(&id).await?;
     let view: CanvasView = serde_json::from_value(context)
         .map_err(|_| AdapterError::Failed("DCC-MCP returned an invalid canvas snapshot".into()))?;
@@ -223,6 +232,7 @@ pub(super) async fn skills(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
+    state.require_dcc(Some(&id), Operation::Read)?;
     let skills = state.dcc_mcp_adapter.instance_skills(&id).await?;
     Ok(Json(json!({"instance_id":id,"skills":skills})))
 }
@@ -238,6 +248,7 @@ pub(super) async fn load_skill(
     Path(id): Path<String>,
     Json(skill): Json<SkillRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    state.require_dcc(Some(&id), Operation::Change)?;
     state
         .dcc_mcp_adapter
         .activate_instance_skill(&id, &skill.name)
@@ -268,6 +279,7 @@ pub(super) async fn capture(
             ));
         }
     };
+    state.require_dcc(query.instance_id.as_deref(), Operation::Read)?;
     let live = state.dcc_mcp_adapter.live_instances().await?;
     let mut matches = live.iter().filter(|item| selector.matches(item));
     let target = matches
@@ -281,6 +293,7 @@ pub(super) async fn capture(
     let instance = InstanceView::from_gateway(target).ok_or_else(|| {
         ServerError::BadGateway("DCC-MCP response has no instance identity".into())
     })?;
+    state.require_dcc(Some(instance.id), Operation::Read)?;
     let mut attrs = json!({
         "gateway_session": instance.id,
         "dcc_lock": instance.id,

@@ -7,6 +7,8 @@ pub mod live;
 mod local_model;
 pub use local_model::local_agent_model;
 mod db;
+mod deployment;
+pub use deployment::deployment_key;
 mod feed;
 mod subscription_migration;
 mod subscriptions;
@@ -1550,6 +1552,20 @@ impl Store for RelationalStore {
 
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
+        // Explicit workers own an attempt from creation. Insert its immutable
+        // snapshot and receipt atomically, without a prompt or a scheduler lease.
+        if task.kind == "node_execution" && task.deployment_admission.is_some() {
+            let transaction = connection.begin(true)?;
+            turns::insert_task(&transaction, task)?;
+            deployment::claim(
+                &transaction,
+                &mut task.clone(),
+                task.attempts,
+                task.lease_generation,
+            )?;
+            transaction.commit()?;
+            return Ok(());
+        }
         connection.execute(
             &format!("INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason, notify_outcome=excluded.notify_outcome"),
             params![
@@ -1875,6 +1891,7 @@ impl Store for RelationalStore {
              waiting_reason = NULL WHERE id = ?6",
             params![attempts, lease_until, lease_owner, now, generation, task.id],
         )?;
+        deployment::claim(&transaction, &mut task, attempts, generation)?;
         handoff::transition(&transaction, &task, "running", None, now)?;
         transaction.commit()?;
         task.status = "running".to_string();
@@ -2445,6 +2462,7 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         thread_id: row.get(5)?,
         worker_id: row.get(6)?,
         execution_dir: row.get(7)?,
+        deployment_admission: None,
         prompt: row.get(8)?,
         status: row.get(9)?,
         attempts: row.get(10)?,
@@ -2887,6 +2905,7 @@ mod tests {
                 thread_id: Some("thread".to_string()),
                 worker_id: None,
                 execution_dir: None,
+                deployment_admission: None,
                 options_json: None,
                 context: None,
                 prompt: "hello".to_string(),
@@ -2971,6 +2990,7 @@ mod tests {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "Workflow".into(),
             options_json: None,
             context: Some(serde_json::json!({"instance_id":"blender-a"})),
@@ -3135,6 +3155,7 @@ mod tests {
                 thread_id: Some(id.into()),
                 worker_id: None,
                 execution_dir: None,
+                deployment_admission: None,
                 prompt: "edit scene".into(),
                 options_json: None,
                 context: Some(attrs),
@@ -3299,6 +3320,7 @@ mod tests {
                         thread_id: None,
                         worker_id: None,
                         execution_dir: None,
+                        deployment_admission: None,
                         options_json: None,
                         context: None,
                     },
@@ -3482,6 +3504,7 @@ mod tests {
             thread_id: Some("session".into()),
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "inspect".into(),
             options_json: Some(json!({"model": "sonnet"}).to_string()),
             context: None,
@@ -3615,6 +3638,7 @@ mod tests {
             thread_id: Some("session".into()),
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "inspect".into(),
             options_json: None,
             context: None,

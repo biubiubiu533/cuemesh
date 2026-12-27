@@ -10,10 +10,13 @@ pub(super) async fn load_or_create(
     run_id: &str,
     attempt: i64,
     create: bool,
+    supplied: Option<&super::access::Admission>,
 ) -> Result<TaskRecord> {
     let session_id = format!("session_{run_id}");
-    if let Some(task) = state.store.get_task(run_id).await? {
+    if let Some(mut task) = state.store.get_task(run_id).await? {
         if task.kind != TASK_KIND
+            || task.agent_id != TASK_KIND
+            || task.worker_id.as_deref() != Some(&binding.node_id)
             || task.attempts != attempt
             || task.session_id.as_deref() != Some(session_id.as_str())
         {
@@ -28,11 +31,29 @@ pub(super) async fn load_or_create(
         )
         .map_err(|_| Fault::JournalUnavailable)?;
         binding.verify(&saved)?;
+        let (_, ledger) = state
+            .store
+            .settings(&cuemesh_persist::deployment_key(run_id))
+            .await?;
+        if ledger["attempts"]
+            != json!([{"attempt": attempt, "generation": 0, "runtime": TASK_KIND}])
+        {
+            return Err(Fault::NodeContractMismatch);
+        }
+        task.deployment_admission = ledger.get("snapshots").cloned();
+        let saved = super::access::Admission::from_task(&task)?;
+        if supplied.is_some_and(|admission| admission != &saved) {
+            return Err(Fault::NodeContractMismatch);
+        }
         return Ok(task);
     }
     if !create || attempt != 1 {
         return Err(Fault::AttemptMismatch);
     }
+    let admission = match supplied {
+        Some(admission) => admission.clone(),
+        None => super::access::Admission::new(state, binding)?,
+    };
     let ts = now();
     let session = SessionRecord {
         id: session_id.clone(),
@@ -54,6 +75,7 @@ pub(super) async fn load_or_create(
         execution_dir: None,
         options_json: None,
         context: Some(json!({"node_binding":binding})),
+        deployment_admission: Some(json!({(TASK_KIND): admission})),
         prompt: "Execution node workspace".into(),
         // Explicit operations, never a prompt scheduler lease. A running
         // prompt with no lease would be reclaimed and potentially replayed.

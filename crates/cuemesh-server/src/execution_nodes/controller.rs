@@ -142,7 +142,9 @@ pub(crate) fn http_status(result: &MeshDispatchResult) -> StatusCode {
     match result.status.as_str() {
         "node_not_found" => StatusCode::NOT_FOUND,
         "invalid_request" => StatusCode::BAD_REQUEST,
-        "denied" => StatusCode::FORBIDDEN,
+        "denied" | "resource_disabled" | "resource_read_only" | "isolation_required" => {
+            StatusCode::FORBIDDEN
+        }
         "instance_changed"
         | "attempt_mismatch"
         | "execution_node_mismatch"
@@ -271,8 +273,15 @@ async fn admit(
             cuemesh_lifecycle::LockError::Held => Fault::RunBusy,
             _ => Fault::JournalUnavailable,
         })?;
-    let task =
-        task::load_or_create(state, b, &run_id, 1, matches!(operation, Action::Prepare)).await?;
+    let task = task::load_or_create(
+        state,
+        b,
+        &run_id,
+        1,
+        matches!(operation, Action::Prepare),
+        None,
+    )
+    .await?;
     result.task_id = Some(run_id);
     result.session_id = task.session_id.clone();
     let request = bind_request(&task, req, b, operation)?;
@@ -335,6 +344,7 @@ async fn select_run(
     let attempt = fields.remove("attempt");
     let operation: Action = serde_json::from_value(args).map_err(|_| Fault::InvalidRequest)?;
     operation.validate()?;
+    super::access::live(state, b, &operation)?;
     let prepare = matches!(operation, Action::Prepare);
     let run_id = if prepare {
         if run.is_some() || attempt.is_some() || req.workspace.is_some() {
@@ -396,6 +406,7 @@ fn bind_request(
         return Err(Fault::RunStopped);
     }
     let request = Request {
+        admission: super::access::Admission::from_task(task)?,
         protocol: PROTOCOL.into(),
         nonce: Uuid::new_v4().simple().to_string(),
         binding: b.clone(),
@@ -451,6 +462,7 @@ async fn execute(
     node: &Node,
     request: &Request,
 ) -> Result<Snapshot> {
+    super::access::check(state, request, true)?;
     let session = task.session_id.as_deref().ok_or(Fault::AttemptMismatch)?;
     if matches!(request.operation, Action::Teardown) {
         return sandbox::teardown(state, task, request).await;

@@ -250,12 +250,19 @@ pub(crate) fn summary_snapshot(state: &AppState) -> Value {
         });
     }
     let specs = state.custom_runtimes.list();
+    let policy = state.policy();
     let items: Vec<Value> = specs
         .into_iter()
         .map(|spec| {
             let health = state.custom_runtimes.health_of(&spec.id);
             let projected_agent = spec.to_agent_manifest().is_some();
+            let access = policy
+                .as_ref()
+                .map(|p| p.custom_runtime(&spec))
+                .unwrap_or_else(|_| crate::resource_access::Decision::unavailable());
             json!({
+                "access_mode": access.access_mode,
+                "access_source": access.access_source,
                 "id": spec.id,
                 "name": spec.name,
                 "kind": spec.kind,
@@ -321,7 +328,13 @@ pub(crate) fn is_host_admin(state: &AppState, principal: Option<&Principal>) -> 
 fn runtime_envelope(state: &AppState, spec: CustomRuntimeSpec) -> Value {
     let health = state.custom_runtimes.health_of(&spec.id);
     let projected_agent = spec.to_agent_manifest().is_some();
+    let access = state
+        .policy()
+        .map(|p| p.custom_runtime(&spec))
+        .unwrap_or_else(|_| crate::resource_access::Decision::unavailable());
     json!({
+        "access_mode": access.access_mode,
+        "access_source": access.access_source,
         "spec": spec,
         "health": health,
         "projected_agent": projected_agent,
@@ -557,17 +570,33 @@ async fn probe_runtime(
 }
 
 pub(crate) async fn probe_runtime_by_id(state: &AppState, id: &str) -> Result<Value, ServerError> {
+    let policy = state.policy()?;
+    policy.node("local").require(crate::Operation::Read)?;
+    policy.runtime(id).require(crate::Operation::Read)?;
     let spec = state
         .custom_runtimes
         .get(id)
         .ok_or_else(|| ServerError::NotFound(format!("custom runtime '{id}'")))?;
     let started = Instant::now();
+    if spec.kind == CustomRuntimeKind::McpRemote {
+        state.require_mcp(id, None)?;
+    }
     let mut snapshot = match spec.kind {
-        CustomRuntimeKind::CodexAppServer => probe_codex_app_server(&spec).await,
+        CustomRuntimeKind::CodexAppServer => {
+            probe_codex_app_server(&spec, state.runtime_home()?).await
+        }
         CustomRuntimeKind::AcpCli => probe_acp_cli(&spec),
         CustomRuntimeKind::ModelApi => probe_model_api(&state.registry_client, &spec).await,
         CustomRuntimeKind::McpRemote => probe_mcp_remote(&state.registry_client, &spec).await,
-        CustomRuntimeKind::WorkTracker => probe_work_tracker(&state.registry_client, &spec).await,
+        CustomRuntimeKind::WorkTracker => {
+            let driver = spec.config["driver"]
+                .as_str()
+                .unwrap_or("generic")
+                .trim()
+                .to_ascii_lowercase();
+            state.require_tracker(id, &driver, crate::Operation::Read)?;
+            probe_work_tracker(&state.registry_client, &spec, &state.runtime_launch()?).await
+        }
         CustomRuntimeKind::A2aPeer => probe_a2a_peer(&state.registry_client, &spec).await,
     };
     snapshot.latency_ms = Some(started.elapsed().as_millis() as u64);
@@ -732,7 +761,10 @@ async fn tcp_reachable_for_url(raw_url: &str) -> Option<bool> {
     }
 }
 
-async fn probe_codex_app_server(spec: &CustomRuntimeSpec) -> RuntimeHealthSnapshot {
+async fn probe_codex_app_server(
+    spec: &CustomRuntimeSpec,
+    home: Option<crate::isolation::RuntimeHome>,
+) -> RuntimeHealthSnapshot {
     let cfg = spec.config.as_object();
     let binary = cfg
         .and_then(|c| c.get("binary_path"))
@@ -741,11 +773,13 @@ async fn probe_codex_app_server(spec: &CustomRuntimeSpec) -> RuntimeHealthSnapsh
     let resolved_bin = resolve_executable(binary);
     let binary_exists = resolved_bin.is_some();
 
-    let codex_home = cfg
-        .and_then(|c| c.get("codex_home"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let isolated = home.map(|h| h.home.join(".codex"));
+    let codex_home = isolated.as_ref().and_then(|p| p.to_str()).or_else(|| {
+        cfg.and_then(|c| c.get("codex_home"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
 
     let mut details = BTreeMap::new();
     details.insert("binary_exists".into(), json!(binary_exists));
@@ -997,6 +1031,7 @@ async fn probe_mcp_remote(
 async fn probe_work_tracker(
     client: &reqwest::Client,
     spec: &CustomRuntimeSpec,
+    launch: &crate::agent_env::Launch,
 ) -> RuntimeHealthSnapshot {
     let cfg = spec.config.as_object();
     let driver = cfg
@@ -1081,9 +1116,23 @@ async fn probe_work_tracker(
             let resolved = resolve_executable(bin);
             if let Some(exe) = resolved {
                 details.insert("resolved_binary".into(), json!(exe));
+                let mut command = tokio::process::Command::new(&exe);
+                if launch.configure_base(&mut command).is_err() {
+                    return RuntimeHealthSnapshot {
+                        status: RuntimeHealthStatus::Degraded,
+                        checked_at: now(),
+                        latency_ms: None,
+                        detected_endpoint: None,
+                        detected_models: Vec::new(),
+                        details,
+                        message: Some("runtime home unavailable".into()),
+                    };
+                }
+                #[cfg(windows)]
+                command.creation_flags(0x0800_0000);
                 let version_out = timeout(
                     Duration::from_secs(3),
-                    tokio::process::Command::new(&exe).arg("--version").output(),
+                    command.kill_on_drop(true).arg("--version").output(),
                 )
                 .await;
                 if let Ok(Ok(out)) = version_out {

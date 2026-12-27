@@ -126,12 +126,16 @@ pub async fn tick_scheduler_for(state: &AppState) {
     };
 
     // A failed probe is unknown, not proof that every host disconnected.
-    let live = state
-        .dcc_mcp_adapter
-        .live_instances()
-        .await
-        .ok()
-        .map(|instances| Topology::from_live(&instances));
+    let live = if state.require_dcc(None, crate::Operation::Read).is_ok() {
+        state
+            .dcc_mcp_adapter
+            .live_instances()
+            .await
+            .ok()
+            .map(|instances| Topology::from_live(&instances))
+    } else {
+        None
+    };
     let all_tasks = state.store.list_tasks().await.ok();
 
     let local_now = Local::now();

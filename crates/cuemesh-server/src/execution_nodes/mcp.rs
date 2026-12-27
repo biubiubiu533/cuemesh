@@ -51,16 +51,14 @@ pub(super) struct Forward<'a> {
 }
 
 impl<'a> Forward<'a> {
-    pub fn authorize(node: &'a Node, tool: &str) -> Result<Self> {
+    pub fn authorize(state: &crate::AppState, node: &'a Node, tool: &str) -> Result<Self> {
         validate_route(tool, &Value::Null)?;
         let grant = node
             .mcp
             .as_ref()
             .filter(|g| g.tools.iter().any(|t| t == tool))
             .ok_or(Fault::McpUnavailable)?;
-        let token = std::env::var(&grant.token_env)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
+        let token = crate::plugins::resolve_token(&state.scope, &grant.token_env)
             .ok_or(Fault::McpUnavailable)?;
         Self::new(node, token)
     }

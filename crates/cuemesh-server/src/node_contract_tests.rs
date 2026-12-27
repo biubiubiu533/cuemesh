@@ -44,6 +44,7 @@ async fn insert_running_task(state: &AppState, run_id: &str) {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             options_json: None,
             context: None,
             prompt: "verify run approval".into(),

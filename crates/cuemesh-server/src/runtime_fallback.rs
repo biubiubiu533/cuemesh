@@ -405,6 +405,7 @@ pub(crate) fn classify_failure(
     }
     match error {
         ServerError::DccTargetChanged
+        | ServerError::AccessDenied(_)
         | ServerError::Persist(_)
         | ServerError::Conflict(_)
         | ServerError::PreconditionRequired => None,
@@ -560,6 +561,7 @@ mod tests {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "do work".into(),
             options_json: None,
             context: Some(context),

@@ -203,9 +203,16 @@ async fn minute_tick_uses_the_saved_policy_without_inference() {
     );
     let clock = clock.with_personal_directory(base);
     personal::tick_scheduler_for(&clock).await;
-    let run = f.execute().await;
+    // The scheduler admitted this task under the clock's account. Running
+    // it under the fixture owner's identity must not be permitted.
+    let task = f.claim().await;
+    assert!(crate::deployment::for_attempt(&f.state, &task)
+        .await
+        .is_err());
+    conversations::execute_task(&clock, task.clone()).await;
+    let run = clock.store.get_task(&task.id).await.unwrap().unwrap();
     assert_eq!(run.source, "schedule");
-    assert_eq!(run.status, "completed");
+    assert_eq!(run.status, "completed", "{:?}", run.last_error);
     assert_eq!(serde_json::to_value(run.notification()).unwrap(), "silent");
     assert_eq!(f.get(path).await["schedules"][0]["last_run_id"], run.id);
     assert_eq!(f.get("inbox").await["items"], json!([]));

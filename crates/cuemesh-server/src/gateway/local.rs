@@ -209,11 +209,13 @@ pub(crate) async fn project(
     let target = checkpoint["target"]
         .as_str()
         .ok_or(ServerError::Forbidden)?;
+    state.scope_entrypoints(set)?;
     let fingerprint = runtime_fingerprint(set, target).map_err(|_| ServerError::Forbidden)?;
     if checkpoint["fingerprint"] != fingerprint {
         return Err(ServerError::Conflict("gateway runtime changed".into()));
     }
     let mut agent = set.agent(target).ok_or(ServerError::Forbidden)?.clone();
+    agent.tags.push(format!("cuemesh:runtime-source:{target}"));
     agent.id = id.to_owned();
     if let Some(entry) = agent.entrypoints.get_mut("acp") {
         // spawn_agent_process disables implicit permission selection for this
@@ -336,6 +338,10 @@ async fn tools(
         .await
         .map_err(status)?;
     let agent = enabled_agent(directory.set(), target)?;
+    state
+        .require_provider(agent, crate::Operation::Read)
+        .map_err(status)?;
+    state.require_mcp(&input.server_id, None).map_err(status)?;
     if agent.capabilities.tools == Capability::Unsupported
         || agent.capabilities.mcp == Capability::Unsupported
     {

@@ -105,6 +105,11 @@ where
     let db = open().await;
     db.migrate().await.unwrap();
     incoming.id = "admitted".into();
+    // The store transports these server-owned snapshots opaquely, in the
+    // same transaction as the inbox event and session provenance.
+    let deployment = cuemesh_persist::deployment_key(&incoming.id);
+    let snapshots = json!({"recovery-agent": {"contract": {"execution_node":"local"}}});
+    incoming.deployment_admission = Some(snapshots.clone());
     // Even a failure after the prompt insert must leave the delivery retryable.
     let wrong = SessionProvenance {
         session_id: "another".into(),
@@ -117,6 +122,7 @@ where
     ));
     assert!(!db.channel_event_exists("install", "event").await.unwrap());
     assert!(db.get_task("admitted").await.unwrap().is_none());
+    assert_eq!(db.settings(&deployment).await.unwrap().0, 0);
     let admitted = db
         .enqueue_channel_task("install", "event", &incoming, key, &binding)
         .await
@@ -128,6 +134,12 @@ where
     let db = open().await;
     db.migrate().await.unwrap();
     incoming.id = "duplicate".into();
+    assert_eq!(
+        db.settings(&deployment).await.unwrap().1["snapshots"],
+        snapshots
+    );
+    incoming.deployment_admission =
+        Some(json!({"recovery-agent":{"contract":{"execution_node":"changed"}}}));
     assert!(db.channel_event_exists("install", "event").await.unwrap());
     assert!(!db.channel_event_exists("other", "event").await.unwrap());
     let current = db.settings(&setting).await.unwrap();
@@ -143,6 +155,17 @@ where
         .unwrap()
         .is_none());
     assert!(db.get_task("duplicate").await.unwrap().is_none());
+    assert_eq!(
+        db.settings(&deployment).await.unwrap().1["snapshots"],
+        snapshots
+    );
+    assert_eq!(
+        db.settings(&cuemesh_persist::deployment_key("duplicate"))
+            .await
+            .unwrap()
+            .0,
+        0
+    );
     incoming.id = "another-turn".into();
     let changed = SessionProvenance {
         model: Some("second".into()),
@@ -693,6 +716,11 @@ async fn confirmed_provider_failure_preserves_error_and_does_not_fence_session()
 async fn verify_runtime_fallback_contract(store: &dyn Store) {
     session(store, "fb-clean").await;
     let mut first_run = task("run-fb-clean", "fb-clean");
+    let admission = json!({
+        "recovery-agent": {"contract": {"runtime": "recovery-agent"}},
+        "backup-a": {"contract": {"runtime": "backup-a"}}
+    });
+    first_run.deployment_admission = Some(admission.clone());
     first_run.context = Some(json!({"runtime_fallback": {"runtimes": ["backup-a", "backup-b"]}}));
     store.enqueue_task(&first_run, None).await.unwrap();
 
@@ -701,6 +729,7 @@ async fn verify_runtime_fallback_contract(store: &dyn Store) {
     // lease_generation, fence the old worker, and let backup-a dispatch cleanly.
     let mut attempt1 = claim(store, START, EXPIRE).await;
     assert_eq!(attempt1.attempts, 1);
+    assert_eq!(attempt1.deployment_admission.as_ref(), Some(&admission));
     assert!(store
         .start_prompt_attempt(&attempt1, &msg(&attempt1, START))
         .await
@@ -750,6 +779,18 @@ async fn verify_runtime_fallback_contract(store: &dyn Store) {
     assert_eq!(attempt2.agent_id, "backup-a");
     assert_eq!(attempt2.attempts, 2);
     assert_eq!(attempt2.lease_generation, attempt1.lease_generation + 2);
+    let (_, recorded) = store
+        .settings(&cuemesh_persist::deployment_key(&attempt2.id))
+        .await
+        .unwrap();
+    assert_eq!(recorded["snapshots"], admission);
+    assert_eq!(
+        recorded["attempts"],
+        json!([
+            {"runtime":"recovery-agent","attempt":1,"generation":attempt1.lease_generation},
+            {"runtime":"backup-a","attempt":2,"generation":attempt2.lease_generation}
+        ])
+    );
     assert!(store
         .prepare_prompt_attempt(&attempt2, &msg(&attempt2, LIVE))
         .await

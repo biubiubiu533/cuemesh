@@ -2,6 +2,7 @@
 //! scheduler or a relay tool dispatcher. The controller owns the task stream;
 //! the selected worker owns Git, the process tree and the operation journal.
 
+mod access;
 mod config;
 mod controller;
 mod mcp;
@@ -15,6 +16,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use access::node_access;
 pub(crate) use controller::{dispatch, extend_roster, http_status, reject_indirect};
 pub use worker::serve_one;
 
@@ -40,6 +42,12 @@ type Result<T> = std::result::Result<T, Fault>;
 enum Fault {
     #[error("Direct owner authorization is required for execution nodes")]
     Denied,
+    #[error("Execution resource is disabled or the connecting device has been revoked")]
+    ResourceDisabled,
+    #[error("Execution resource is read_only for this operation")]
+    ResourceReadOnly,
+    #[error("Execution node lacks a matching account workspace and runtime home")]
+    IsolationRequired,
     #[error("Select a configured execution node by its exact ID")]
     NodeNotFound,
     #[error("Invalid execution node registry or worker configuration")]
@@ -196,6 +204,7 @@ struct Request {
     protocol: String,
     nonce: String,
     binding: Binding,
+    admission: access::Admission,
     run_id: String,
     attempt: i64,
     workspace: Option<Workspace>,
@@ -236,6 +245,7 @@ struct Response {
     protocol: String,
     nonce: String,
     binding: Binding,
+    admission_digest: String,
     run_id: String,
     attempt: i64,
     outcome: Result<Snapshot>,

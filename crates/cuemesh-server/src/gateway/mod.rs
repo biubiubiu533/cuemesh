@@ -171,13 +171,33 @@ fn catalog(state: &AppState, registry: &Registry, app: &App, models: bool, query
                 (c.protocol == "multica" && *op == "work.comment") || c.writes.contains(op)
             })
             .collect();
+        let access = connection_access(state, c);
         data.push(json!({
+            "access_mode":access.as_ref().map(|d|json!(d.access_mode)).unwrap_or_else(|_|json!("disabled")),
+            "access_source":access.as_ref().map(|d|d.access_source.as_str()).unwrap_or("policy_unavailable"),
             "alias":b.alias,"protocol":c.protocol,"version":c.version,"capabilities":b.capabilities,
             "connection":c.id,"category":category,"name":name,"aliases":c.aliases,
             "status":status,"available":null,"writes":writes
         }));
     }
     json!({"object":"list","gateway_version":1,"data":data,"has_more":false})
+}
+
+fn connection_access(
+    state: &AppState,
+    conn: &Connection,
+) -> Result<crate::resource_access::Decision, StatusCode> {
+    let policy = state
+        .policy()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut decision = policy.provider(&conn.id).restrict(policy.node("local"));
+    if conn.protocol == "local" {
+        decision = decision.restrict(policy.runtime(&conn.target));
+    }
+    if conn.is_model() {
+        decision = decision.restrict(policy.runtime(&conn.id));
+    }
+    Ok(decision)
 }
 
 async fn dispatch(
@@ -214,7 +234,9 @@ async fn dispatch(
             return Err(invalid);
         }
         let call = Call::new(&state, &r, app, alias, op, headers)?;
-        return usage::app_summary(&call).await.map(IntoResponse::into_response);
+        return usage::app_summary(&call)
+            .await
+            .map(IntoResponse::into_response);
     }
     let mut input = if body.is_empty() {
         json!({})
@@ -255,7 +277,20 @@ async fn dispatch(
         Some(protocol) => call.conn.protocol == protocol,
         None => true,
     };
-    let result = if !compatible {
+    let access = connection_access(&state, call.conn)?;
+    let operation = if matches!(
+        op,
+        "models.list" | "work.get" | "work.list" | "external.providers" | "tools.list"
+    ) || (call.conn.protocol == "plugin"
+        && !call.conn.writes.iter().any(|name| name == op))
+    {
+        crate::Operation::Read
+    } else {
+        crate::Operation::Change
+    };
+    let result = if let Err(error) = access.require(operation) {
+        Ok(error.into_response())
+    } else if !compatible {
         Err(StatusCode::NOT_IMPLEMENTED)
     } else if call.conn.is_model() && op != "models.list" {
         let mut payload = input.clone();

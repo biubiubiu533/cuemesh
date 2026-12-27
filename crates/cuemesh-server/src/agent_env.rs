@@ -1,6 +1,6 @@
 //! The environment that CueMesh passes to agent and runtime processes.
 //!
-//! Agents inherit the service environment so that their own credentials and
+//! Local agents inherit the service environment so that their own credentials and
 //! tooling keep working. CueMesh withholds its own credentials, so a tool call
 //! that prints the environment cannot expose them, and its lifecycle bindings,
 //! so a nested CueMesh does not claim this service's owner or supervisor.
@@ -9,9 +9,115 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use tokio::process::Command;
 
-const SERVICE_VARIABLES: [&str; 12] = [
+/// Explicit per-launch inputs also used by the background model catalog and
+/// discovery probes. Never modify the service process's environment.
+#[derive(Clone, Default)]
+pub(super) struct Launch {
+    pub(super) home: Option<super::isolation::RuntimeHome>,
+    pub(super) cwd: Option<String>,
+    pub(super) contract: Option<std::sync::Arc<super::deployment::Contract>>,
+    pub(super) policy: super::resource_access::Source,
+    pub(super) protected_tokens: Vec<String>,
+}
+
+impl super::AppState {
+    pub(super) fn runtime_launch(&self) -> Result<Launch, super::ServerError> {
+        Ok(Launch {
+            home: self.runtime_home()?,
+            cwd: None,
+            contract: self.deployment.clone(),
+            policy: self.resource_policy.clone(),
+            protected_tokens: self
+                .directory
+                .team()
+                .catalogs
+                .mcp_servers
+                .iter()
+                .filter_map(|server| server.extra.get("token_env")?.as_str())
+                .filter(|key| cuemesh_manifest::is_valid_env_var_name(key))
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+}
+
+impl Launch {
+    pub(super) fn configure_base(&self, command: &mut Command) -> Result<(), super::ServerError> {
+        if let Some(home) = &self.home {
+            home.configure(command)?;
+        } else {
+            withhold_service_environment(command);
+        }
+        for name in &self.protected_tokens {
+            command.env_remove(name);
+        }
+        Ok(())
+    }
+
+    pub(super) fn configure(
+        &self,
+        command: &mut Command,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Result<(), super::ServerError> {
+        self.configure_base(command)?;
+        if self.home.is_none() {
+            augment_dccmcp_path(command);
+            if let Some(vars) = entry
+                .extra
+                .get("env")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (key, value) in vars {
+                    let name = key.trim();
+                    if !name.is_empty() && !withheld(name) {
+                        if let Some(value) = value.as_str() {
+                            command.env(name, value);
+                        }
+                    }
+                }
+            }
+        }
+        for token in &self.protected_tokens {
+            command.env_remove(token);
+        }
+        if let Some(contract) = &self.contract {
+            command.env(
+                "CUEMESH_DEPLOYMENT_CONTRACT",
+                serde_json::to_string(contract.as_ref())?,
+            );
+        } else {
+            command.env_remove("CUEMESH_DEPLOYMENT_CONTRACT");
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_cwd(
+        &self,
+        command: &mut Command,
+        cwd: Option<&str>,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Result<(), super::ServerError> {
+        if let Some(home) = &self.home {
+            command.current_dir(home.resolve("execution_dir", cwd.unwrap_or("."))?);
+        } else if let Some(dir) = cwd
+            .map(str::to_owned)
+            .or_else(|| super::entrypoint_cwd(entry))
+        {
+            command.current_dir(dir);
+        }
+        Ok(())
+    }
+}
+
+const SERVICE_VARIABLES: [&str; 17] = [
     "CUEMESH_DCC_BUDDY_AUTOMATION_ADDR",
+    "CUEMESH_ACCOUNTS_DIR",
+    "CUEMESH_EXECUTION_NODES_FILE",
+    "CUEMESH_ISOLATION_ROOT",
+    "CUEMESH_RESOURCE_POLICY",
+    "CUEMESH_DEPLOYMENT_CONTRACT",
     "CUEMESH_TOKEN",
+    super::accounts::ACCOUNTS_KEY_ENV,
     "CUEMESH_DATABASE_URL",
     "CUEMESH_OWNER_PID",
     "CUEMESH_SUPERVISOR_PID",
@@ -23,8 +129,10 @@ const SERVICE_VARIABLES: [&str; 12] = [
     "DCC_MCP_DESKTOP_CUEMESH_TOKEN",
 ];
 
-const SERVICE_PREFIXES: [&str; 6] = [
+const SERVICE_PREFIXES: [&str; 8] = [
     "CUEMESH_COLLABORATION_",
+    "CUEMESH_ACCOUNT_",
+    "CUEMESH_MCP_CREDENTIAL_",
     "CUEMESH_OPENMAUSBOT_",
     "CUEMESH_WEBHOOK_",
     "CUEMESH_MULTICA_",
@@ -32,10 +140,15 @@ const SERVICE_PREFIXES: [&str; 6] = [
     "CUEMESH_SYNC_",
 ];
 
+pub(crate) fn memory_credential(name: &str) -> bool {
+    name.starts_with("CUEMESH_MEMORY_")
+        || matches!(name, "CUEMESH_MEM0_TOKEN" | "CUEMESH_TENCENTDB_TOKEN")
+}
+
 pub(crate) fn withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     SERVICE_VARIABLES.contains(&name.as_str())
-        || (name.starts_with("CUEMESH_ACCOUNT_") && name.ends_with("_CUEMESH_OPENMAUSBOT_KEY"))
+        || memory_credential(&name)
         || SERVICE_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -113,6 +226,48 @@ pub(crate) fn apply_call_lineage(command: &mut Command, depth: u32, chain: &[Str
     if !chain.is_empty() {
         command.env("CUEMESH_CALL_CHAIN", chain.join(","));
     }
+}
+
+/// Pin the actual interpreter for simulated CLI peers. A launcher can
+/// report a version and still fail when the child's working directory or
+/// environment is different from the test harness.
+#[cfg(test)]
+pub(crate) fn fixture_python() -> &'static str {
+    static PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PYTHON.get_or_init(|| {
+        let programs = if cfg!(windows) {
+            ["python", "python3"]
+        } else {
+            ["python3", "python"]
+        };
+        for candidate in programs {
+            let mut command = std::process::Command::new(candidate);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
+            let Ok(out) = command
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; sys.stdout.buffer.write(sys.executable.encode('utf-8'))",
+                ])
+                .output()
+            else {
+                continue;
+            };
+            if out.status.success() {
+                if let Ok(path) = String::from_utf8(out.stdout) {
+                    if std::path::Path::new(&path).is_file() {
+                        return path;
+                    }
+                }
+            }
+        }
+        panic!("Python 3 is required for the offline runtime fixtures")
+    })
 }
 
 #[cfg(test)]
@@ -207,6 +362,14 @@ mod tests {
     fn service_credentials_and_bindings_are_withheld() {
         for name in [
             "CUEMESH_TOKEN",
+            crate::accounts::ACCOUNTS_KEY_ENV,
+            "CUEMESH_ACCOUNT_TEAM_PRIVATE",
+            "CUEMESH_ACCOUNTS_DIR",
+            "CUEMESH_EXECUTION_NODES_FILE",
+            "CUEMESH_MCP_CREDENTIAL_DEADBEEF",
+            "CUEMESH_MEMORY_TOKEN",
+            "CUEMESH_MEM0_TOKEN",
+            "CUEMESH_TENCENTDB_TOKEN",
             "cuemesh_database_url",
             "CUEMESH_OWNER_PID",
             "CUEMESH_OPENMAUSBOT_KEY",

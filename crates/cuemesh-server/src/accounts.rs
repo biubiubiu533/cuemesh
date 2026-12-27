@@ -108,6 +108,7 @@ pub struct AccountScope {
     pub(crate) acp_agent_capabilities: Arc<std::sync::RwLock<HashMap<AcpSessionKey, Value>>>,
     pub(crate) bot_sessions: openmausbot::Sessions,
     pub(crate) runtime_sessions: session_runtime::Sessions,
+    pub(crate) discovery: OnceLock<Arc<Mutex<crate::runtime_discovery::LocalDiscovery>>>,
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
     pub(crate) mcp_apps: mcp_apps::Apps,
@@ -148,6 +149,7 @@ impl AccountScope {
             acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
+            discovery: OnceLock::new(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
             mcp_apps: Default::default(),
@@ -562,6 +564,23 @@ impl AccountRegistry {
         Ok(())
     }
 
+    /// A new account with a recycled ID must never inherit a running proxy.
+    pub(super) async fn owns_scope(&self, scope: &Arc<AccountScope>) -> bool {
+        if scope.account_id == DEFAULT_ACCOUNT_ID {
+            return true;
+        }
+        let envs = self.envs.lock().await;
+        let Some(env) = envs.get(&scope.account_id) else {
+            return false;
+        };
+        Arc::ptr_eq(&env.scope, scope)
+            && self.records.read().is_ok_and(|records| {
+                records
+                    .get(&scope.account_id)
+                    .is_some_and(|r| !r.revoked && r.generation == env.generation)
+            })
+    }
+
     pub(crate) async fn get_or_open_env(
         &self,
         account_id: &str,
@@ -639,6 +658,7 @@ impl AccountRegistry {
             acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
+            discovery: OnceLock::new(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
             mcp_apps: Default::default(),
@@ -1126,7 +1146,7 @@ pub(crate) struct DeleteAccountQuery {
 pub(crate) async fn get_me(
     ScopedState(state): ScopedState,
     axum::Extension(principal): axum::Extension<Principal>,
-) -> Json<Value> {
+) -> Result<Json<Value>, ServerError> {
     let mut view = json!({
         "account_id": state.account_id,
         "subject_id": principal.subject_id,
@@ -1142,7 +1162,10 @@ pub(crate) async fn get_me(
         view["tenant_id"] = json!(principal.tenant_id);
         view["workspace_id"] = json!(principal.workspace_id);
     }
-    Json(view)
+    if let Some(home) = state.runtime_home()? {
+        view["workspace_root"] = json!(home.workspace);
+    }
+    Ok(Json(view))
 }
 
 pub(crate) async fn list_accounts(

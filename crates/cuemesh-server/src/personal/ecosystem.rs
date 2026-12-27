@@ -2741,6 +2741,7 @@ fn discover_user_dcc_mcp_environment() -> Value {
 pub(crate) async fn get_dcc_mcp_binding_status(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ServerError> {
+    state.require_dcc(None, crate::Operation::Read)?;
     let base = personal_base_dir(&state);
     let policy = load_binding_policy(&base);
     let discovery = tokio::task::spawn_blocking(discover_user_dcc_mcp_environment)

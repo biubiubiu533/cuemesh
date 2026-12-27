@@ -159,6 +159,11 @@ async fn dispatch_rpc_item(
     }
 
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    if method != "tools/call" {
+        if let Err(error) = state.require_mcp("super-agent", None) {
+            return Some(json_rpc_error_value(id, -32003, &error.to_string()));
+        }
+    }
 
     Some(match method {
         "initialize" => {
@@ -312,6 +317,9 @@ async fn dispatch_sa_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
+    state
+        .require_mcp("super-agent", Some(name))
+        .map_err(|e| e.to_string())?;
     match name {
         "sa_discover" => handle_sa_discover(state, principal, headers, base_url, args).await,
         "sa_dispatch" => handle_sa_dispatch(state, principal, headers, base_url, args).await,

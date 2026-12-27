@@ -16,7 +16,9 @@ use crate::personal::workspace::{
 use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-mod tracker_connections;
+pub(super) mod coding_thread;
+mod project_scope;
+pub(super) mod tracker_connections;
 #[path = "external_wakes_mcp.rs"]
 mod wake_tools;
 
@@ -68,6 +70,60 @@ impl Scope {
             }
         }
         Ok(())
+    }
+
+    async fn require_tool(&self, name: &str) -> Result<(), ServerError> {
+        let policy = self.state.policy()?;
+        self.check_tool(&policy, name)?;
+        if matches!(
+            policy.operation(SERVER_KEY, name),
+            resource_access::Operation::Change
+        ) {
+            self.wait_for_write().await?;
+            // Policy or a device grant may have changed during takeover.
+            self.check_tool(&self.state.policy()?, name)?;
+        }
+        Ok(())
+    }
+
+    fn check_tool(&self, policy: &resource_access::Policy, name: &str) -> Result<(), ServerError> {
+        let op = policy.operation(SERVER_KEY, name);
+        if let Some(contract) = &self.state.deployment {
+            contract.require_mcp(SERVER_KEY, op)?;
+            contract.require_runtime(&self.agent)?;
+        }
+        policy.node("local").require(op)?;
+        policy.mcp(SERVER_KEY).require(op)?;
+        if let Ok(agent) = self.state.directory.agent(&self.agent) {
+            policy.agent(agent).require(op)?;
+        } else {
+            policy.runtime(&self.agent).require(op)?;
+        }
+        if matches!(
+            name,
+            "control_desktop_ui" | "inspect_application" | "control_application" | "install_skill"
+        ) && self.state.isolation.is_some()
+        {
+            return Err(ServerError::AccessDenied(
+                "No desktop is bound to the account workspace".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn available_tools(&self, access: ToolAccess) -> Value {
+        let mut result = tools(access);
+        if let Some(items) = result["tools"].as_array_mut() {
+            let policy = self.state.policy().ok();
+            items.retain(|tool| {
+                policy.as_ref().is_some_and(|policy| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| self.check_tool(policy, name).is_ok())
+                })
+            });
+        }
+        result
     }
 
     fn can_read_external_sessions(&self) -> bool {
@@ -137,7 +193,7 @@ impl Scope {
 /// Host-home external transcript tools are strictly owner-scoped so isolated
 /// accounts never read the service user's local client transcripts.
 pub(super) fn allows_external_sessions(state: &AppState) -> bool {
-    state.account_id == accounts::DEFAULT_ACCOUNT_ID
+    state.isolation.is_none() && state.account_id == accounts::DEFAULT_ACCOUNT_ID
 }
 
 pub(super) struct Connection {
@@ -234,9 +290,13 @@ impl Connection {
         task: &TaskRecord,
         entrypoint: &cuemesh_manifest::Entrypoint,
     ) -> Result<Option<Self>, ServerError> {
-        if !enabled(entrypoint) {
+        if !enabled(entrypoint)
+            || task.source == cuemesh_persist::coding_thread::SOURCE
+            || state.policy()?.mcp(SERVER_KEY).access_mode == crate::resource_access::Mode::Disabled
+        {
             return Ok(None);
         }
+        state.require_mcp(SERVER_KEY, None)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|_| {
@@ -846,6 +906,10 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
     if let Some(sid) = scope.session_id.as_deref() {
         if let Ok((_, meta_map)) = super::load_session_threads_meta(&scope.state).await {
             if let Some(meta) = meta_map.get(sid) {
+                scope.state.check_session_paths(
+                    meta["project_dir"].as_str(),
+                    meta["worktree_path"].as_str(),
+                )?;
                 project_context = json!({
                     "projectDir": meta.get("project_dir").cloned().unwrap_or(Value::Null),
                     "gitBranch": meta.get("git_branch").cloned().unwrap_or(Value::Null),
@@ -854,19 +918,12 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             }
         }
     }
-    let active_project = {
-        let _guard = projects_lock().lock().await;
-        let store = load_projects_store(&root)?;
-        store
-            .active_project_id
-            .as_deref()
-            .and_then(|id| store.projects.iter().find(|p| p.id == id))
-            .cloned()
-    };
+    let active_project = active_project(&scope.state, &scope.agent).await?;
     Ok(json!({
         "cuemesh": {
             "bind": scope.state.bind,
             "mode": scope.state.mode,
+            "deployment_contract": scope.state.deployment.as_deref(),
             "agentId": scope.agent,
             "sessionId": scope.session_id,
             "scheduleCount": schedule_count,
@@ -966,6 +1023,13 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         .filter(|s| !s.is_empty())
         .unwrap_or(&scope.agent)
         .to_string();
+    if let Some(contract) = &scope.state.deployment {
+        contract.require_runtime(&agent_id)?;
+    }
+    let directory = custom_agents::for_agent(&scope.state, &agent_id).await?;
+    scope
+        .state
+        .require_runtime(directory.agent(&agent_id)?, Operation::Change)?;
     let project_dir = request
         .project_dir
         .as_deref()
@@ -975,8 +1039,8 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     // Pin the selected project at creation, so a later selection cannot
     // redirect a new thread's first message into another workspace.
     let project_dir = match project_dir {
-        Some(path) => Some(path),
-        None => active_project_dir_for_agent(&scope.state, &agent_id).await,
+        Some(path) => Some(project_scope::Boundary::new(&scope.state, &agent_id)?.thread(path)?),
+        None => active_project_dir_for_agent(&scope.state, &agent_id).await?,
     };
     let git_branch = request
         .git_branch
@@ -1017,6 +1081,9 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
                 && meta_branch == git_branch.as_deref()
             {
                 if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
+                    scope
+                        .state
+                        .check_session_paths(meta_project, meta["worktree_path"].as_str())?;
                     if existing.agent_id == agent_id {
                         let is_empty = scope
                             .state
@@ -1074,6 +1141,7 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
     if !scope.active.load(Ordering::SeqCst) {
         return Err(invalid("Automation session has ended"));
     }
+    scope.require_tool("control_desktop_ui")?;
     let action = request.action.trim();
     if action == "schedules_updated" {
         return Err(invalid("schedules_updated is an internal system event"));
@@ -1589,6 +1657,7 @@ fn tools(access: ToolAccess) -> Value {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
         }));
+        list.extend(coding_thread::tools());
     }
     if can_bind_external {
         wake_tools::extend(catalog["tools"].as_array_mut().expect("static tool list"));
@@ -1637,33 +1706,32 @@ fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerEr
         .map_err(|error| invalid(format!("Failed to parse projects store: {error}")))
 }
 
+async fn active_project(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<Option<RegisteredProject>, ServerError> {
+    let root = workspace_root(state, agent_id);
+    let _guard = projects_lock().lock().await;
+    let store = load_projects_store(&root)?;
+    let Some(id) = store.active_project_id else {
+        return Ok(None);
+    };
+    let mut matches = store.projects.into_iter().filter(|p| p.id == id);
+    let project = matches
+        .next()
+        .ok_or_else(|| invalid("The selected project is missing"))?;
+    if matches.next().is_some() {
+        return Err(invalid("The selected project ID is ambiguous"));
+    }
+    project_scope::Boundary::new(state, agent_id)?.registered(&project)?;
+    Ok(Some(project))
+}
+
 pub(crate) async fn active_project_dir_for_agent(
     state: &AppState,
     agent_id: &str,
-) -> Option<String> {
-    let root = workspace_root(state, agent_id);
-    let _guard = projects_lock().lock().await;
-    let store = load_projects_store(&root).ok()?;
-    let active_id = store.active_project_id.as_deref()?;
-    let mut matches = store.projects.iter().filter(|p| p.id == active_id);
-    let project = matches.next()?;
-    if matches.next().is_some() || project.kind != "local_workspace" {
-        return None;
-    }
-    let path = std::path::Path::new(&project.path);
-    if path.is_absolute()
-        && path.is_dir()
-        && stable_project_id(&project.kind, &canonical_path_string(path)) == active_id
-        && (state.account_id == accounts::DEFAULT_ACCOUNT_ID
-            || is_path_within(
-                &resolve_canonical_path(path).ok()?,
-                &resolve_canonical_path(&root).ok()?,
-            ))
-    {
-        Some(project.path.clone())
-    } else {
-        None
-    }
+) -> Result<Option<String>, ServerError> {
+    Ok(active_project(state, agent_id).await?.map(|p| p.path))
 }
 
 fn is_numeric_suffix_of(candidate: &str, base: &str) -> bool {
@@ -1823,6 +1891,7 @@ fn canonical_path_string(path: &std::path::Path) -> String {
 
 async fn collect_session_meta_projects(
     state: &AppState,
+    boundary: &project_scope::Boundary,
     existing: &[RegisteredProject],
 ) -> Vec<RegisteredProject> {
     let mut discovered = Vec::new();
@@ -1835,7 +1904,9 @@ async fn collect_session_meta_projects(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let canon = canonical_path_string(std::path::Path::new(dir));
+                    let Ok(canon) = boundary.existing(dir) else {
+                        continue;
+                    };
                     if !existing.iter().any(|p| paths_equal(&p.path, &canon))
                         && !discovered
                             .iter()
@@ -1900,13 +1971,15 @@ async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         return Err(invalid("Automation session has ended"));
     }
     let root = workspace_root(&scope.state, &scope.agent);
-    let store = {
+    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
+    let mut store = {
         let _guard = projects_lock().lock().await;
         load_projects_store(&root)?
     };
+    store.projects.retain(|p| boundary.registered(p).is_ok());
     let mut projects = store.projects.clone();
     // Surface existing session_meta project_dir entries as local workspaces if not already registered.
-    projects.extend(collect_session_meta_projects(&scope.state, &projects).await);
+    projects.extend(collect_session_meta_projects(&scope.state, &boundary, &projects).await);
     let filter_kind = request.kind.as_deref().unwrap_or("all");
     let filtered: Vec<Value> = projects
         .into_iter()
@@ -1930,7 +2003,7 @@ async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         .cloned();
     Ok(json!({
         "projects": filtered,
-        "activeProjectId": store.active_project_id,
+        "activeProjectId": active_project.as_ref().map(|p| &p.id),
         "activeProject": active_project,
     }))
 }
@@ -1954,7 +2027,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         )));
     }
     let workspace = workspace_root(&scope.state, &scope.agent);
-    let resolved_ws = resolve_canonical_path(&workspace)?;
+    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
     let mut created = false;
     let mut reused = false;
 
@@ -1964,50 +2037,22 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let p = std::path::Path::new(attach_path);
-        if !p.exists() || !p.is_dir() {
-            return Err(invalid(format!(
-                "Attach path does not exist or is not a directory: {attach_path}"
-            )));
-        }
-        let resolved = resolve_canonical_path(p)?;
-        if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
-            && !is_path_within(&resolved, &resolved_ws)
-        {
-            return Err(invalid(
-                "Attached project is outside this account's workspace",
-            ));
-        }
         (
             name.to_string(),
-            canonical_path_string(&resolved),
+            boundary.existing(attach_path)?,
             "attached",
             None,
         )
     } else {
-        let raw_root = if let Some(custom_root) = request
-            .root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            std::path::PathBuf::from(custom_root)
-        } else {
-            workspace.join("projects")
-        };
-        let resolved_root = resolve_canonical_path(&raw_root)?;
-        if !is_path_within(&resolved_root, &resolved_ws) {
-            return Err(invalid(
-                "root must be within the authorized agent workspace",
-            ));
-        }
-        let candidate_dir = resolved_root.join(slugify_project_name(name));
-        let resolved_target = resolve_canonical_path(&candidate_dir)?;
-        if !is_path_within(&resolved_target, &resolved_ws) {
-            return Err(invalid(
-                "project directory must be within the authorized agent workspace",
-            ));
-        }
+        let resolved_root = boundary.creation_root(
+            request
+                .root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )?;
+        let resolved_target =
+            boundary.candidate(&resolved_root.join(slugify_project_name(name)))?;
         (
             name.to_string(),
             resolved_target.to_string_lossy().into_owned(),
@@ -2025,6 +2070,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(&target_name) && paths_equal(&p.path, &target_path))
     {
+        boundary.registered(existing)?;
         reused = true;
         let project = existing.clone();
         if request.select.unwrap_or(false) {
@@ -2050,6 +2096,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
             || (on_collision == "suffix" && is_numeric_suffix_of(&existing.name, &target_name))
         {
             let project = existing.clone();
+            boundary.registered(&project)?;
             if request.select.unwrap_or(false) {
                 store.active_project_id = Some(project.id.clone());
                 save_projects_store(&workspace, &store)?;
@@ -2076,6 +2123,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(&target_name))
     {
+        boundary.registered(existing)?;
         match on_collision {
             "reuse" => {
                 let project = existing.clone();
@@ -2098,12 +2146,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                     let cand_path = if source == "created" {
                         if let Some(parent) = std::path::Path::new(&target_path).parent() {
                             let raw_cand = parent.join(slugify_project_name(&cand_name));
-                            let resolved_cand = resolve_canonical_path(&raw_cand)?;
-                            if !is_path_within(&resolved_cand, &resolved_ws) {
-                                return Err(invalid(
-                                    "project directory must be within the authorized agent workspace",
-                                ));
-                            }
+                            let resolved_cand = boundary.candidate(&raw_cand)?;
                             resolved_cand.to_string_lossy().into_owned()
                         } else {
                             target_path.clone()
@@ -2119,6 +2162,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                                 && p.source == "created"
                         }) {
                             let project = prior.clone();
+                            boundary.registered(&project)?;
                             if request.select.unwrap_or(false) {
                                 store.active_project_id = Some(project.id.clone());
                                 save_projects_store(&workspace, &store)?;
@@ -2160,21 +2204,9 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
 
     if source == "created" {
         if let Some(root_dir) = pending_root.as_deref() {
-            let resolved_root = resolve_canonical_path(root_dir)?;
-            if !is_path_within(&resolved_root, &resolved_ws) {
-                return Err(invalid(
-                    "root must be within the authorized agent workspace",
-                ));
-            }
-            std::fs::create_dir_all(&resolved_root)
-                .map_err(|e| invalid(format!("Failed to create projects root: {e}")))?;
+            boundary.create_parents(root_dir)?;
         }
-        let resolved_dir = resolve_canonical_path(std::path::Path::new(&final_path))?;
-        if !is_path_within(&resolved_dir, &resolved_ws) {
-            return Err(invalid(
-                "project directory must be within the authorized agent workspace",
-            ));
-        }
+        let resolved_dir = boundary.candidate(std::path::Path::new(&final_path))?;
         if resolved_dir.exists() {
             return Err(invalid(
                 "Project location already exists. Attach the folder explicitly with path.",
@@ -2193,6 +2225,7 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         path: final_path,
         source: source.to_string(),
     };
+    boundary.registered(&project)?;
     store.projects.push(project.clone());
     if request.select.unwrap_or(false) {
         store.active_project_id = Some(project.id.clone());
@@ -2215,6 +2248,14 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     let workspace = workspace_root(&scope.state, &scope.agent);
     let _guard = projects_lock().lock().await;
     let mut store = load_projects_store(&workspace)?;
+    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
+    let requested_path = request
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| boundary.existing(raw))
+        .transpose()?;
     let matches_request = |p: &RegisteredProject| {
         if let Some(id) = request
             .id
@@ -2232,21 +2273,15 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         {
             return p.name.eq_ignore_ascii_case(name);
         }
-        if let Some(path) = request
-            .path
+        requested_path
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let canon = canonical_path_string(std::path::Path::new(path));
-            return paths_equal(&p.path, &canon);
-        }
-        false
+            .is_some_and(|path| paths_equal(&p.path, path))
     };
     let project = if let Some(existing) = store.projects.iter().find(|p| matches_request(p)) {
         existing.clone()
     } else {
-        let discovered = collect_session_meta_projects(&scope.state, &store.projects).await;
+        let discovered =
+            collect_session_meta_projects(&scope.state, &boundary, &store.projects).await;
         let Some(found) = discovered.into_iter().find(|p| matches_request(p)) else {
             return Err(invalid(
                 "Project not found; provide a valid id, name, or path",
@@ -2255,25 +2290,12 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         store.projects.push(found.clone());
         found
     };
-    let path = std::path::Path::new(&project.path);
-    let canonical = resolve_canonical_path(path)?;
-    if !canonical.is_dir() || !paths_equal(&project.path, &canonical.to_string_lossy()) {
-        return Err(invalid(
-            "Project location is missing or changed. Reattach the intended folder.",
-        ));
-    }
-    if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
-        && !is_path_within(&canonical, &resolve_canonical_path(&workspace)?)
-    {
-        return Err(invalid(
-            "Selected project is outside this account's workspace",
-        ));
-    }
+    boundary.registered(&project)?;
     store.active_project_id = Some(project.id.clone());
     save_projects_store(&workspace, &store)?;
     let persisted = load_projects_store(&workspace)?;
     let verified = persisted.active_project_id.as_deref() == Some(project.id.as_str())
-        && std::path::Path::new(&project.path).is_dir();
+        && boundary.registered(&project).is_ok();
     Ok(json!({
         "project": project,
         "verified": verified,
@@ -2337,7 +2359,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
     let version_match =
         capability_version_match(service_version, negotiated_client_version.as_deref());
 
-    let listed = tools(access);
+    let listed = scope.available_tools(access);
     let available: Vec<String> = listed["tools"]
         .as_array()
         .map(|arr| {
@@ -2428,6 +2450,14 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
                 "stale",
                 "stale",
                 Some("no live desktop subscriber; snapshot only"),
+            )
+        } else if scope.require_tool("control_desktop_ui").is_err() {
+            (
+                true,
+                false,
+                "filtered",
+                "fresh",
+                Some("desktop control is outside the current grant"),
             )
         } else {
             (true, true, "available", "fresh", None)
@@ -2524,9 +2554,16 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "can_read_external_sessions": can_read_external_sessions
         },
         "domains": {
+            "coding_threads": {
+                "read": session_active && scope.session_id.is_some(),
+                "write": session_active && scope.session_id.is_some() && scope.require_tool("start_coding_thread").is_ok(),
+                "scope": "origin_session",
+                "state": base_state,
+                "freshness": freshness_label
+            },
             "projects": {
                 "read": session_active,
-                "write": session_active,
+                "write": session_active && scope.require_tool("create_project").is_ok(),
                 "state": base_state,
                 "scope": "agent",
                 "freshness": freshness_label
@@ -2543,7 +2580,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
                 "dcc_buddy_host_configured":allows_external && scope.state.dcc_buddy.is_some()},
             "schedules": {
                 "read": session_active,
-                "write": session_active,
+                "write": session_active && scope.require_tool("create_schedule").is_ok(),
                 "state": base_state,
                 "scope": "agent",
                 "freshness": freshness_label
@@ -2619,6 +2656,20 @@ async fn rpc(
     }
     let id = request["id"].clone();
     let method = request["method"].as_str().unwrap_or_default();
+    if !scope.state.accounts.owns_scope(&scope.state.scope).await {
+        // Keep the MCP error envelope for a revoked in-flight turn. No tool
+        // dispatch, configuration lookup or provider request follows.
+        if method == "tools/call" {
+            let report = json!({"state":"forbidden","verified":false,"reason":"Account access was revoked."});
+            return Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                "isError":true,"structuredContent":report,"content":[{"type":"text","text":report.to_string()}]
+            }})).into_response();
+        }
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if scope.state.require_mcp(SERVER_KEY, None).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if method.starts_with("notifications/") {
         return StatusCode::ACCEPTED.into_response();
     }
@@ -2647,31 +2698,12 @@ async fn rpc(
             json!({"protocolVersion":version,"serverInfo":{"name":"cuemesh-automation","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
-        "tools/list" => tools(scope.tool_access().await),
+        "tools/list" => scope.available_tools(scope.tool_access().await),
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
             let args = if args.is_null() { json!({}) } else { args };
             let name = request["params"]["name"].as_str().unwrap_or_default();
-            let allowed = match name {
-                "create_schedule"
-                | "delete_schedule"
-                | "control_desktop_ui"
-                | "suggest_skill"
-                | "create_thread"
-                | "create_project"
-                | "select_project"
-                | "start_coding_thread"
-                | "cancel_coding_run"
-                | "save_collaboration_connection"
-                | "disconnect_collaboration_connection"
-                | "bind_external_task"
-                | "unbind_external_task"
-                | "record_task_note"
-                | "set_task_blocker"
-                | "install_skill"
-                | "control_application" => scope.wait_for_write().await,
-                _ => Ok(()),
-            };
+            let allowed = scope.require_tool(name).await;
             let outcome = match name {
                 _ if allowed.is_err() => allowed.map(|_| Value::Null),
                 name if wake_tools::handles(name) => wake_tools::call(&scope, name, args).await,
@@ -3120,6 +3152,9 @@ mod tests {
                 "list_projects",
                 "create_project",
                 "select_project",
+                "start_coding_thread",
+                "get_coding_run",
+                "cancel_coding_run",
             ]
         );
 
@@ -4175,7 +4210,9 @@ mod tests {
         )
         .await;
         assert_eq!(by_path_resp["isError"], false);
-        let active_dir = active_project_dir_for_agent(&scope.state, &scope.agent).await;
+        let active_dir = active_project_dir_for_agent(&scope.state, &scope.agent)
+            .await
+            .unwrap();
         assert_eq!(
             active_dir.as_deref(),
             attached["project"]["path"].as_str(),

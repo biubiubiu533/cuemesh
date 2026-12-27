@@ -20,6 +20,12 @@ on:
       - 'tests/e2e/a2a.py'
       - 'tests/e2e/fanout-lineage.py'
       - 'tests/e2e/mesh-instances.py'
+      - 'tests/e2e/deployment-contract.py'
+      - 'tests/e2e/node-deployment.py'
+      - 'tests/e2e/plugin-capability.py'
+      - 'tests/e2e/memory-providers.py'
+      - 'tests/e2e/fixtures/plugin_runtime.py'
+      - 'tests/e2e/fixtures/provider_service.py'
       - 'python/**'
       - 'examples/subscriptions/**'
       - 'examples/triggers/**'
@@ -45,6 +51,12 @@ on:
       - 'tests/e2e/a2a.py'
       - 'tests/e2e/fanout-lineage.py'
       - 'tests/e2e/mesh-instances.py'
+      - 'tests/e2e/deployment-contract.py'
+      - 'tests/e2e/node-deployment.py'
+      - 'tests/e2e/plugin-capability.py'
+      - 'tests/e2e/memory-providers.py'
+      - 'tests/e2e/fixtures/plugin_runtime.py'
+      - 'tests/e2e/fixtures/provider_service.py'
       - 'python/**'
       - 'examples/subscriptions/**'
       - 'examples/triggers/**'
@@ -98,6 +110,10 @@ jobs:
           vx cargo build --locked --bin cuemesh
           vx python tests/e2e/leader-restart.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/mesh-instances.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -I -B tests/e2e/deployment-contract.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -I -B tests/e2e/node-deployment.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -I -B tests/e2e/plugin-capability.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -I -B tests/e2e/memory-providers.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh" MemoryContracts.test_sqlite_local MemoryContracts.test_sqlite_remote
           vx python tests/e2e/a2a.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/fanout-lineage.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Check dispatcher, parent wake and extension routing with offline fixtures

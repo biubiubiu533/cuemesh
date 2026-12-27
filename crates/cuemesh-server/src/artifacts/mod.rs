@@ -1105,6 +1105,15 @@ async fn runtime_mcp_call(
         );
     }
 
+    let check = state
+        .require_mcp(&call.server, Some(&call.tool))
+        .and_then(|_| {
+            let op = state.policy()?.operation(&call.server, &call.tool);
+            state.require_dcc(None, op)
+        });
+    if let Err(error) = check {
+        return with_runtime_cors(error.into_response());
+    }
     let dcc_filter = match call.server.as_str() {
         "gateway" => Some("gateway"),
         "dcc-mcp" | "dcc" => None,

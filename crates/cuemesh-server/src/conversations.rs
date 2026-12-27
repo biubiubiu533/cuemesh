@@ -120,6 +120,7 @@ pub(super) async fn create_session_run(
     .await?;
     let mut run = prompt_run(&task);
     user_tasks::attach_receipt(&state, &task, &mut run).await?;
+    deployment::expose(&state, &mut run).await?;
     if let Some((parent, policy)) = parent {
         // Linked in the admission transaction; a replay with another parent is 409.
         run["parent_run_id"] = json!(parent);
@@ -150,9 +151,6 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
     });
     if let Some(policy) = task.notification() {
         run["notification"] = json!(policy);
-    }
-    if task.kind == crate::execution_nodes::TASK_KIND {
-        run["kind"] = json!(task.kind);
     }
     if let Some(context) = &task.context {
         run["context"] = context.clone();
@@ -596,6 +594,8 @@ fn strip_reserved_task_context(context: Option<Value>) -> Option<Value> {
     let mut context = context?;
     if let Some(object) = context.as_object_mut() {
         object.remove(rate_limit_hold::CONTEXT_KEY);
+        object.remove("deployment_contract");
+        object.remove("deployment_attempts");
     }
     runtime_fallback::strip_transient_fields(&mut context);
     Some(context)
@@ -664,7 +664,7 @@ async fn prepare_turn_without_skill_check(
         .as_ref()
         .and_then(|ctx| ctx.pointer("/external_resume"))
         .is_some_and(|v| !v.is_null())
-        && state.account_id != accounts::DEFAULT_ACCOUNT_ID
+        && (state.isolation.is_some() || state.account_id != accounts::DEFAULT_ACCOUNT_ID)
     {
         return Err(ServerError::Forbidden);
     }
@@ -736,28 +736,14 @@ async fn encode_turn(
             let opts = request
                 .options
                 .encode_with_skills(entrypoint, &allowed_skills)?;
-            // Bind task execution_dir to the session's configured worktree/project_dir,
-            // falling back to the agent's active registered project when present on disk.
-            let bound_project_dir =
-                super::load_session_threads_meta(state)
-                    .await
-                    .ok()
-                    .and_then(|(_, map)| {
-                        map.get(&session.id).and_then(|meta| {
-                            meta.get("worktree_path")
-                                .or_else(|| meta.get("project_dir"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
-                                .map(str::to_owned)
-                        })
-                    });
-            let bound_project_dir = match bound_project_dir {
-                Some(dir) => Some(dir),
-                None => {
-                    crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id)
-                        .await
-                }
+            let bound_project_dir = if request.source == cuemesh_persist::coding_thread::SOURCE {
+                // The coding endpoint pins its explicit project before enqueue,
+                // independent of the origin session's mutable selection.
+                None
+            } else {
+                state
+                    .session_cwd(&session.id, &session.agent_id, entrypoint_cwd(entrypoint))
+                    .await?
             };
             let eff_model = request
                 .options
@@ -771,7 +757,7 @@ async fn encode_turn(
                 .filter(|e| !e.trim().is_empty());
             (
                 opts,
-                bound_project_dir.or_else(|| entrypoint_cwd(entrypoint)),
+                bound_project_dir,
                 eff_model,
                 eff_effort,
                 Some("acp".to_string()),
@@ -808,7 +794,7 @@ async fn encode_turn(
         input.push(json!({ "runtime_fallback": policy }));
     }
     let fingerprint = digest(&json!(input));
-    let task = TaskRecord {
+    let mut task = TaskRecord {
         id: format!("run_{}", Uuid::new_v4().simple()),
         session_id: Some(session.id.clone()),
         agent_id: session.agent_id.clone(),
@@ -817,6 +803,7 @@ async fn encode_turn(
         thread_id: Some(thread_id),
         worker_id: None,
         execution_dir,
+        deployment_admission: None,
         prompt: redact_secrets(request.content),
         options_json,
         context,
@@ -833,6 +820,7 @@ async fn encode_turn(
         updated_at: timestamp,
         completed_at: None,
     };
+    deployment::admit_prompt(state, &mut task).await?;
     let provenance = super::session_provenance::SessionProvenance {
         schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
         session_id: session.id.clone(),
@@ -1088,6 +1076,24 @@ pub(super) async fn await_output(
 }
 
 pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
+    let attempt = match deployment::for_attempt(state, &task).await {
+        Ok(scoped) => scoped,
+        Err(error) => {
+            // A failed resource check is terminal. It must not be classified
+            // as runtime unavailability and rerouted to a different provider.
+            task.status = "failed".into();
+            task.updated_at = now();
+            task.completed_at = Some(task.updated_at.clone());
+            task.last_error = Some(stream_privacy::Stream::new(state).complete(&error.to_string()));
+            match state.store.finish_claimed_task(&task, None, None).await {
+                Ok(true) => super::superagent::on_task_finished(state, &task).await,
+                Ok(false) => {}
+                Err(error) => eprintln!("CueMesh could not settle refused attempt: {error}"),
+            }
+            return;
+        }
+    };
+    let state = &attempt;
     if task.kind == "team" {
         return workflows::execute(state, task).await;
     }
@@ -1097,6 +1103,20 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let lane_key =
         session_runtime::key(task.session_id.as_deref().unwrap_or_default(), &task).into_owned();
     let prepared = async {
+        if let Some(home) = state.runtime_home()? {
+            if let Some(raw) = task
+                .context
+                .as_ref()
+                .and_then(|ctx| ctx.pointer("/external_resume/project_dir"))
+                .and_then(Value::as_str)
+            {
+                home.resolve("external_resume.project_dir", raw)?;
+            }
+            task.execution_dir = Some(home.resolve(
+                "execution_dir",
+                task.execution_dir.as_deref().unwrap_or("."),
+            )?);
+        }
         let directory = custom_agents::for_agent(state, &task.agent_id).await?;
         let agent = directory.agent(&task.agent_id)?;
         if task.source == cuemesh_persist::coding_thread::SOURCE {
@@ -1108,6 +1128,14 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .get("acp")
             .filter(|_| !model_api::is_model_api_agent(agent))
         {
+            Some(_)
+                if state
+                    .deployment
+                    .as_deref()
+                    .is_some_and(deployment::Contract::read_only) =>
+            {
+                Ok(None)
+            }
             Some(entrypoint) => {
                 if state.store.taken_over(&task.id).await? {
                     let session = task
@@ -1187,6 +1215,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 }
                 ServerError::ProviderTurnFailed(_)
                 | ServerError::Conflict(_)
+                | ServerError::AccessDenied(_)
                 | ServerError::Forbidden => {
                     task.last_error = Some(error_text);
                     task.status = "failed".into();

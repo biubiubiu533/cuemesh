@@ -39,12 +39,22 @@ The service resolves `token_env` through the [account secret lookup](adr/0008-lo
 A bearer requires HTTPS or a literal loopback address. Service credentials
 are withheld. Missing credentials omit the binding. The CLI launch environment
 removes catalog token variables and supplies only the allowed bindings.
-Claude and Codex arguments contain variable names. ACP receives a bearer in
-the headers of its HTTP server descriptor only when HTTP MCP is negotiated.
-Changing a credential changes the warm Codex reuse key. A native process
-that already received a credential can retain it until closed. Revoke at the
-provider if the credential itself should stop working. Independent host configs
-and other installations are outside CueMesh's grant.
+Direct mounts are limited to the default account without isolation or an
+operator resource policy. Claude and Codex arguments contain variable names.
+ACP receives a bearer in the HTTP descriptor only after negotiation.
+Credential rotation changes the warm Codex reuse key. A process that already
+received a credential can retain it until closed. Revoke it at the provider
+when needed.
+
+For other accounts, isolated homes or a configured policy, the runtime gets
+an expiring loopback URL. CueMesh keeps the upstream URL and bearer, checks
+the admitted and current grants on every call and resolves the current
+account credential before forwarding. Disabling a binding invalidates old
+mounts even after re-enabling. Native traffic never serves as proof of a
+successful MCP Apps call. Diagnostics and connections include the effective
+`access_mode` and `access_source`. A read-only binding permits only the
+operator's exact tool names. Independent host configs and other installations
+are outside CueMesh's grant.
 
 ## Verification
 

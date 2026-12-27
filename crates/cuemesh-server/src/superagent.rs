@@ -320,7 +320,7 @@ pub(crate) struct SuperRunRecord {
 pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerError> {
     let agents = settings::agent_views(state).await?;
     let dcc_enabled = state.harness.kernel.is_enabled("dcc-capabilities");
-    let dcc_instances = if dcc_enabled {
+    let dcc_instances = if dcc_enabled && state.require_dcc(None, crate::Operation::Read).is_ok() {
         state
             .dcc_mcp_adapter
             .live_instances()

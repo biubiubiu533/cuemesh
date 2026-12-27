@@ -13,6 +13,7 @@ impl DccTarget {
     pub(super) async fn verify(&self, state: &AppState) -> Result<(), LiveCallError> {
         conversations::identifier(&self.app, "dccTarget.app")?;
         conversations::identifier(&self.instance_id, "dccTarget.instanceId")?;
+        state.require_dcc(Some(&self.instance_id), crate::Operation::Read)?;
         if self.pid == 0 {
             return Err(LiveCallError::InvalidRequest(
                 "dccTarget.pid must be a local process ID".into(),

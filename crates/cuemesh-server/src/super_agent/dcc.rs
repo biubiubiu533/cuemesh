@@ -16,6 +16,8 @@ pub(super) struct Snapshot {
 impl Execution<'_> {
     pub(super) async fn live(&self, snapshot: Option<Snapshot>) -> Result<Value, ServerError> {
         let target = self.binding.target.as_ref().ok_or(ServerError::Forbidden)?;
+        self.state
+            .require_dcc(Some(&target.instance), crate::Operation::Read)?;
         if let Some(s) = &snapshot {
             if !target.scene
                 || self.binding.surface != Surface::Dcc

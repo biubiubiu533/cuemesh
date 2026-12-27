@@ -97,18 +97,26 @@ pub(super) async fn effective_capability_for(
     binding: &McpBinding,
     entry: &McpCatalogEntry,
     overrides: &std::collections::BTreeMap<String, bool>,
+    access: &crate::resource_access::Decision,
 ) -> (bool, EffectiveCapability) {
-    let enabled = effective_enabled(overrides, binding.enabled, &entry.id);
+    let enabled = effective_enabled(overrides, binding.enabled, &entry.id)
+        && access.access_mode != crate::resource_access::Mode::Disabled;
     let supported = transport_supported(agent, entry);
     let current = if enabled && supported {
         Server::configured(state, &agent.id, entry)
     } else {
         None
     };
-    let observed_callable = state
-        .mcp_apps
-        .observed(&agent.id, &entry.id, current.as_ref())
-        .await;
+    // An individual run can be narrower than a different app on this
+    // account. A diagnostic for that run cannot revoke the other app.
+    let observed_callable = if state.deployment.is_some() && !enabled {
+        false
+    } else {
+        state
+            .mcp_apps
+            .observed(&agent.id, &entry.id, current.as_ref())
+            .await
+    };
     let state = effective_capability(CapabilityGates {
         transport_supported: supported,
         enabled,

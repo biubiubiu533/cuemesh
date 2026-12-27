@@ -197,13 +197,17 @@ impl Execution {
         let model = if let Some(codex) =
             entry.filter(|e| codex_app_server::matches(e) && !e.extra.contains_key("models"))
         {
-            let models = state.codex_catalogs.models(codex).await.map_err(|_| {
-                self.error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "model_catalog_unavailable",
-                    "Refresh the Codex model catalog and retry when it is available.",
-                )
-            })?;
+            let models = state
+                .codex_catalogs
+                .models(codex, state.runtime_launch()?)
+                .await
+                .map_err(|_| {
+                    self.error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "model_catalog_unavailable",
+                        "Refresh the Codex model catalog and retry when it is available.",
+                    )
+                })?;
             let model = match_model(&requested, spoken, models.iter().map(|m| m.model.as_str()))
                 .ok_or_else(|| self.unsupported())?;
             let choice = models

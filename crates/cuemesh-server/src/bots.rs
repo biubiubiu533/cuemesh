@@ -34,19 +34,21 @@ pub(super) fn workflow_request(config: &BotConfig) -> workflows::StartRequest {
     }
 }
 
-pub(super) async fn list(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+pub(super) async fn list(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     Ok(Json(json!({"bots": state.store.bots().await?})))
 }
 
 pub(super) async fn get(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Bot>, ServerError> {
     Ok(Json(state.store.bot(&id).await?))
 }
 
 pub(super) async fn save(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(body): Json<Update<BotConfig>>,
 ) -> Result<Json<Bot>, ServerError> {
@@ -79,7 +81,7 @@ pub(super) async fn save(
 }
 
 pub(super) async fn start(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
@@ -96,7 +98,7 @@ pub(super) async fn start(
 }
 
 pub(super) async fn schedules(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     state.store.bot(&id).await?;
@@ -106,7 +108,7 @@ pub(super) async fn schedules(
 }
 
 pub(super) async fn save_schedule(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((bot_id, id)): Path<(String, String)>,
     Json(body): Json<Update<ScheduleConfig>>,
 ) -> Result<Json<BotSchedule>, ServerError> {
@@ -142,13 +144,17 @@ pub(super) async fn dispatch_due(state: &AppState, at: i64) -> Result<(), Server
             request.notification = Some(policy.clone());
         }
         let task = match workflows::find(state, &bot.config.workflow_id) {
-            Ok(workflow) => Ok(workflows::make_task(
-                format!("team_{}", Uuid::new_v4().simple()),
-                workflow,
-                &request,
-                Some(&bot),
-                Some(&schedule.id),
-            )),
+            Ok(workflow) => crate::deployment::admit_team(
+                state,
+                workflows::make_task(
+                    format!("team_{}", Uuid::new_v4().simple()),
+                    workflow,
+                    &request,
+                    Some(&bot),
+                    Some(&schedule.id),
+                ),
+            )
+            .map_err(|e| redact_secrets(&e.to_string())),
             Err(error) => Err(redact_secrets(&error.to_string())),
         };
         state

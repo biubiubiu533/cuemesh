@@ -23,6 +23,12 @@ pub struct DccSceneContext {
     pub version: Option<String>,
 }
 
+/// Exact gateway selection made before the service records a tool run.
+pub struct DccToolTarget {
+    pub slug: String,
+    pub instance_id: String,
+}
+
 #[derive(Clone)]
 pub struct MonicaAdapter {
     client: reqwest::Client,
@@ -1048,6 +1054,34 @@ impl DccMcpAdapter {
             .as_str()
     }
 
+    pub async fn tool_target(
+        &self,
+        agent: &AgentManifest,
+        requested: &str,
+    ) -> Result<DccToolTarget, AdapterError> {
+        let base = self.endpoint_for(agent);
+        let slug = self.resolve_tool_slug(&base, agent, requested).await?;
+        if slug != requested && !slug.ends_with(&format!(".{requested}")) {
+            return Err(AdapterError::TargetChanged(
+                "DCC tool resolution mismatch".into(),
+            ));
+        }
+        let instance = self.instance_for_tool(&base, &slug).await?;
+        let instance_id = instance["instance_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AdapterError::TargetChanged("DCC instance has no identity".into()))?;
+        if instance["stale"] == true || instance["dcc_type"].as_str() != slug.split('.').next() {
+            return Err(AdapterError::TargetChanged(
+                "DCC instance has changed".into(),
+            ));
+        }
+        Ok(DccToolTarget {
+            slug,
+            instance_id: instance_id.to_owned(),
+        })
+    }
+
     async fn resolve_tool_slug(
         &self,
         base_url: &str,
@@ -1199,11 +1233,13 @@ impl DccMcpAdapter {
             .get("instances")
             .and_then(Value::as_array)
             .and_then(|items| {
-                items.iter().find(|item| {
+                let mut matches = items.iter().filter(|item| {
                     ["instance_short", "instance_id"]
                         .iter()
                         .any(|key| item.get(key).and_then(Value::as_str) == Some(instance_short))
-                })
+                });
+                let selected = matches.next()?;
+                matches.next().is_none().then_some(selected)
             })
             .cloned()
             .ok_or_else(|| {
@@ -1292,14 +1328,55 @@ impl Adapter for DccMcpAdapter {
         tool: &str,
         arguments: Value,
     ) -> Result<ToolCallResult, AdapterError> {
+        self.dispatch_tool(agent, tool, arguments, true).await
+    }
+
+    async fn call_admitted_tool(
+        &self,
+        agent: &AgentManifest,
+        server_id: &str,
+        tool: &str,
+        arguments: Value,
+        contract: &cuemesh_core::deployment::DeploymentContract,
+        operation: cuemesh_core::deployment::Operation,
+    ) -> Result<ToolCallResult, AdapterError> {
+        contract.require_runtime(&agent.id)?;
+        contract.require_mcp(server_id, operation)?;
+        let target = self.tool_target(agent, tool).await?;
+        contract.require_dcc(&target.instance_id, operation)?;
+        self.dispatch_tool(agent, &target.slug, arguments, !contract.read_only())
+            .await
+    }
+}
+
+impl DccMcpAdapter {
+    async fn dispatch_tool(
+        &self,
+        agent: &AgentManifest,
+        tool: &str,
+        arguments: Value,
+        allow_skill_load: bool,
+    ) -> Result<ToolCallResult, AdapterError> {
         let base_url = self.endpoint_for(agent);
         let tool_slug = self.resolve_tool_slug(&base_url, agent, tool).await?;
+        // Search may return a related tool. A read-only classification
+        // applies only to the exact slug or its fully qualified spelling.
+        if !allow_skill_load && tool_slug != tool && !tool_slug.ends_with(&format!(".{tool}")) {
+            return Err(AdapterError::AuthorizationRequired(
+                "read_only tool resolution mismatch".into(),
+            ));
+        }
         let result = match self
             .call_gateway_tool(&base_url, &tool_slug, &arguments)
             .await
         {
             Ok(result) => result,
             Err(error) if error.to_string().contains("skill-not-loaded") => {
+                if !allow_skill_load {
+                    return Err(AdapterError::AuthorizationRequired(
+                        "read_only access does not permit loading a DCC skill".into(),
+                    ));
+                }
                 if !self
                     .load_skill_for_tool(&base_url, agent, &tool_slug)
                     .await?

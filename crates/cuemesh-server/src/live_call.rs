@@ -215,7 +215,7 @@ impl From<ServerError> for LiveCallError {
             }
             ServerError::InvalidRequest(m) => Self::InvalidRequest(m),
             ServerError::Unauthorized => Self::AuthRequired("unauthorized".into()),
-            ServerError::Forbidden => Self::Forbidden,
+            ServerError::Forbidden | ServerError::AccessDenied(_) => Self::Forbidden,
             other => Self::Upstream(other.to_string()),
         }
     }
@@ -584,6 +584,8 @@ pub struct LiveEvent {
 /// Negotiation request handed to an upstream voice provider backend.
 #[derive(Clone)]
 pub struct NegotiateRequest {
+    pub(crate) account: std::sync::Weak<crate::accounts::AccountScope>,
+    pub(crate) launch: crate::agent_env::Launch,
     pub offer_sdp: String,
     pub provider: String,
     pub voice: String,
@@ -600,6 +602,12 @@ impl std::fmt::Debug for NegotiateRequest {
             .debug_struct("NegotiateRequest")
             .field("has_video", &self.live_video.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl NegotiateRequest {
+    fn realtime_key(&self) -> Option<String> {
+        crate::model_api::resolve_env_secret(self.account.upgrade()?.as_ref(), "OPENAI_API_KEY")
     }
 }
 
@@ -761,6 +769,7 @@ impl DefaultLiveCallBackend {
             )
         })?;
         let mut cmd = runtime_discovery::runtime_command(&program.to_string_lossy());
+        req.launch.configure_base(&mut cmd)?;
         // Strip API-key overrides so Codex uses the ChatGPT subscription.
         cmd.env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
@@ -1001,15 +1010,11 @@ impl DefaultLiveCallBackend {
         &self,
         req: &NegotiateRequest,
     ) -> Result<NegotiatedUpstream, LiveCallError> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| {
-                LiveCallError::AuthRequired(
-                    "OPENAI_API_KEY is not configured on CueMesh for OpenAI Realtime fallback."
-                        .into(),
-                )
-            })?;
+        let api_key = req.realtime_key().ok_or_else(|| {
+            LiveCallError::AuthRequired(
+                "OPENAI_API_KEY is not configured on CueMesh for OpenAI Realtime fallback.".into(),
+            )
+        })?;
         let model = req
             .voice_model
             .clone()
@@ -1102,9 +1107,7 @@ impl LiveCallBackend for DefaultLiveCallBackend {
                 "auto" => match self.negotiate_codex(&req).await {
                     Ok(res) => Ok(res),
                     Err(codex_err) => {
-                        if std::env::var("OPENAI_API_KEY")
-                            .ok()
-                            .is_some_and(|v| !v.trim().is_empty())
+                        if req.realtime_key().is_some()
                         {
                             self.negotiate_openai(&req).await
                         } else {
@@ -1980,6 +1983,15 @@ pub(super) async fn create_session(
         .filter(|s| !s.is_empty())
         .unwrap_or("auto")
         .to_lowercase();
+    let policy = state.policy()?;
+    policy.node("local").require(crate::Operation::Change)?;
+    policy
+        .runtime(&provider)
+        .require(crate::Operation::Change)?;
+    if provider == "auto" {
+        policy.runtime("codex").require(crate::Operation::Change)?;
+        policy.runtime("openai").require(crate::Operation::Change)?;
+    }
     let voice = req
         .voice
         .as_deref()
@@ -2012,6 +2024,9 @@ pub(super) async fn create_session(
     let session =
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
             .await?;
+    policy
+        .runtime(&session.agent_id)
+        .require(crate::Operation::Change)?;
 
     let video_reservation = state
         .live_calls
@@ -2107,6 +2122,8 @@ pub(super) async fn create_session(
     let negotiated = video::exchange(
         state.live_calls.backend.as_ref(),
         NegotiateRequest {
+            account: Arc::downgrade(&state.scope),
+            launch: state.runtime_launch()?,
             offer_sdp: offer.to_owned(),
             provider: provider.clone(),
             voice,

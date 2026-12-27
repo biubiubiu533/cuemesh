@@ -2,6 +2,8 @@ use super::*;
 use cuemesh_persist::SqliteStore;
 use std::{fs, path::PathBuf, process::Command as Process};
 
+mod isolated_projects;
+
 struct Fixture {
     state: AppState,
     scope: Scope,
@@ -60,6 +62,10 @@ fn scope(state: &AppState, task: &TaskRecord) -> Scope {
 }
 
 async fn live_turn(state: &AppState, session: &SessionRecord) -> Scope {
+    scope(state, &claim_live_turn(state, session).await)
+}
+
+async fn claim_live_turn(state: &AppState, session: &SessionRecord) -> TaskRecord {
     let mut request = prompt_request("private original conversation", "live", None);
     request.context = Some(json!({
         "kind":"voice","app":"live_voice","attrs":{"input_modality":"voice_live_call","call_id":"original-call"}
@@ -76,7 +82,7 @@ async fn live_turn(state: &AppState, session: &SessionRecord) -> Scope {
     let original = enqueue_turn(state, session, request).await.unwrap();
     let task = claim(state).await;
     assert_eq!(task.id, original.id);
-    scope(state, &task)
+    task
 }
 
 impl Fixture {
@@ -588,8 +594,9 @@ async fn selected_project_live_turn_can_dispatch_before_it_finishes() {
         .await
         .unwrap();
     let origin = open_session_for_agent(&f.state, "buddy").await.unwrap();
-    let call = live_turn(&f.state, &origin).await;
-    let parent = f.state.store.get_task(&call.run).await.unwrap().unwrap();
+    // Execute the actual claim, including its private deployment admission.
+    let parent = claim_live_turn(&f.state, &origin).await;
+    let call = scope(&f.state, &parent);
     assert_eq!(parent.execution_dir.as_deref(), f.repo.to_str());
     execute_task(&f.state, parent.clone()).await;
     let completed = f.state.store.get_task(&call.run).await.unwrap().unwrap();

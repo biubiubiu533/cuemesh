@@ -748,6 +748,7 @@ fn build_thread_resume_params(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prompt<'a>(
+    runtime: &agent_env::Launch,
     selection: Option<&Selection>,
     agent_default_model: Option<&str>,
     launch: impl Into<plugins::Launch<'a>>,
@@ -767,15 +768,20 @@ pub(super) async fn prompt<'a>(
         .options_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok());
-    let effective_cwd = sink
-        .task
-        .execution_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
-        .map(str::to_owned)
-        .or_else(|| entrypoint_cwd(entry));
-    let explicit_resume_cwd = resume_cwd_override(entry, sink.task);
+    let (effective_cwd, explicit_resume_cwd) = if let Some(home) = &runtime.home {
+        let cwd = home.runtime_cwd(sink.task.execution_dir.as_deref().unwrap_or("."))?;
+        (Some(cwd.clone()), Some(cwd))
+    } else {
+        let cwd = sink
+            .task
+            .execution_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
+            .map(str::to_owned)
+            .or_else(|| entrypoint_cwd(entry));
+        (cwd, resume_cwd_override(entry, sink.task))
+    };
     // A live model can advertise no effort control. In that case an effort
     // saved for a different session model must not leak into its turn.
     let live_override =
@@ -878,6 +884,7 @@ pub(super) async fn prompt<'a>(
         mcp_config_args,
         codex_home_fp.as_deref(),
     ));
+    let contract_hash = digest(&json!([contract_hash, runtime.contract.as_deref()]));
 
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
@@ -937,7 +944,11 @@ pub(super) async fn prompt<'a>(
             reused.next_rpc_id,
         )
     } else {
-        let mut proc = initialize(launch.with_entry(&effective_entry)).await?;
+        let mut runtime = runtime.clone();
+        if runtime.home.is_some() {
+            runtime.cwd = effective_cwd.clone();
+        }
+        let mut proc = initialize(&runtime, launch.with_entry(&effective_entry)).await?;
         let resumed = target_resume_id.is_some();
         let thread = if let Some(resume_id) = target_resume_id.as_deref() {
             let resume_params = build_thread_resume_params(
@@ -2111,8 +2122,20 @@ async fn handle_approval(
     Ok(())
 }
 
-async fn initialize(launch: plugins::Launch<'_>) -> Result<AcpProcess, ServerError> {
-    let mut process = spawn_agent_process(launch, None, None, None, None, None).await?;
+async fn initialize(
+    runtime: &agent_env::Launch,
+    launch: plugins::Launch<'_>,
+) -> Result<AcpProcess, ServerError> {
+    let mut process = spawn_agent_process(
+        runtime,
+        launch,
+        None,
+        None,
+        None,
+        None,
+        runtime.cwd.as_deref(),
+    )
+    .await?;
     exchange(
         &mut process,
         1,
@@ -2175,6 +2198,7 @@ impl Catalogs {
     pub(super) async fn models(
         &self,
         entry: &cuemesh_manifest::Entrypoint,
+        launch: agent_env::Launch,
     ) -> Result<Arc<Vec<Model>>, ServerError> {
         // Each service process has one execution environment. A command or cwd
         // change creates a new scope; login status and session choices are stored separately.
@@ -2199,9 +2223,10 @@ impl Catalogs {
                         if let Ok(loading) = slot.loading.clone().try_lock_owned() {
                             let slot = slot.clone();
                             let entry = entry.clone();
+                            let launch = launch.clone();
                             tokio::spawn(async move {
                                 let _loading = loading;
-                                let _ = slot.refresh(&entry).await;
+                                let _ = slot.refresh(&entry, &launch).await;
                             });
                         }
                     }
@@ -2223,7 +2248,7 @@ impl Catalogs {
                 ));
             }
         }
-        slot.refresh(entry).await
+        slot.refresh(entry, &launch).await
     }
 }
 
@@ -2231,8 +2256,9 @@ impl CatalogSlot {
     async fn refresh(
         &self,
         entry: &cuemesh_manifest::Entrypoint,
+        launch: &agent_env::Launch,
     ) -> Result<Arc<Vec<Model>>, ServerError> {
-        let result = timeout(Duration::from_secs(15), catalog(entry))
+        let result = timeout(Duration::from_secs(15), catalog(entry, launch))
             .await
             .map_err(|_| ServerError::InvalidRequest("Codex model catalog timed out".into()))
             .and_then(|result| result);
@@ -2252,13 +2278,15 @@ impl CatalogSlot {
     }
 }
 
-fn codex_models_cache_fallback() -> Vec<Model> {
+fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let Some(path) = std::env::var_os(home).map(|p| {
-        std::path::PathBuf::from(p)
-            .join(".codex")
-            .join("models_cache.json")
-    }) else {
+    let Some(path) = launch
+        .home
+        .as_ref()
+        .map(|h| h.home.clone())
+        .or_else(|| std::env::var_os(home).map(std::path::PathBuf::from))
+        .map(|p| p.join(".codex").join("models_cache.json"))
+    else {
         return Vec::new();
     };
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -2333,9 +2361,12 @@ fn codex_models_cache_fallback() -> Vec<Model> {
     out
 }
 
-async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, ServerError> {
+async fn catalog(
+    entry: &cuemesh_manifest::Entrypoint,
+    launch: &agent_env::Launch,
+) -> Result<Vec<Model>, ServerError> {
     let live = async {
-        let mut process = initialize(entry.into()).await?;
+        let mut process = initialize(launch, entry.into()).await?;
         let mut models = Vec::new();
         let mut cursor = Value::Null;
         for id in 2..=21 {
@@ -2365,14 +2396,14 @@ async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, Ser
     match live {
         Ok(models) if !models.is_empty() => Ok(models),
         Err(err) => {
-            let fallback = codex_models_cache_fallback();
+            let fallback = codex_models_cache_fallback(launch);
             if !fallback.is_empty() {
                 Ok(fallback)
             } else {
                 Err(err)
             }
         }
-        Ok(_) => Ok(codex_models_cache_fallback()),
+        Ok(_) => Ok(codex_models_cache_fallback(launch)),
     }
 }
 
@@ -2404,7 +2435,10 @@ pub(super) async fn session_options(
     entry: &cuemesh_manifest::Entrypoint,
     update: Option<&SetAcpOption>,
 ) -> Result<Value, ServerError> {
-    let models = state.codex_catalogs.models(entry).await?;
+    let models = state
+        .codex_catalogs
+        .models(entry, state.runtime_launch()?)
+        .await?;
     let (revision, previous) = selection(state, id).await?;
     let previous = previous.as_ref();
     let default = models.iter().find(|model| model.is_default);
@@ -2480,9 +2514,17 @@ mod warm_steer_tests {
             ("b", "s", "lane:1:s:worker"),
             ("a", "s2", "s2"),
         ] {
-            let process = spawn_agent_process(&peer, None, None, None, None, None)
-                .await
-                .unwrap();
+            let process = spawn_agent_process(
+                &agent_env::Launch::default(),
+                &peer,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             pool.0.lock().await.insert(
                 WarmLane::new(account, session, lane),
                 WarmCodexEntry {
@@ -2645,6 +2687,7 @@ mod image_tests {
         let entry = serde_json::from_value(json!({"command":["unused-codex-test"]})).unwrap();
         let approvals = run_approvals::PendingRunApprovals::default();
         let error = prompt(
+            &agent_env::Launch::default(),
             None,
             None,
             &entry,
@@ -3040,6 +3083,7 @@ mod image_tests {
         let approvals = run_approvals::PendingRunApprovals::default();
         let pool = WarmSessions::default();
         let err = prompt(
+            &agent_env::Launch::default(),
             None,
             None,
             &entry,
@@ -3064,19 +3108,6 @@ mod image_tests {
             matches!(err, ServerError::Forbidden),
             "expected Forbidden for isolated account external resume, got {err:?}"
         );
-    }
-
-    fn resolve_test_python() -> String {
-        for candidate in ["python3", "python"] {
-            if std::process::Command::new(candidate)
-                .arg("--version")
-                .output()
-                .is_ok_and(|out| out.status.success())
-            {
-                return candidate.to_owned();
-            }
-        }
-        panic!("python3 or python is required for mock codex app-server tests");
     }
 
     #[test]
@@ -3195,7 +3226,7 @@ for raw in sys.stdin:
         )
         .unwrap();
 
-        let python = resolve_test_python();
+        let python = crate::agent_env::fixture_python();
         let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
         store.migrate().await.unwrap();
         let approvals = run_approvals::PendingRunApprovals::default();
@@ -3249,6 +3280,7 @@ for raw in sys.stdin:
         }))
         .unwrap();
         let output = prompt(
+            &agent_env::Launch::default(),
             None,
             None,
             &entry,
@@ -3323,6 +3355,7 @@ for raw in sys.stdin:
         }))
         .unwrap();
         let err = prompt(
+            &agent_env::Launch::default(),
             None,
             None,
             &entry2,

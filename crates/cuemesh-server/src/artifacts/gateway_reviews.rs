@@ -51,6 +51,9 @@ pub async fn list_gateway_reviews(
         json!(query.limit.unwrap_or(20).clamp(1, 100)),
     );
 
+    if let Err(err) = state.require_dcc(None, crate::Operation::Read) {
+        return err.into_response();
+    }
     let raw = match state
         .dcc_mcp_adapter
         .call_discovered_capability(
@@ -137,6 +140,9 @@ pub async fn read_gateway_review(
         args.insert("version".into(), json!(ver));
     }
 
+    if let Err(err) = state.require_dcc(None, crate::Operation::Read) {
+        return err.into_response();
+    }
     let raw = match state
         .dcc_mcp_adapter
         .call_discovered_capability(
@@ -202,6 +208,9 @@ pub async fn proxy_gateway_review_file(
             Json(json!({ "error": "invalid attachment path" })),
         )
             .into_response();
+    }
+    if let Err(err) = state.require_dcc(None, crate::Operation::Read) {
+        return err.into_response();
     }
     match state
         .dcc_mcp_adapter

@@ -470,6 +470,7 @@ agents:
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "retry me".into(),
             options_json: None,
             context: Some(ctx),

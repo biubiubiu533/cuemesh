@@ -140,6 +140,8 @@ impl Node {
         if let Some(grant) = &self.mcp {
             if self.binding.mcp_endpoint.is_none()
                 || !valid_id(&grant.token_env)
+                || !cuemesh_manifest::is_valid_env_var_name(&grant.token_env)
+                || crate::agent_env::withheld(&grant.token_env)
                 || grant.tools.is_empty()
                 || grant.tools.iter().any(|v| !valid_id(v))
             {

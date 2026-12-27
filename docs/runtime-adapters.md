@@ -2,6 +2,10 @@
 
 ## Service ingress
 
+See [Run admission and resource access](deployment-contract.md) for
+per-account runtime homes, the deployment contract delivered to each adapter,
+and live device and resource revocation.
+
 The optional [service gateway](service-gateway.md) resolves an app credential
 to one account, tenant and workspace. A connection owns the protocol version,
 origin or local runtime ID, target and secret reference. A binding grants an

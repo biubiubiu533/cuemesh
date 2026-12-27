@@ -127,6 +127,11 @@ async fn dispatch_rpc_item(
     }
 
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    if method != "tools/call" {
+        if let Err(error) = state.require_mcp("cuemesh", None) {
+            return Some(json_rpc_error_value(id, -32003, &error.to_string()));
+        }
+    }
 
     Some(match method {
         "initialize" => {
@@ -305,6 +310,9 @@ pub(crate) async fn dispatch_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
+    state
+        .require_mcp("cuemesh", Some(name))
+        .map_err(|e| e.to_string())?;
     match name {
         "cuemesh_discover" => superagent::discover_snapshot(state)
             .await
@@ -342,6 +350,7 @@ pub(crate) async fn dispatch_tool(
         "mesh_list_nodes" => {
             let tenant_id = mesh_tenant(state, &args)?;
             let nodes = crate::relay::mesh::list_mesh_nodes(state, &tenant_id).await;
+            let nodes = crate::relay::mesh::node_views(state, &nodes).map_err(|e| e.to_string())?;
             Ok(json!({
                 "tenant_id": tenant_id,
                 "total": nodes.len(),
@@ -1788,6 +1797,23 @@ async fn call_super_dcc(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("instances");
+    let op = if matches!(
+        action,
+        "instances" | "inspect" | "skills" | "search" | "canvas" | "workflows"
+    ) {
+        crate::Operation::Read
+    } else if action == "call" {
+        state.policy()?.operation(
+            "dcc-mcp-gateway",
+            args.get("capability")
+                .or_else(|| args.get("tool"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    } else {
+        crate::Operation::Change
+    };
+    state.require_dcc(args.get("instance_id").and_then(Value::as_str), op)?;
     let approval_id = args.get("approval_id").and_then(Value::as_str);
 
     match action {

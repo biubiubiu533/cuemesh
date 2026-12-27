@@ -1257,12 +1257,19 @@ pub(crate) fn list_trackers(state: &AppState) -> Value {
         .into_iter()
         .filter(|s| s.kind == CustomRuntimeKind::WorkTracker)
         .collect();
+    let policy = state.policy();
     let trackers: Vec<Value> = specs
         .into_iter()
         .map(|spec| {
             let driver = driver_of(&spec);
             let health = state.custom_runtimes.health_of(&spec.id);
+            let access = policy
+                .as_ref()
+                .map(|p| p.custom_runtime(&spec))
+                .unwrap_or_else(|_| crate::resource_access::Decision::unavailable());
             json!({
+                "access_mode": access.access_mode,
+                "access_source": access.access_source,
                 "id": spec.id,
                 "name": spec.name,
                 "driver": driver,
@@ -1286,6 +1293,7 @@ pub(crate) async fn list_items(
     filter: ListItemsFilter,
 ) -> Result<Value, ServerError> {
     let spec = tracker_spec(state, tracker_id)?;
+    state.require_tracker(tracker_id, &driver_of(&spec), crate::Operation::Read)?;
     let driver = driver_of(&spec);
     let custom_map = custom_status_map(&spec);
     let limit = filter.limit.unwrap_or(30).clamp(1, 100);
@@ -1327,6 +1335,10 @@ pub(crate) async fn list_items(
         "fpt-cli" => {
             let bin = cfg_str(&spec, &["binary_path"]).unwrap_or("fpt");
             let mut cmd = tokio::process::Command::new(bin);
+            state.runtime_launch()?.configure_base(&mut cmd)?;
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            cmd.kill_on_drop(true);
             cmd.args(["entity", "find", "Task", "--limit", &limit.to_string()]);
             if let Some(proj) = filter
                 .project
@@ -1693,6 +1705,7 @@ pub(crate) async fn get_item(
     project: Option<String>,
 ) -> Result<WorkItem, ServerError> {
     let spec = tracker_spec(state, tracker_id)?;
+    state.require_tracker(tracker_id, &driver_of(&spec), crate::Operation::Read)?;
     let driver = driver_of(&spec);
     let custom_map = custom_status_map(&spec);
     let token = resolve_secret_token(state, &spec);
@@ -1861,6 +1874,7 @@ pub(crate) async fn transition_item(
     input: TransitionInput,
 ) -> Result<Value, ServerError> {
     let spec = tracker_spec(state, tracker_id)?;
+    state.require_tracker(tracker_id, &driver_of(&spec), crate::Operation::Change)?;
     let driver = driver_of(&spec);
     let target_status = input.status.trim();
     if target_status.is_empty() {
@@ -2183,6 +2197,7 @@ pub(crate) async fn comment_item(
     input: CommentInput,
 ) -> Result<Value, ServerError> {
     let spec = tracker_spec(state, tracker_id)?;
+    state.require_tracker(tracker_id, &driver_of(&spec), crate::Operation::Change)?;
     let driver = driver_of(&spec);
     let body_text = input.body.trim();
     if body_text.is_empty() {
@@ -2474,6 +2489,8 @@ pub(crate) async fn dispatch_item(
     external_id: &str,
     input: DispatchItemInput,
 ) -> Result<Value, ServerError> {
+    let spec = tracker_spec(state, tracker_id)?;
+    state.require_tracker(tracker_id, &driver_of(&spec), crate::Operation::Change)?;
     let item = get_item(state, tracker_id, external_id, input.project.clone()).await?;
     let folder_line = item
         .folder

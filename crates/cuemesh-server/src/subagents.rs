@@ -1719,7 +1719,7 @@ pub(super) async fn cancel_handler(
 }
 
 pub(super) async fn fork_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<ForkSessionInput>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {

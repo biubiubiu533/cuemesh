@@ -426,6 +426,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
         }
         let task = TaskRecord {
             id: format!("run_steer_{id}"),
+            deployment_admission: crate::deployment::inherit(tx, &parent)?,
             prompt: content,
             status: "queued".into(),
             context: Some(context),

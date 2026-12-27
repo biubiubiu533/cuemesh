@@ -130,25 +130,7 @@ async fn project(scope: &Scope, id: &str) -> Result<RegisteredProject, ServerErr
             "Ambiguous project ID. Resolve duplicate registrations before starting.",
         ));
     }
-    let path = FsPath::new(&project.path);
-    if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
-        && !is_path_within(
-            &resolve_canonical_path(path)?,
-            &resolve_canonical_path(&root)?,
-        )
-    {
-        return Err(ServerError::Forbidden);
-    }
-    if project.kind != "local_workspace"
-        || !path.is_absolute()
-        || !path.is_dir()
-        || !paths_equal(&project.path, &canonical_path_string(path))
-        || stable_project_id(&project.kind, &project.path) != id
-    {
-        return Err(invalid(
-            "Project is unavailable or has moved. Reconfirm its registered directory.",
-        ));
-    }
+    project_scope::Boundary::new(&scope.state, &scope.agent)?.registered(&project)?;
     Ok(project)
 }
 
@@ -199,10 +181,14 @@ pub(crate) async fn supports_origin(
     let id = stable_project_id("local_workspace", &canonical);
     let _guard = projects_lock().lock().await;
     load_projects_store(&root).is_ok_and(|store| {
-        store
-            .projects
-            .iter()
-            .any(|p| p.kind == "local_workspace" && p.id == id && paths_equal(&p.path, &canonical))
+        store.projects.iter().any(|p| {
+            p.kind == "local_workspace"
+                && p.id == id
+                && paths_equal(&p.path, &canonical)
+                && project_scope::Boundary::new(state, &task.agent_id)
+                    .and_then(|b| b.registered(p))
+                    .is_ok()
+        })
     })
 }
 
@@ -306,6 +292,7 @@ pub(super) async fn start(scope: &Scope, args: Value) -> Result<Value, ServerErr
     let mut turn = prepare_turn(state, &session, request, &Default::default()).await?;
     // A new thread's metadata becomes visible only when admission commits.
     // Pin this run to the explicit project, never to a fallback selection.
+    project_scope::Boundary::new(state, &scope.agent)?.registered(&project)?;
     turn.task.execution_dir = Some(project.path.clone());
     turn.provenance.project_dir = Some(project.path);
     if !scope.active.load(Ordering::SeqCst) {

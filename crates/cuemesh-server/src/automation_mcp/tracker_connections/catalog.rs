@@ -51,6 +51,18 @@ async fn choice(
         actions.extend([VERIFY, DISCONNECT]);
         view["handle"] = json!(binding.handle());
     }
+    let access = target.provider.access(scope, &profile)?;
+    actions.retain(|name| {
+        scope.require_tool(name).is_ok()
+            && access
+                .require(if matches!(*name, SAVE | DISCONNECT) {
+                    crate::Operation::Change
+                } else {
+                    crate::Operation::Read
+                })
+                .is_ok()
+    });
+    access.annotate(&mut view);
     view["target"] = json!(target);
     view["supported_actions"] = json!(actions);
     Ok(view)

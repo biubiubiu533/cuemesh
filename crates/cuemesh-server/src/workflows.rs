@@ -192,7 +192,7 @@ pub(super) async fn view(state: &AppState, task: &TaskRecord) -> Result<Value, S
         json!({"id":step.id,"agent_id":step.agent_id,"label":step.label,"status":status,
             "result":result,"child_run_id":if active { checkpoint.child_run.as_deref() } else { None }})
     }).collect::<Vec<_>>();
-    let mut view = json!({"id":task.id,"workflow_id":submission.workflow.id,"name":submission.workflow.name,
+    let mut view = json!({"id":task.id,"agent_id":task.agent_id,"workflow_id":submission.workflow.id,"name":submission.workflow.name,
         "app":submission.workflow.app,"instance_id":submission.instance_id,"status":task.status,
         "source":task.source,"bot_id":task.context.as_ref().and_then(|value| value.get("bot_id")),
         "schedule_id":task.context.as_ref().and_then(|value| value.get("schedule_id")),
@@ -200,14 +200,17 @@ pub(super) async fn view(state: &AppState, task: &TaskRecord) -> Result<Value, S
     if let Some(policy) = task.notification() {
         view["notification"] = json!(policy);
     }
+    deployment::expose(state, &mut view).await?;
     Ok(view)
 }
 
-pub(super) async fn list(State(state): State<AppState>) -> Json<Value> {
+pub(super) async fn list(accounts::ScopedState(state): accounts::ScopedState) -> Json<Value> {
     Json(json!({"workflows":state.directory.team().workflows}))
 }
 
-pub(super) async fn recent(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+pub(super) async fn recent(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     let tasks = state.store.list_tasks().await?;
     let mut runs = Vec::new();
     for task in tasks.iter().filter(|task| task.kind == "team").take(30) {
@@ -226,14 +229,14 @@ async fn task(state: &AppState, id: &str) -> Result<TaskRecord, ServerError> {
 }
 
 pub(super) async fn get_run(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(view(&state, &task(&state, &id).await?).await?))
 }
 
 pub(super) async fn cancel(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -249,7 +252,7 @@ pub(super) async fn cancel(
 }
 
 pub(super) async fn start(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(workflow_id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<StartRequest>,
@@ -298,6 +301,7 @@ pub(crate) async fn submit(
     let workflow = find(state, workflow_id)?;
     validate(state, workflow).await?;
     validate_input(&request)?;
+    state.require_dcc(Some(&request.instance_id), crate::Operation::Change)?;
     if !state
         .dcc_mcp_adapter
         .live_instances()
@@ -311,7 +315,8 @@ pub(crate) async fn submit(
             "The selected DCC instance is unavailable".into(),
         ));
     }
-    let record = make_task(id.clone(), workflow, &request, bot, None);
+    let record =
+        deployment::admit_team(state, make_task(id.clone(), workflow, &request, bot, None))?;
     let record = match state.store.enqueue_task(&record, None).await {
         Ok((record, _)) => record,
         Err(error) => {
@@ -392,6 +397,7 @@ pub(super) fn make_task(
         thread_id: Some(id.clone()),
         worker_id: None,
         execution_dir: None,
+        deployment_admission: None,
         prompt: workflow.name.clone(),
         options_json: (!options.is_empty()).then(|| Value::Object(options).to_string()),
         context: Some(context),
@@ -521,6 +527,10 @@ async fn advance(state: &AppState, task: &TaskRecord) -> Result<Advance, ServerE
                 let directory = custom_agents::for_agent(state, &step.agent_id).await?;
                 let agent = directory.agent(&step.agent_id)?;
                 directory.mcp_server(&step.agent_id, server_id)?;
+                let op = state.policy()?.operation(server_id, tool);
+                state.require_mcp(server_id, Some(tool))?;
+                state.require_dcc(Some(&submission.instance_id), op)?;
+                state.require_provider(agent, op)?;
                 if agent.agent_type != AgentType::DccMcp {
                     return Err(invalid("Agent DCC binding changed"));
                 }

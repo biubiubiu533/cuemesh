@@ -63,6 +63,7 @@ pub(super) fn insert_task_row(
             notification::outcome(connection, task, None)?
         ],
     )?;
+    deployment::admit(connection, task)?;
     Ok(())
 }
 

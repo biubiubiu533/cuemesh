@@ -60,6 +60,7 @@ pub(super) async fn handle_bytes(
     }
     let outcome = handle(&node, &home.join("execution-workers"), &request).await;
     let response = Response {
+        admission_digest: super::digest(&request.admission)?,
         protocol: PROTOCOL.into(),
         nonce: request.nonce,
         binding: node.binding,
@@ -102,6 +103,15 @@ async fn worker_state(root: &Path) -> Result<AppState> {
 /// The worker is the final fence, even if independent controllers concurrently
 /// select the same task or a client disconnects after transmitting a request.
 pub(super) async fn handle(node: &Node, root: &Path, request: &Request) -> Result<Snapshot> {
+    handle_with(node, root, request, None).await
+}
+
+pub(super) async fn handle_with(
+    node: &Node,
+    root: &Path,
+    request: &Request,
+    controller: Option<&AppState>,
+) -> Result<Snapshot> {
     request.validate()?;
     node.binding.verify(&request.binding)?;
     let checkout = Path::new(&node.binding.repository);
@@ -128,7 +138,13 @@ pub(super) async fn handle(node: &Node, root: &Path, request: &Request) -> Resul
             cuemesh_lifecycle::LockError::Held => Fault::RunBusy,
             _ => Fault::JournalUnavailable,
         })?;
-    let state = worker_state(&root).await?;
+    let mut state = worker_state(&root).await?;
+    if let Some(controller) = controller {
+        state.resource_policy = controller.resource_policy.clone();
+        state.isolation = controller.isolation.clone();
+        state.device = controller.device.clone();
+    }
+    super::access::check(&state, request, false)?;
     let mut run = WorkerRun::open(state, node, request).await?;
     run.apply(node, request).await
 }
@@ -152,6 +168,7 @@ impl WorkerRun {
             &request.run_id,
             request.attempt,
             prepare,
+            Some(&request.admission),
         )
         .await?;
         let key = format!("node-journal:{}", task.id);
@@ -160,6 +177,7 @@ impl WorkerRun {
             if !prepare || request.workspace.is_some() || task.status != "waiting" {
                 return Err(Fault::WorkspaceUnavailable);
             }
+            super::access::check(&state, request, false)?;
             let journal = Journal::prepare(&state, &task, node).await?;
             revision = journal.save(&state, &key, revision).await?;
             journal
@@ -211,6 +229,7 @@ impl WorkerRun {
     }
 
     async fn apply(&mut self, node: &Node, request: &Request) -> Result<Snapshot> {
+        super::access::check(&self.state, request, false)?;
         let removed = self.journal.reclamation == Some(Reclamation::Removed);
         let delivered = removed
             || verify_workspace(
@@ -282,11 +301,18 @@ impl WorkerRun {
             return done.apply(snapshot);
         }
         let forward = if let Action::McpTool { name, .. } = &request.operation {
-            Some(mcp::Forward::authorize(node, name)?)
+            if self.journal.grant_digest != super::digest(&node.mcp)? {
+                return Err(Fault::McpUnavailable);
+            }
+            self.journal
+                .local_admission
+                .require(&node.binding, &request.operation)?;
+            Some(mcp::Forward::authorize(&self.state, node, name)?)
         } else {
             None
         };
 
+        super::access::check(&self.state, request, false)?;
         // Reserve before a process or tool can run. A crash without a
         // terminal record fences all future writes, including new keys.
         self.journal.pending = Some(id.into());
@@ -300,7 +326,8 @@ impl WorkerRun {
         match (&request.operation, forward) {
             (Action::Command { argv, timeout_ms }, None) => {
                 let cwd = Path::new(&self.journal.workspace.cwd);
-                done.receipt = Some(operations::execute(request, cwd, argv, *timeout_ms).await);
+                done.receipt =
+                    Some(operations::execute(&self.state, request, cwd, argv, *timeout_ms).await);
             }
             (Action::McpTool { name, arguments }, Some(client)) => {
                 match client.call(name, arguments).await {
@@ -356,6 +383,17 @@ async fn verify_workspace(
     workspace: &Workspace,
 ) -> Result<bool> {
     let cwd = Path::new(&workspace.cwd);
+    if let Some(home) = state.runtime_home().map_err(|_| Fault::IsolationRequired)? {
+        if !home
+            .git_checkout(checkout)
+            .map_err(|_| Fault::WorkspaceUnavailable)?
+            || !home
+                .git_checkout(cwd)
+                .map_err(|_| Fault::WorkspaceUnavailable)?
+        {
+            return Err(Fault::WorkspaceUnavailable);
+        }
+    }
     let record = task_workspace::load_record(state, task)
         .await
         .ok_or(Fault::JournalUnavailable)?;
@@ -376,6 +414,8 @@ async fn verify_workspace(
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    grant_digest: String,
+    local_admission: super::access::Admission,
     workspace: Workspace,
     pending: Option<String>,
     last: Option<String>,
@@ -384,6 +424,7 @@ struct Journal {
 
 impl Journal {
     async fn prepare(state: &AppState, task: &TaskRecord, node: &Node) -> Result<Self> {
+        let local_admission = super::access::Admission::new(state, &node.binding)?;
         let checkout = Path::new(&node.binding.repository);
         if node.binding.target()? == Target::Sandbox {
             sandbox::prepare_checkout(checkout).await?;
@@ -403,6 +444,8 @@ impl Journal {
                 .to_owned(),
         };
         Ok(Self {
+            grant_digest: super::digest(&node.mcp)?,
+            local_admission,
             workspace,
             pending: None,
             last: None,

@@ -17,6 +17,7 @@ const PAIR_TICKET_SECONDS: i64 = 5 * 60;
 #[derive(Clone, Debug)]
 pub(crate) struct MobilePairTicket {
     pub expires_at: i64,
+    pub device_id: String,
     pub label: String,
 }
 
@@ -228,15 +229,53 @@ pub(super) fn same_origin(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value == "same-origin")
 }
 
-fn verify_cookie_token(state: &AppState, headers: &HeaderMap, target_name: &str) -> bool {
-    let Some((expiry, proof)) = headers
+fn cookie_value<'a>(headers: &'a HeaderMap, target_name: &str) -> Option<&'a str> {
+    headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
         .filter_map(|item| item.trim().split_once('='))
         .find_map(|(name, value)| (name == target_name).then_some(value))
-        .and_then(|value| value.split_once('.'))
+}
+
+/// Bind the cookie to the exact paired ID. Two tickets redeemed in the same
+/// second must not issue interchangeable credentials, or a web-owner cookie.
+pub(super) fn mobile_device(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<String>, ServerError> {
+    let Some(cookie) = cookie_value(headers, MOBILE_COOKIE_NAME) else {
+        return Ok(None);
+    };
+    let mut parts = cookie.split('.');
+    let expiry = parts.next().ok_or(ServerError::Unauthorized)?;
+    let id = parts.next().ok_or(ServerError::Unauthorized)?;
+    let proof = parts.next().ok_or(ServerError::Unauthorized)?;
+    if parts.next().is_some()
+        || id.is_empty()
+        || !expiry
+            .parse::<i64>()
+            .is_ok_and(|v| v > Utc::now().timestamp())
+        || !hex::decode(proof).is_ok_and(|bytes| {
+            session_mac(state, &format!("mobile:{expiry}:{id}"))
+                .verify_slice(&bytes)
+                .is_ok()
+        })
+    {
+        return Err(ServerError::Unauthorized);
+    }
+    let device = format!("mobile:{id}");
+    state.policy()?.device(&device).require(Operation::Read)?;
+    Ok(Some(device))
+}
+
+fn verify_cookie_token(state: &AppState, headers: &HeaderMap, target_name: &str) -> bool {
+    if target_name == MOBILE_COOKIE_NAME {
+        return matches!(mobile_device(state, headers), Ok(Some(_)));
+    }
+    let Some((expiry, proof)) =
+        cookie_value(headers, target_name).and_then(|value| value.split_once('.'))
     else {
         return false;
     };
@@ -321,10 +360,14 @@ pub(super) struct CreatePairRequest {
 /// Issues a single-use 5-minute QR pairing ticket and discovers reachable LAN /
 /// Tailscale HTTP origins so mobile phones can scan & sign in without typing tokens.
 pub(super) async fn create_mobile_pair(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     headers: HeaderMap,
     body: Option<Json<CreatePairRequest>>,
 ) -> Response {
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID || state.device.is_some() {
+        return ServerError::Forbidden.into_response();
+    }
+    let device_id = format!("mob_{}", Uuid::new_v4().simple());
     let label = body
         .and_then(|Json(b)| b.label)
         .filter(|s| !s.trim().is_empty())
@@ -350,6 +393,7 @@ pub(super) async fn create_mobile_pair(
             ticket.clone(),
             MobilePairTicket {
                 expires_at,
+                device_id: device_id.clone(),
                 label: label.clone(),
             },
         );
@@ -379,6 +423,7 @@ pub(super) async fn create_mobile_pair(
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "ticket": ticket,
+            "device_id": format!("mobile:{device_id}"),
             "label": label,
             "expires_in": PAIR_TICKET_SECONDS,
             "expires_at": expires_at,
@@ -426,7 +471,18 @@ pub(super) async fn redeem_mobile_pair(
 
     let session_exp = now_ts + SESSION_SECONDS;
     let expiry_str = session_exp.to_string();
-    let proof = hex::encode(session_mac(&state, &expiry_str).finalize().into_bytes());
+    let device_id = ticket_meta.device_id;
+    if let Err(error) = state.policy().and_then(|p| {
+        p.device(&format!("mobile:{device_id}"))
+            .require(Operation::Read)
+    }) {
+        return error.into_response();
+    }
+    let proof = hex::encode(
+        session_mac(&state, &format!("mobile:{expiry_str}:{device_id}"))
+            .finalize()
+            .into_bytes(),
+    );
 
     let ua = headers
         .get(header::USER_AGENT)
@@ -440,7 +496,7 @@ pub(super) async fn redeem_mobile_pair(
         let mut sessions = state.paired_mobile_sessions.lock().await;
         sessions.retain(|s| s.expires_at > now_ts);
         sessions.push(PairedMobileSession {
-            id: format!("mob_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            id: device_id.clone(),
             label: ticket_meta.label,
             user_agent: ua,
             paired_at: Utc::now().to_rfc3339(),
@@ -455,7 +511,11 @@ pub(super) async fn redeem_mobile_pair(
         .unwrap_or("/?mobile=1");
 
     let is_https = request_is_https(&headers);
-    let cookie = build_mobile_cookie(&format!("{expiry_str}.{proof}"), SESSION_SECONDS, is_https);
+    let cookie = build_mobile_cookie(
+        &format!("{expiry_str}.{device_id}.{proof}"),
+        SESSION_SECONDS,
+        is_https,
+    );
     let mut resp = Redirect::to(target).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
     resp.headers_mut()
@@ -467,15 +527,29 @@ pub(super) async fn redeem_mobile_pair(
 /// Reports HTTP listener reachability, LAN/Tailscale endpoints, Magpie `/mcp` URL,
 /// and active paired mobile devices.
 pub(super) async fn network_status(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ServerError> {
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID {
+        return Err(ServerError::Forbidden);
+    }
     let now_ts = Utc::now().timestamp();
     let paired = {
         let mut guard = state.paired_mobile_sessions.lock().await;
         guard.retain(|s| s.expires_at > now_ts);
         guard.clone()
     };
+    let policy = state.policy()?;
+    let paired: Vec<_> = paired
+        .into_iter()
+        .map(|device| {
+            let key = format!("mobile:{}", device.id);
+            let mut view = json!(device);
+            policy.device(&key).annotate(&mut view);
+            view["device_id"] = json!(key);
+            view
+        })
+        .collect();
     let port = extract_bind_port(&state.bind);
     let lan_hosts = discover_reachable_hosts(&state.bind, &headers);
     let workbench_urls: Vec<String> = lan_hosts
@@ -488,7 +562,7 @@ pub(super) async fn network_status(
     let web_bundle_hosted =
         web_enabled && (resolve_runtime_web_dir(&state).is_some() || cfg!(feature = "web-chat"));
 
-    (
+    Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "mode": state.mode,
@@ -505,7 +579,7 @@ pub(super) async fn network_status(
             "relay_public_url": relay_base.map(|b| format!("{b}/?mobile=1")),
             "paired_sessions": paired
         })),
-    )
+    ))
 }
 
 fn extract_bind_port(bind: &str) -> u16 {

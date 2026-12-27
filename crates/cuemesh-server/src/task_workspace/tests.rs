@@ -130,6 +130,7 @@ agents:
             thread_id: None,
             worker_id: None,
             execution_dir: Some(self.repo.to_string_lossy().into_owned()),
+            deployment_admission: None,
             prompt: "check this repository".into(),
             options_json: None,
             context: Some(json!({"task_class": class})),
@@ -161,6 +162,53 @@ agents:
 
 fn assert_clean(repo: &Path) {
     assert_eq!(git(repo, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn account_isolation_preserves_real_task_worktrees_inside_the_workspace() {
+    let f = Fixture::open().await;
+    let state = f
+        .state
+        .clone()
+        .with_isolation_root(f._dir.path().join("isolated"))
+        .unwrap();
+    let home = state.runtime_home().unwrap().unwrap();
+    git(
+        &home.workspace,
+        &[
+            "clone",
+            "--local",
+            "--no-hardlinks",
+            "-q",
+            f.repo.to_str().unwrap(),
+            "project",
+        ],
+    );
+    let checkout = home.workspace.join("project");
+    let mut task = f.task("run_account_worktree", "repository_write");
+    task.execution_dir = Some(checkout.to_str().unwrap().to_owned());
+    task.session_id = None;
+    state.store.upsert_task(&task).await.unwrap();
+    let tree = task_workspace::prepare(&state, &task, &f.entrypoint())
+        .await
+        .unwrap()
+        .expect("isolated task worktree");
+    assert!(tree.canonicalize().unwrap().starts_with(&home.workspace));
+    assert!(home.git_checkout(&tree).unwrap());
+    let retry = task_workspace::prepare(&state, &task, &f.entrypoint())
+        .await
+        .unwrap();
+    assert_eq!(retry.as_ref(), Some(&tree));
+    assert!(crate::worktree_reclaim::same_path(
+        &tree,
+        Path::new(crate::worktree_reclaim::git_path(&tree).unwrap())
+    ));
+    assert_eq!(
+        git(&checkout, &["rev-parse", "HEAD"]),
+        git(&tree, &["rev-parse", "HEAD"])
+    );
+    assert_clean(&checkout);
+    assert_clean(&f.repo);
 }
 
 #[tokio::test]
@@ -1248,7 +1296,8 @@ async fn bound_worktree_cwd_prevents_checkout_fallback_when_settings_missing() {
     let resolved = f
         .state
         .task_cwd(Some(&task), bound_cwd.as_deref(), &entry)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(resolved.as_deref(), Some(fake_str.as_str()));
     assert_ne!(resolved.as_deref(), Some(f.repo.to_string_lossy().as_ref()));
 

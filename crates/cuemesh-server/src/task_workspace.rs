@@ -11,7 +11,7 @@ mod tests;
 use crate::accounts;
 use crate::artifacts::store::ArtifactStore;
 use crate::artifacts::types::{ArtifactFileInput, PublishArtifactRequest};
-use crate::{now, runtime_discovery, AppState, MessageRecord, ServerError, TaskRecord};
+use crate::{now, AppState, MessageRecord, ServerError, TaskRecord};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 #[cfg(windows)]
@@ -94,6 +94,8 @@ fn git(command: &mut Command) -> std::io::Result<String> {
 
 fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<String> {
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    command.args(["-c", "core.longpaths=true"]);
     command.current_dir(dir);
     command.args(args);
     #[cfg(windows)]
@@ -137,6 +139,9 @@ fn sanitize(value: &str) -> String {
 }
 
 pub(super) fn worktree_root(state: &AppState) -> PathBuf {
+    if let Some(isolation) = &state.isolation {
+        return isolation.worktree_root(&state.scope.account_id);
+    }
     // Isolated accounts own their personal directory, while default-scope
     // fixtures can pin a dedicated root without sharing it across accounts.
     let root = state.scope.personal_dir_override.as_ref().map(|dir| {
@@ -156,6 +161,13 @@ pub(super) fn worktree_root(state: &AppState) -> PathBuf {
 }
 
 pub(super) fn worktree_path(state: &AppState, task: &TaskRecord, checkout: &Path) -> PathBuf {
+    // Git for Windows also bounds the administrative GIT_DIR used to
+    // initialize linked worktrees. Keep the entire unique run ID while
+    // omitting duplicate labels under an already node-specific root.
+    #[cfg(windows)]
+    if task.kind == crate::execution_nodes::TASK_KIND {
+        return worktree_root(state).join(sanitize(&task.id));
+    }
     let slug = format!(
         "{}-{}-{}",
         sanitize(&task.agent_id),
@@ -169,9 +181,7 @@ pub(super) fn worktree_path(state: &AppState, task: &TaskRecord, checkout: &Path
 /// worktree after local discovery settles. Explicit coding runs also check
 /// native adapters that consume the claimed task's execution directory.
 async fn runtime_capable(state: &AppState, entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
-    if let Some(discovery) = state.local_discovery.as_ref() {
-        let _ = runtime_discovery::LocalDiscovery::snapshot(discovery, false).await;
-    }
+    let _ = crate::local_runtime_discovery(state, false).await;
     crate::session_runtime::managed_stdio(entrypoint)
 }
 
@@ -379,28 +389,46 @@ pub(super) async fn prepare(
         return Ok(None);
     }
     let entry_cwd = crate::entrypoint_cwd(entrypoint);
-    let checkout = task
-        .execution_dir
-        .as_deref()
-        .map(Path::new)
-        .filter(|dir| {
-            if !coding {
-                return is_git_repo(dir);
+    let checkout = if let Some(home) = state.runtime_home()? {
+        let cwd = task.execution_dir.as_deref().ok_or_else(|| {
+            ServerError::InvalidRequest("missing isolated execution directory".into())
+        })?;
+        let path = Path::new(cwd);
+        if home.git_checkout(path)?
+            && if coding {
+                crate::automation_mcp::coding_thread::matches_project(task, path)
+                    && is_checkout_root(path)
+            } else {
+                is_git_repo(path)
             }
-            // A missing project, retargeted link or nested folder must never
-            // fall back to the manifest checkout or expose a broader Git root.
-            crate::automation_mcp::coding_thread::matches_project(task, dir)
-                && is_checkout_root(dir)
-        })
-        .or_else(|| {
-            if coding {
-                return None;
-            }
-            entry_cwd
-                .as_deref()
-                .map(Path::new)
-                .filter(|cwd| is_git_repo(cwd))
-        });
+        {
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        task.execution_dir
+            .as_deref()
+            .map(Path::new)
+            .filter(|dir| {
+                if !coding {
+                    return is_git_repo(dir);
+                }
+                // A missing project, retargeted link or nested folder must never
+                // fall back to the manifest checkout or expose a broader Git root.
+                crate::automation_mcp::coding_thread::matches_project(task, dir)
+                    && is_checkout_root(dir)
+            })
+            .or_else(|| {
+                if coding {
+                    return None;
+                }
+                entry_cwd
+                    .as_deref()
+                    .map(Path::new)
+                    .filter(|cwd| is_git_repo(cwd))
+            })
+    };
     let Some(checkout) = checkout else {
         let Some(class) = explicit else {
             let mut details = Map::new();
@@ -464,6 +492,13 @@ pub(super) async fn prepare_node(
     task: &TaskRecord,
     checkout: &Path,
 ) -> Result<PathBuf, ServerError> {
+    if let Some(home) = state.runtime_home()? {
+        if !home.git_checkout(checkout)? {
+            return Err(ServerError::AccessDenied(
+                "Node repository is outside the account Git workspace".into(),
+            ));
+        }
+    }
     // Git searches parent directories. A missing repository at the bound
     // path must not create a worktree from an unrelated enclosing checkout.
     let exact = git_in(checkout, &["rev-parse", "--show-toplevel"])
@@ -490,6 +525,9 @@ async fn prepare_worktree(
     mut details: Map<String, Value>,
 ) -> Result<Option<PathBuf>, ServerError> {
     let target = worktree_path(state, task, checkout);
+    if let Some(home) = state.runtime_home()? {
+        home.prepare_worktree(&target)?;
+    }
     let Some(base) = base_commit(checkout) else {
         return handle_unavailable(
             state,
@@ -553,16 +591,29 @@ async fn prepare_worktree(
         .await;
     }
     let branch = format!("task/{}", sanitize(&task.id));
+    let git_target = crate::worktree_reclaim::git_path(&target)
+        .ok_or_else(|| ServerError::InvalidRequest("unsupported Git worktree path".into()))?;
+    if state.isolation.is_some()
+        && Path::new(git_target)
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .as_deref()
+            != target.parent()
+    {
+        return Err(ServerError::AccessDenied(
+            "Git worktree parent changed".into(),
+        ));
+    }
     let result = git_in(
         checkout,
-        &["worktree", "add", "-b", &branch, target_str.as_ref(), &base],
+        &["worktree", "add", "-b", &branch, git_target, &base],
     );
     match result {
         Ok(_) => {
             details.insert("base_commit".into(), json!(base));
             details.insert("path".into(), json!(target_str.as_ref()));
             if let Err(error) = record_mode(state, task, MODE_WORKTREE, None, details).await {
-                let _ = git_in(checkout, &["worktree", "remove", target_str.as_ref()]);
+                let _ = git_in(checkout, &["worktree", "remove", git_target]);
                 let _ = git_in(checkout, &["branch", "-D", &branch]);
                 return Err(error.into());
             }
@@ -570,7 +621,7 @@ async fn prepare_worktree(
                 crate::worktree_reclaim::record_ownership(state, &task.id, checkout, &target, None)
                     .await
             {
-                let _ = git_in(checkout, &["worktree", "remove", target_str.as_ref()]);
+                let _ = git_in(checkout, &["worktree", "remove", git_target]);
                 let _ = git_in(checkout, &["branch", "-D", &branch]);
                 return Err(error);
             }
@@ -609,12 +660,16 @@ pub(super) async fn publish_delivery(
         .get("checkout")
         .and_then(Value::as_str)
         .map(Path::new)
-        .filter(|dir| is_git_repo(dir))
     else {
         return;
     };
     let worktree = PathBuf::from(&cwd);
-    if !is_git_worktree(checkout, &worktree) {
+    if state
+        .check_session_paths(checkout.to_str(), worktree.to_str())
+        .is_err()
+        || !is_git_repo(checkout)
+        || !is_git_worktree(checkout, &worktree)
+    {
         return;
     }
     let Some(pinned_base) = record.get("base_commit").and_then(Value::as_str) else {

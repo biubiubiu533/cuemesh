@@ -18,6 +18,7 @@ mod context_recall;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod deployment;
 mod evolution_engine;
 pub mod execution_nodes;
 mod external_import;
@@ -34,6 +35,7 @@ mod identity;
 mod images;
 mod inbox;
 mod integrations;
+mod isolation;
 mod issues;
 mod leader_recall;
 mod library;
@@ -54,6 +56,7 @@ mod plugin_capability;
 mod plugins;
 mod rate_limit_hold;
 pub mod relay;
+mod resource_access;
 mod run_approvals;
 mod run_control;
 mod run_options;
@@ -61,6 +64,7 @@ mod runtime_discovery;
 mod runtime_fallback;
 #[cfg(test)]
 mod runtime_fallback_tests;
+mod runtime_mcp;
 mod runtime_options;
 mod runtime_policy;
 mod runtime_registry;
@@ -117,6 +121,7 @@ use cuemesh_manifest::{AgentManifest, AgentType, Capability, ManifestRecord};
 use cuemesh_persist::{now, PersistError, Store};
 use futures_util::{Sink, SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
+use resource_access::Operation;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -145,6 +150,10 @@ pub struct AppState {
     pub token: Option<String>,
     started_at: String,
     owner_pid: Option<u32>,
+    isolation: Option<isolation::Isolation>,
+    resource_policy: resource_access::Source,
+    device: Option<String>,
+    deployment: Option<Arc<deployment::Contract>>,
     /// Where requests served with this state entered the service.
     ingress: Ingress,
     /// Process master key. Per-account artifact capability keys are derived
@@ -164,7 +173,7 @@ pub struct AppState {
     pub(crate) web_enabled_override: Option<bool>,
     registry_client: reqwest::Client,
     gateway: gateway::Gateway,
-    local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
+    local_discovery: Option<runtime_discovery::Discovery>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
@@ -232,6 +241,7 @@ fn wecom_connection_key(account_id: &str, channel_id: &str) -> String {
 }
 
 struct AcpProcess {
+    mcp_lease: Option<runtime_mcp::Lease>,
     child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
@@ -370,7 +380,7 @@ impl AppState {
             .agents
             .extend(runtime_discovery::LocalDiscovery::agents(&workspace));
         self.directory = Arc::new(Directory::new(set));
-        self.local_discovery = Some(runtime_discovery::LocalDiscovery::new(workspace));
+        self.local_discovery = Some(runtime_discovery::Discovery::new(workspace, &self));
         self
     }
 
@@ -382,16 +392,24 @@ impl AppState {
         task: Option<&TaskRecord>,
         bound_worktree_cwd: Option<&str>,
         entrypoint: &cuemesh_manifest::Entrypoint,
-    ) -> Option<String> {
-        if let Some(cwd) = bound_worktree_cwd.filter(|cwd| !cwd.is_empty()) {
-            return Some(cwd.to_owned());
-        }
+    ) -> Result<Option<String>, ServerError> {
+        let mut cwd = bound_worktree_cwd
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned);
         if let Some(task) = task {
-            if let Some(cwd) = task_workspace::load_cwd(self, task).await {
-                return Some(cwd);
+            if cwd.is_none() {
+                cwd = task_workspace::load_cwd(self, task).await;
+            }
+            if cwd.is_none() && self.isolation.is_some() {
+                cwd = task.execution_dir.clone();
             }
         }
-        entrypoint_cwd(entrypoint)
+        if let Some(home) = self.runtime_home()? {
+            return Ok(Some(
+                home.resolve("execution_dir", cwd.as_deref().unwrap_or("."))?,
+            ));
+        }
+        Ok(cwd.or_else(|| entrypoint_cwd(entrypoint)))
     }
 
     pub fn with_backup_directory(mut self, directory: std::path::PathBuf) -> Self {
@@ -545,6 +563,16 @@ impl AppState {
             token,
             started_at: now(),
             owner_pid: None,
+            device: None,
+            deployment: None,
+            resource_policy: resource_access::Source::new(
+                std::env::var_os("CUEMESH_RESOURCE_POLICY").map(Into::into),
+            )
+            .map_err(|e| AdapterError::Failed(e.to_string()))?,
+            isolation: std::env::var_os("CUEMESH_ISOLATION_ROOT")
+                .map(|base| isolation::Isolation::new(base.into()))
+                .transpose()
+                .map_err(|e| AdapterError::Failed(e.to_string()))?,
             ingress: Ingress::Listener,
             web_session_key,
             subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
@@ -700,6 +728,7 @@ pub fn router(state: AppState) -> Router {
                 .merge(multica_feed::routes())
                 .merge(sync::owner_routes())
                 .merge(relay::owner_routes())
+                .route("/api/v1/resource-access", get(resource_access::get))
                 .merge(external_sessions::routes())
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
@@ -1305,11 +1334,30 @@ where
 }
 
 async fn authenticate(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     headers: HeaderMap,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    // Device credentials are only valid on the separate work router.
+    // Never promote one (including a revoked one) to a loopback owner.
+    if [
+        header::AUTHORIZATION.as_str(),
+        "x-cuemesh-token",
+        "x-api-key",
+    ]
+    .into_iter()
+    .any(|key| {
+        headers.get_all(key).iter().any(|h| {
+            h.to_str().is_ok_and(|v| {
+                v.strip_prefix("Bearer ")
+                    .unwrap_or(v)
+                    .starts_with("cm_device_")
+            })
+        })
+    }) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     // Never promote an app key to the implicit loopback owner.
     if headers
         .get("authorization")
@@ -1335,6 +1383,10 @@ async fn authenticate(
         return next.run(request).await;
     }
 
+    match web_chat::mobile_device(&state, &headers) {
+        Ok(device) => state.device = device,
+        Err(error) => return error.into_response(),
+    }
     match identity::scope_request(&state, &mut request).await {
         Ok(true) => return next.run(request).await,
         Err(error) => return error.into_response(),
@@ -1482,6 +1534,8 @@ pub enum ServerError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    #[error("resource access denied: {0}")]
+    AccessDenied(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("The selected DCC process changed. Please choose it again.")]
@@ -1522,7 +1576,7 @@ impl IntoResponse for ServerError {
             }
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::AccessDenied(_) => StatusCode::FORBIDDEN,
             Self::Persist(PersistError::StaleRevision) => StatusCode::PRECONDITION_FAILED,
             Self::Adapter(AdapterError::NotImplemented(_))
             | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
@@ -1715,10 +1769,20 @@ async fn local_runtime_discovery(
     state: &AppState,
     force_refresh: bool,
 ) -> Option<runtime_discovery::LocalDiscovery> {
-    let mut discovery =
-        runtime_discovery::LocalDiscovery::snapshot(state.local_discovery.as_ref()?, force_refresh)
-            .await;
-    discovery.apply_account(&state.scope).await;
+    let mut discovery = state
+        .local_discovery
+        .as_ref()?
+        .snapshot(state, force_refresh)
+        .await?;
+    if state
+        .policy()
+        .ok()?
+        .runtime("openmausbot")
+        .require(Operation::Read)
+        .is_ok()
+    {
+        discovery.apply_account(&state.scope).await;
+    }
     Some(discovery)
 }
 
@@ -1822,11 +1886,13 @@ async fn list_runtimes(
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
     let effective_limits = scheduler::effective_limits(&state).await;
+    let policy = state.policy()?;
     let runtimes = directory
         .team()
         .agents
         .iter()
         .map(|agent| {
+            let access = policy.agent(agent).restrict(policy.node("local"));
             let entrypoints = agent
                 .entrypoints
                 .iter()
@@ -1901,7 +1967,7 @@ async fn list_runtimes(
                             "transport": transport,
                             "protocol": runtime_protocol,
                             "configured": configured,
-                            "available": availability.available,
+                            "available": availability.available && access.access_mode != resource_access::Mode::Disabled,
                             "controls": controls,
                             "max_concurrent_runs": max_concurrent_runs,
                         }),
@@ -1910,6 +1976,8 @@ async fn list_runtimes(
                 .collect::<serde_json::Map<_, _>>();
             json!({
                 "agent_id": agent.id,
+                "access_mode": access.access_mode,
+                "access_source": access.access_source,
                 "type": agent.agent_type,
                 "name": agent.name,
                 "provider": agent.provider,
@@ -1988,6 +2056,18 @@ async fn list_agents(
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let mut result =
         json!({ "agents": agents, "templates": custom_agents::templates(&state.directory) });
+    let policy = state.policy()?;
+    if let Some(items) = result["agents"].as_array_mut() {
+        for item in items {
+            if let Ok(agent) = directory.agent(item["id"].as_str().unwrap_or("")) {
+                let decision = policy.agent(agent).restrict(policy.node("local"));
+                if decision.access_mode == resource_access::Mode::Disabled {
+                    item["available"] = json!(false);
+                }
+                decision.annotate(item);
+            }
+        }
+    }
     if default.is_some() || discovery.is_some() {
         result["default_agent_id"] = json!(default);
         result["recommendation_pending"] = json!(recommendation_pending);
@@ -2001,19 +2081,26 @@ async fn runtime_default(
     state: &AppState,
     discovery: Option<&runtime_discovery::LocalDiscovery>,
 ) -> Result<(Option<String>, bool), ServerError> {
+    let policy = state.policy()?;
+    let local = policy.node("local");
+    if local.access_mode == resource_access::Mode::Disabled {
+        return Ok((None, false));
+    }
     if let Some(id) = settings::preferred_agent_id(state).await? {
-        if custom_agents::for_agent(state, &id)
-            .await?
-            .agent(&id)
-            .is_ok()
-        {
-            return Ok((Some(id), false));
+        if let Ok(agent) = custom_agents::for_agent(state, &id).await?.agent(&id) {
+            if policy.agent(agent).access_mode != resource_access::Mode::Disabled {
+                return Ok((Some(id), false));
+            }
         }
     }
     use runtime_discovery::Recommendation;
     Ok(
         match discovery.map(runtime_discovery::LocalDiscovery::recommendation) {
-            Some(Recommendation::Ready(id)) => (Some(id.to_owned()), false),
+            Some(Recommendation::Ready(id))
+                if policy.runtime(id).access_mode != resource_access::Mode::Disabled =>
+            {
+                (Some(id.to_owned()), false)
+            }
             Some(Recommendation::Pending) => (None, true),
             _ => (None, false),
         },
@@ -2021,7 +2108,7 @@ async fn runtime_default(
 }
 
 async fn list_agent_manifests(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2031,11 +2118,12 @@ async fn list_agent_manifests(
 }
 
 async fn list_skills(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let prompt_guidance = subagents::prompt_guidance_ids(&directory, &id)?;
     let declared = directory.skills(&id)?;
     let skills = state
@@ -2050,11 +2138,12 @@ async fn list_skills(
 }
 
 async fn get_skill(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, skill_id)): Path<(String, String)>,
 ) -> Result<Json<cuemesh_core::SkillView>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     if agent.agent_type == AgentType::Monica {
         let skills = state
             .adapter_for(agent.agent_type)
@@ -2081,12 +2170,13 @@ struct InvokeSkillRequest {
 }
 
 async fn invoke_skill(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, skill_id)): Path<(String, String)>,
     Json(request): Json<InvokeSkillRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Change)?;
     if agent.agent_type == AgentType::Monica {
         let skills = state
             .adapter_for(agent.agent_type)
@@ -2121,6 +2211,7 @@ async fn list_mcp_servers(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let mut declared = directory.mcp_servers(&id)?;
     if let Some(items) = declared.items.as_mut() {
         let overrides = state.store.plugin_overrides(&id).await?;
@@ -2134,7 +2225,22 @@ async fn list_mcp_servers(
         .adapter_for(agent.agent_type)
         .list_mcp_servers(agent, declared)
         .await?;
-    Ok(Json(json!({ "agent_id": id, "servers": servers })))
+    let policy = state.policy()?;
+    let mut response = json!({ "agent_id": id, "servers": servers });
+    if let Some(servers) = response["servers"]["items"].as_array_mut() {
+        for item in servers {
+            let id = item["id"].as_str().unwrap_or("");
+            let decision = policy
+                .mcp(id)
+                .restrict(policy.provider_for(agent))
+                .binding(id, item["enabled"].as_bool().unwrap_or(true));
+            if decision.access_mode == resource_access::Mode::Disabled {
+                item["enabled"] = json!(false);
+            }
+            decision.annotate(item);
+        }
+    }
+    Ok(Json(response))
 }
 
 async fn list_mcp_tools(
@@ -2143,26 +2249,9 @@ async fn list_mcp_tools(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
-    if agent.agent_type == AgentType::Monica {
-        let servers = state
-            .adapter_for(agent.agent_type)
-            .list_mcp_servers(agent, directory.mcp_servers(&id)?)
-            .await?;
-        if !servers
-            .items
-            .unwrap_or_default()
-            .iter()
-            .any(|server| server.id == server_id)
-        {
-            return Err(DirectoryError::McpServerNotFound {
-                agent_id: id,
-                server_id,
-            }
-            .into());
-        }
-    } else {
-        let _ = directory.mcp_server(&id, &server_id)?;
-    }
+    state
+        .require_mcp_binding(&directory, agent, &server_id, None)
+        .await?;
     let tools = state
         .adapter_for(agent.agent_type)
         .list_tools(agent, &server_id)
@@ -2187,26 +2276,9 @@ async fn call_mcp_tool(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
-    if agent.agent_type == AgentType::Monica {
-        let servers = state
-            .adapter_for(agent.agent_type)
-            .list_mcp_servers(agent, directory.mcp_servers(&id)?)
-            .await?;
-        if !servers
-            .items
-            .unwrap_or_default()
-            .iter()
-            .any(|server| server.id == server_id)
-        {
-            return Err(DirectoryError::McpServerNotFound {
-                agent_id: id,
-                server_id,
-            }
-            .into());
-        }
-    } else {
-        let _ = directory.mcp_server(&id, &server_id)?;
-    }
+    state
+        .require_mcp_binding(&directory, agent, &server_id, Some(&tool))
+        .await?;
     if let Some(session_id) = &request.session_id {
         ensure_session(&state, session_id).await?;
     }
@@ -2225,12 +2297,45 @@ async fn call_mcp_tool(
         updated_at: timestamp,
         finished_at: None,
     };
+    let dcc = if agent.agent_type == AgentType::DccMcp {
+        Some(state.dcc_mcp_adapter.tool_target(agent, &tool).await?)
+    } else {
+        None
+    };
+    let contract = deployment::admit_mcp(
+        &state,
+        &run,
+        agent,
+        &server_id,
+        dcc.as_ref().map(|target| target.instance_id.as_str()),
+    )
+    .await?;
     state.store.upsert_run(&run).await?;
-
-    let adapter_result = state
-        .adapter_for(agent.agent_type)
-        .call_tool(agent, &server_id, &tool, request.arguments)
-        .await;
+    let adapter_result: Result<_, ServerError> = async {
+        let operation = state.policy()?.operation(&server_id, &tool);
+        contract.require_mcp(&server_id, operation)?;
+        state.require_provider(agent, operation)?;
+        state.require_mcp(&server_id, Some(&tool))?;
+        let selected = if let Some(target) = &dcc {
+            state.require_dcc(Some(&target.instance_id), operation)?;
+            &target.slug
+        } else {
+            &tool
+        };
+        state
+            .adapter_for(agent.agent_type)
+            .call_admitted_tool(
+                agent,
+                &server_id,
+                selected,
+                request.arguments,
+                &contract,
+                operation,
+            )
+            .await
+            .map_err(ServerError::from)
+    }
+    .await;
     match adapter_result {
         Ok(mut result) => {
             let failed = mcp_result_failed(&result.result);
@@ -2282,11 +2387,12 @@ async fn call_mcp_tool(
 }
 
 async fn list_tools(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let tools = state
         .adapter_for(agent.agent_type)
         .list_tools(agent, "all")
@@ -2302,7 +2408,7 @@ struct ToolSearchQuery {
 /// Targeted tool discovery. Lets a client find a callable tool beyond the
 /// Gateway default result window without knowing its exact name.
 async fn search_tools(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Query(params): Query<ToolSearchQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -2314,6 +2420,7 @@ async fn search_tools(
     }
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let tools = state
         .adapter_for(agent.agent_type)
         .search_tools(agent, query)
@@ -2478,6 +2585,10 @@ async fn create_session(
     accounts::ScopedState(state): accounts::ScopedState,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    state.check_session_paths(
+        request.project_dir.as_deref(),
+        request.worktree_path.as_deref(),
+    )?;
     let session = open_session_for_agent(&state, &request.agent_id).await?;
     let has_meta = request
         .title
@@ -2589,6 +2700,10 @@ pub(crate) async fn apply_session_meta_patch(
     session: &SessionRecord,
     request: UpdateSessionRequest,
 ) -> Result<Value, ServerError> {
+    state.check_session_paths(
+        request.project_dir.as_deref(),
+        request.worktree_path.as_deref(),
+    )?;
     let (revision, current_map) = load_session_threads_meta(state).await?;
     let mut entry = current_map
         .get(&session.id)
@@ -2986,6 +3101,7 @@ async fn prompt_acp_session(
                 .as_str()
                 .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
             let pid = dcc_context::requested_pid(context.pointer("/attrs/pid"))?;
+            state.require_dcc(Some(id), Operation::Read)?;
             let receipt = state
                 .dcc_mcp_adapter
                 .inspect_instance_for_pid(app, id, pid)
@@ -3010,6 +3126,17 @@ async fn prompt_acp_session(
     let agent_id = &task.agent_id;
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
+    if let Some(contract) = &state.deployment {
+        contract.require_runtime(agent_id)?;
+        state.require_runtime(
+            agent,
+            if contract.read_only() {
+                Operation::Read
+            } else {
+                Operation::Change
+            },
+        )?;
+    }
     let agent_backend =
         external_sessions::detect_agent_backend(agent).unwrap_or_else(|| "acp".to_string());
     let (resolved_external_resume, resolved_binding_gen) =
@@ -3258,8 +3385,8 @@ async fn prompt_acp_session(
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         let mut instructions = settings::instructions(state, agent).await?;
-        let overrides = state.store.plugin_overrides(agent_id).await?;
-        let projection = plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?;
+        let mounts = runtime_mcp::mounts(state, &directory, agent).await?;
+        let projection = &mounts.projection;
         let mut codex_mcp_args = projection.codex_config_args()?;
         let _automation = automation_mcp::Connection::open(state, task, entrypoint).await?;
         if let Some(conn) = &_automation {
@@ -3269,7 +3396,9 @@ async fn prompt_acp_session(
                 automation_mcp::allows_external_sessions(state),
             ));
         }
+        let launch = state.runtime_launch()?;
         let output = codex_app_server::prompt(
+            &launch,
             selection.as_ref(),
             agent_default_model.as_deref(),
             projection.env.launch(entrypoint),
@@ -3398,6 +3527,7 @@ async fn list_runs(
         .map(prompt_run)
         .collect::<Vec<_>>();
     runs.extend(state.store.list_runs().await?.iter().map(|run| json!(run)));
+    deployment::expose_list(&state, &mut runs).await?;
     Ok(Json(json!({ "runs": runs })))
 }
 
@@ -3424,6 +3554,7 @@ async fn get_run(
                 json!(run_output(&state, &task).await?)
             };
         }
+        deployment::expose(&state, &mut run).await?;
         return Ok(Json(run));
     }
     let run = state
@@ -3431,7 +3562,9 @@ async fn get_run(
         .get_run(&id)
         .await?
         .ok_or_else(|| ServerError::NotFound(id))?;
-    Ok(Json(json!(run)))
+    let mut run = json!(run);
+    deployment::expose(&state, &mut run).await?;
+    Ok(Json(run))
 }
 
 /// ADR 0006: a run's parent link and its direct children with their status.
@@ -3612,6 +3745,34 @@ async fn acp_request_inner(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;
     let agent = directory.agent(id)?;
+    if scope.is_none() {
+        if request
+            .params
+            .pointer("/_meta/cuemesh~1deployment_contract")
+            .is_some()
+        {
+            return Err(ServerError::AccessDenied(
+                "deployment contract metadata is server-owned".into(),
+            ));
+        }
+        let op = match request.method.as_str() {
+            "initialize" | "session/list" | "model/list" | "config/read" | "session/close" => {
+                Operation::Read
+            }
+            _ => Operation::Change,
+        };
+        state.require_runtime(agent, op)?;
+        if (state.resource_policy.configured() || state.isolation.is_some())
+            && request
+                .params
+                .get("mcpServers")
+                .is_some_and(|s| !s.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(ServerError::AccessDenied(
+                "raw ACP cannot add unmanaged MCP servers".into(),
+            ));
+        }
+    }
     if agent.agent_type == cuemesh_manifest::AgentType::ModelApi {
         return Err(ServerError::InvalidRequest(
             "model-api agents do not support raw ACP requests; use sessions and messages APIs instead"
@@ -3622,6 +3783,15 @@ async fn acp_request_inner(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".to_string()))?;
+    let validated_cwd = match (state.runtime_home()?, request.params.get("cwd")) {
+        (Some(home), Some(Value::String(cwd))) => Some(home.resolve("cwd", cwd)?),
+        (Some(_), Some(value)) if !value.is_null() => {
+            return Err(ServerError::InvalidRequest(
+                "cwd must be a directory path".into(),
+            ));
+        }
+        _ => None,
+    };
     if let Some(variable) = missing_endpoint_variable(entrypoint) {
         return Err(ServerError::InvalidRequest(format!(
             "ACP endpoint environment variable is not set: {variable}"
@@ -3651,12 +3821,13 @@ async fn acp_request_inner(
         } else {
             None
         };
-        let projection = if !is_studio && request.method == "session/prompt" {
-            let overrides = state.store.plugin_overrides(id).await?;
-            plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?
+        let mounts = if !is_studio && request.method == "session/prompt" {
+            Some(runtime_mcp::mounts(state, &directory, agent).await?)
         } else {
-            plugins::Projection::default()
+            None
         };
+        let empty = plugins::Projection::default();
+        let projection = mounts.as_ref().map_or(&empty, |m| &m.projection);
         let (mcp_config, strict_mcp) = if is_studio {
             instructions = Some(studio::instructions(instructions.as_deref(), context));
             (
@@ -3683,8 +3854,10 @@ async fn acp_request_inner(
             )
             .await?;
             let base = projection.claude_config().or_else(|| {
-                runtime_discovery::is_automatic(entrypoint)
-                    .then(|| r#"{"mcpServers":{}}"#.to_owned())
+                (runtime_discovery::is_automatic(entrypoint)
+                    || state.isolation.is_some()
+                    || state.resource_policy.configured())
+                .then(|| r#"{"mcpServers":{}}"#.to_owned())
             });
             if let Some(conn) = &_automation {
                 instructions = Some(automation_mcp::append_instructions(
@@ -3719,6 +3892,18 @@ async fn acp_request_inner(
         "params": request.params
     });
     let mut rpc = rpc;
+    if let Some(contract) = &state.deployment {
+        if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
+            let meta = params.entry("_meta").or_insert_with(|| json!({}));
+            let map = meta
+                .as_object_mut()
+                .ok_or_else(|| ServerError::InvalidRequest("invalid ACP metadata".into()))?;
+            map.insert(
+                "cuemesh/deployment_contract".into(),
+                json!(contract.as_ref()),
+            );
+        }
+    }
     inject_agent_instructions(&mut rpc, instructions.as_deref());
     let bound_task = match scope {
         Some(session) => state.runtime_sessions.bound_task(session).await,
@@ -3728,6 +3913,9 @@ async fn acp_request_inner(
         Some(session) => state.runtime_sessions.bound_worktree_cwd(session).await,
         None => None,
     };
+    if let Some(cwd) = validated_cwd {
+        rpc["params"]["cwd"] = json!(cwd);
+    }
     if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
         let cwd = state
             .task_cwd(
@@ -3735,10 +3923,13 @@ async fn acp_request_inner(
                 bound_cwd.as_deref(),
                 entrypoint,
             )
-            .await;
+            .await?;
         if let Some(cwd) = cwd {
             rpc["params"]["cwd"] = json!(cwd);
         }
+    }
+    if let (Some(home), Some(cwd)) = (state.runtime_home()?, rpc["params"]["cwd"].as_str()) {
+        rpc["params"]["cwd"] = json!(home.runtime_cwd(cwd)?);
     }
     let is_prompt = request.method == "session/prompt";
     let remote_timeout_ms = request.timeout_ms.or_else(|| {
@@ -3767,10 +3958,13 @@ async fn acp_request_inner(
             .timeout(Duration::from_millis(remote_timeout_ms.unwrap_or(30_000)))
             .json(&rpc);
         if let Some(token_env) = entrypoint.extra.get("token_env").and_then(Value::as_str) {
-            let token = std::env::var(token_env)
-                .ok()
-                .filter(|token| !token.trim().is_empty())
-                .ok_or_else(|| {
+            if agent_env::withheld(token_env) {
+                return Err(ServerError::AccessDenied(
+                    "ACP cannot use a service credential".into(),
+                ));
+            }
+            let token =
+                model_api::resolve_env_secret(&state.scope, token_env).ok_or_else(|| {
                     ServerError::InvalidRequest("ACP endpoint token is not configured".to_string())
                 })?;
             call = call.bearer_auth(token);
@@ -3891,15 +4085,23 @@ async fn acp_request_inner(
     let call_lineage = extract_call_lineage(delta_sink);
     // `session/new` arrives before a `DeltaSink` exists, so resolve the bound
     // lane's task workspace for the spawned process at connect time as well.
-    let cwd = state
-        .task_cwd(
-            delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
-            bound_cwd.as_deref(),
-            entrypoint,
-        )
-        .await;
+    let cwd = if state.isolation.is_some() && request.method == "session/new" {
+        rpc.pointer("/params/cwd")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        state
+            .task_cwd(
+                delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+                bound_cwd.as_deref(),
+                entrypoint,
+            )
+            .await?
+    };
+    let launch = state.runtime_launch()?;
     let env = plugins::Environment::masked(&directory);
     let process = spawn_agent_process(
+        &launch,
         env.launch(entrypoint),
         instructions.as_deref(),
         None,
@@ -3941,10 +4143,9 @@ async fn acp_request_inner(
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty);
             if empty_servers {
-                let overrides = state.store.plugin_overrides(id).await?;
-                let http_servers =
-                    plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?
-                        .acp_http_servers()?;
+                let mounts = runtime_mcp::mounts(state, &directory, agent).await?;
+                let http_servers = mounts.projection.acp_http_servers()?;
+                process_guard.mcp_lease = mounts.lease;
                 if !http_servers.is_empty() {
                     if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
                         params.insert("mcpServers".to_string(), Value::Array(http_servers));
@@ -4042,12 +4243,13 @@ async fn claude_cli_request<'a>(
                 Some((target, gen_val)) => (target, Some(gen_val)),
                 None => (None, None),
             };
-            let cwd = match resolve_claude_cli_cwd(delta_sink.map(|sink| sink.task)) {
-                Some(dir) => Some(dir),
-                None => {
-                    state
-                        .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
-                        .await
+            let task = delta_sink.map(|sink| sink.task);
+            let cwd = if state.isolation.is_some() {
+                state.task_cwd(task, None, entrypoint).await?
+            } else {
+                match resolve_claude_cli_cwd(task) {
+                    Some(dir) => Some(dir),
+                    None => state.task_cwd(task, None, entrypoint).await?,
                 }
             };
             let session_id_for_policy = delta_sink
@@ -4084,7 +4286,9 @@ async fn claude_cli_request<'a>(
                 None
             };
             let spawn_opts = effective_run_options.as_ref().or(run_options);
+            let runtime = state.runtime_launch()?;
             let mut process = spawn_agent_process_with_resume(
+                &runtime,
                 launch,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
@@ -4336,6 +4540,7 @@ fn extract_call_lineage(delta_sink: Option<DeltaSink<'_>>) -> Option<(u32, Vec<S
 }
 
 async fn spawn_agent_process<'a>(
+    runtime: &agent_env::Launch,
     launch: impl Into<plugins::Launch<'a>>,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
@@ -4344,6 +4549,7 @@ async fn spawn_agent_process<'a>(
     cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
     spawn_agent_process_with_resume(
+        runtime,
         launch.into(),
         instructions,
         mcp_config,
@@ -4355,7 +4561,9 @@ async fn spawn_agent_process<'a>(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_agent_process_with_resume(
+    runtime: &agent_env::Launch,
     launch: plugins::Launch<'_>,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
@@ -4373,21 +4581,9 @@ async fn spawn_agent_process_with_resume(
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
     let mut process = runtime_discovery::agent_command(program, &command[1..]);
-    agent_env::withhold_service_environment(&mut process);
-    agent_env::augment_dccmcp_path(&mut process);
+    runtime.configure(&mut process, entrypoint)?;
     if let Some((depth, chain)) = call_lineage {
         agent_env::apply_call_lineage(&mut process, *depth, chain);
-    }
-    if let Some(env_map) = entrypoint.extra.get("env").and_then(Value::as_object) {
-        for (k, v) in env_map {
-            let key = k.trim();
-            if key.is_empty() || agent_env::withheld(key) {
-                continue;
-            }
-            if let Some(val) = v.as_str() {
-                process.env(key, val);
-            }
-        }
     }
     launch.apply(&mut process);
     if let Some((config, strict)) = mcp_config {
@@ -4466,12 +4662,7 @@ async fn spawn_agent_process_with_resume(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some(cwd) = cwd
-        .map(str::to_owned)
-        .or_else(|| entrypoint_cwd(entrypoint))
-    {
-        process.current_dir(cwd);
-    }
+    runtime.set_cwd(&mut process, cwd, entrypoint)?;
     let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {
         ServerError::InvalidRequest(format!("ACP command failed to start: {error}"))
     })?;
@@ -4482,6 +4673,7 @@ async fn spawn_agent_process_with_resume(
         ServerError::InvalidRequest("ACP command stdout is unavailable".to_string())
     })?);
     Ok(AcpProcess {
+        mcp_lease: None,
         child,
         stdin,
         stdout,
@@ -4571,19 +4763,6 @@ mod claude_resume_tests {
     use super::*;
     use cuemesh_persist::SqliteStore;
     use tempfile::tempdir;
-
-    fn resolve_test_python() -> String {
-        for candidate in ["python3", "python"] {
-            if std::process::Command::new(candidate)
-                .arg("--version")
-                .output()
-                .is_ok_and(|out| out.status.success())
-            {
-                return candidate.to_owned();
-            }
-        }
-        panic!("python3 or python is required for mock Claude CLI tests");
-    }
 
     fn write_mock_claude(dir: &std::path::Path) -> std::path::PathBuf {
         let script = dir.join("mock_claude.py");
@@ -4717,7 +4896,7 @@ elif mode == "error_list":
         std::fs::create_dir_all(&project_dir).unwrap();
         let capture = dir.path().join("claude_capture.json");
         let script = write_mock_claude(dir.path());
-        let python = resolve_test_python();
+        let python = crate::agent_env::fixture_python();
 
         let (state, store) = build_state_with_agents(
             dir.path(),
@@ -4906,7 +5085,7 @@ elif mode == "error_list":
         std::fs::create_dir_all(&ws).unwrap();
         let capture = dir.path().join("claude_capture.json");
         let script = write_mock_claude(dir.path());
-        let python = resolve_test_python();
+        let python = crate::agent_env::fixture_python();
 
         for (mode, expected_substr) in [
             ("mismatch_init", "unexpected session_id"),
@@ -8115,9 +8294,8 @@ async fn open_session_for_agent(
     state: &AppState,
     agent_id: &str,
 ) -> Result<SessionRecord, ServerError> {
-    custom_agents::for_agent(state, agent_id)
-        .await?
-        .agent(agent_id)?;
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    state.require_runtime(directory.agent(agent_id)?, Operation::Read)?;
     if local_runtime_discovery(state, false)
         .await
         .and_then(|item| item.available(agent_id))
@@ -8139,9 +8317,8 @@ async fn open_channel_session(
     channel_id: &str,
     conversation_id: &str,
 ) -> Result<SessionRecord, ServerError> {
-    custom_agents::for_agent(state, agent_id)
-        .await?
-        .agent(agent_id)?;
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    state.require_runtime(directory.agent(agent_id)?, Operation::Read)?;
     let (session, created) = state
         .store
         .bind_channel_session(channel_id, conversation_id, &new_session(agent_id))
@@ -9650,6 +9827,7 @@ agents:
         let stdin = child.take_stdin().unwrap();
         let stdout = BufReader::new(child.take_stdout().unwrap());
         let mut process = AcpProcess {
+            mcp_lease: None,
             child,
             stdin,
             stdout,

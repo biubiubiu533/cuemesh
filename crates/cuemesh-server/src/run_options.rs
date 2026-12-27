@@ -42,7 +42,12 @@ fn allowed_models(
         .and_then(Value::as_bool)
         == Some(true)
     {
-        let models = runtime_discovery::claude_models();
+        let models = runtime_discovery::claude_models(
+            entrypoint
+                .extra
+                .get("claude_config_dir")
+                .and_then(Value::as_str),
+        );
         if models.is_empty() {
             MODELS.iter().map(|model| plain(model)).collect()
         } else {
@@ -157,7 +162,7 @@ pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
 }
 
 pub(super) async fn get(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;

@@ -73,6 +73,16 @@ impl Registry {
 }
 
 impl Apps {
+    pub(super) async fn revision(&self, agent: &str, plugin: &str) -> u64 {
+        self.0
+            .lock()
+            .await
+            .revisions
+            .get(&(agent.into(), plugin.into()))
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(super) async fn revoke(&self, agent: &str, plugin: &str) {
         let mut registry = self.0.lock().await;
         *registry
@@ -476,13 +486,31 @@ async fn available(state: &AppState, session_id: &str) -> Result<Vec<Server>, Se
 }
 
 async fn server(state: &AppState, session: &str, id: &str) -> Result<Server, ServerError> {
-    available(state, session)
+    state.require_mcp(id, None)?;
+    let target = available(state, session)
         .await?
         .into_iter()
         .find(|server| server.id == id)
-        .ok_or_else(|| ServerError::NotFound("MCP server is not enabled for this session".into()))
+        .ok_or_else(|| {
+            ServerError::NotFound("MCP server is not enabled for this session".into())
+        })?;
+    require_access(state, &target, None).await?;
+    Ok(target)
 }
 
+async fn require_access(
+    state: &AppState,
+    server: &Server,
+    tool: Option<&str>,
+) -> Result<(), ServerError> {
+    let directory = custom_agents::for_agent(state, &server.agent).await?;
+    let policy = state.policy()?;
+    let op = tool.map_or(Operation::Read, |name| policy.operation(&server.id, name));
+    policy
+        .plugin(directory.agent(&server.agent)?, &server.id)
+        .require(op)?;
+    state.require_mcp(&server.id, tool)
+}
 async fn app(state: &AppState, session: &str, id: &str) -> Result<OpenApp, ServerError> {
     let record = state
         .mcp_apps
@@ -505,10 +533,18 @@ pub(super) async fn list_servers(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(session): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
+    let policy = state.policy()?;
+    let agent_id = ensure_session(&state, &session).await?.agent_id;
+    let directory = custom_agents::for_agent(&state, &agent_id).await?;
+    let agent = directory.agent(&agent_id)?;
     let servers = available(&state, &session)
         .await?
         .into_iter()
-        .map(|server| json!({"id":server.id,"name":server.name}))
+        .map(|server| {
+            let mut item = json!({"id":server.id,"name":server.name});
+            policy.plugin(agent, &server.id).annotate(&mut item);
+            item
+        })
         .collect::<Vec<_>>();
     Ok(Json(json!({"servers":servers})))
 }
@@ -541,7 +577,9 @@ pub(super) async fn open(
     Path(session): Path<String>,
     Json(input): Json<OpenRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    state.require_mcp(&input.server_id, Some(&input.tool))?;
     let target = server(&state, &session, &input.server_id).await?;
+    require_access(&state, &target, Some(&input.tool)).await?;
     let revision = state.mcp_apps.0.lock().await.revision(&target);
     let connection = Connection::open(target).await?;
     let tool = connection
@@ -559,6 +597,7 @@ pub(super) async fn open(
     {
         return Err(no_app());
     }
+    require_access(&state, &connection.server, Some(&tool.name)).await?;
     let result = connection
         .call(&tool.name, Value::Object(input.arguments))
         .await?;
@@ -614,6 +653,7 @@ pub(super) async fn call(
     Json(input): Json<ToolRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let record = app(&state, &session, &id).await?;
+    require_access(&state, &record.connection.server, Some(&input.name)).await?;
     let eligible = record
         .connection
         .tools()
@@ -626,6 +666,7 @@ pub(super) async fn call(
         )
         .into());
     }
+    require_access(&state, &record.connection.server, Some(&input.name)).await?;
     let result = app(&state, &session, &id)
         .await?
         .connection

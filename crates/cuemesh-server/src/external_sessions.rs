@@ -2636,7 +2636,7 @@ pub(super) struct ContinueRequest {
 }
 
 fn require_owner_account(state: &AppState) -> Result<(), ServerError> {
-    if state.account_id != accounts::DEFAULT_ACCOUNT_ID {
+    if state.isolation.is_some() || state.account_id != accounts::DEFAULT_ACCOUNT_ID {
         return Err(ServerError::Forbidden);
     }
     Ok(())

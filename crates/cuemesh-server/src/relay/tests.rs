@@ -17,9 +17,19 @@ async fn make_isolated_state(dir: &TempDir, bind: &str, token: Option<String>) -
 async fn make_state(dir: &TempDir, mode: &str, bind: &str, token: Option<String>) -> AppState {
     let manifest_dir = dir.path().join("manifests");
     std::fs::create_dir_all(&manifest_dir).expect("mkdir manifests");
+    // Successful dispatch needs an actual runtime identity at admission.
+    // Keep this peer offline and inside the test's own temporary directory.
+    let peer = dir.path().join("mesh-peer.cjs");
+    std::fs::write(&peer, include_str!("../task_workspace/workspace_peer.cjs")).unwrap();
     std::fs::write(
         manifest_dir.join("team.cuemesh.yaml"),
-        "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: studio }\nagents: []\n",
+        json!({
+            "apiVersion": "cuemesh.dev/v1", "kind": "Team", "metadata": {"name":"studio"},
+            "agents": [{"id":"relay-worker","type":"generic",
+                "entrypoints":{"acp":{"command":["node",peer],"cwd":dir.path()}},
+                "capabilities":{"sessions":"supported","acp":"supported"}}]
+        })
+        .to_string(),
     )
     .expect("write team manifest");
     let store = Arc::new(SqliteStore::open_memory().expect("sqlite memory"));
@@ -32,6 +42,7 @@ async fn make_state(dir: &TempDir, mode: &str, bind: &str, token: Option<String>
         token,
     )
     .expect("create AppState")
+    .with_accounts_directory(dir.path().join("accounts"))
     .with_manifest_directory(manifest_dir.clone())
     .with_personal_directory(manifest_dir)
 }
@@ -269,6 +280,16 @@ async fn tokenless_workstation_keeps_mesh_dispatch_and_pairing_over_relay() {
     assert_eq!(dispatched["ok"], true, "{dispatched}");
     assert_eq!(dispatched["execution_node"], "local");
     assert_eq!(work_state.store.list_tasks().await.expect("tasks").len(), 1);
+    let task_id = dispatched["task_id"].as_str().expect("queued task ID");
+    let (_, admission) = work_state
+        .store
+        .settings(&cuemesh_persist::deployment_key(task_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        admission["snapshots"]["relay-worker"]["contract"]["execution_node"],
+        "local"
+    );
 
     // A proxied caller needs a credential the workstation issued.
     let base = format!("http://{hub_addr}/r/node_tokenless");

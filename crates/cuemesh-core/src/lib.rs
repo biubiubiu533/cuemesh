@@ -1,3 +1,4 @@
+pub mod deployment;
 pub mod harness;
 pub mod library;
 pub mod mesh;
@@ -412,6 +413,22 @@ pub trait Adapter: Send + Sync {
         _tool: &str,
         _arguments: Value,
     ) -> Result<ToolCallResult, AdapterError>;
+
+    /// Scheduled tool calls use the same admission as the receipt. Adapters
+    /// with implicit follow-up actions must also constrain those actions.
+    async fn call_admitted_tool(
+        &self,
+        agent: &AgentManifest,
+        server_id: &str,
+        tool: &str,
+        arguments: Value,
+        contract: &deployment::DeploymentContract,
+        operation: deployment::Operation,
+    ) -> Result<ToolCallResult, AdapterError> {
+        contract.require_runtime(&agent.id)?;
+        contract.require_mcp(server_id, operation)?;
+        self.call_tool(agent, server_id, tool, arguments).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -530,6 +547,11 @@ pub struct TaskRecord {
     pub thread_id: Option<String>,
     pub worker_id: Option<String>,
     pub execution_dir: Option<String>,
+    /// Trusted admission metadata written atomically beside a new task. It is
+    /// never accepted from wire JSON or restored from caller-supplied context.
+    /// Reads use the immutable, account-local deployment checkpoint.
+    #[serde(skip)]
+    pub deployment_admission: Option<Value>,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options_json: Option<String>,
