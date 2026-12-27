@@ -24,6 +24,10 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 > `PUT /api/v1/bots/{id}/schedules/{schedule_id}`) when tools are unavailable.
 > The service token is never passed to the agent process.
 
+For interactive turns, [connect and verify a collaboration project](collaboration-connections.md)
+in Multica, GitHub or ShotGrid (Flow Production Tracking) through the same
+automation endpoint.
+
 ## A five-minute check, end to end
 
 1. Create (or reuse) a bot whose workflow runs the check with

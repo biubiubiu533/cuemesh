@@ -199,6 +199,18 @@ async fn hangup_emits_closed_once_and_preserves_persisted_task_states() {
         let live_sse = tokio::spawn(collect_sse(sse_body));
 
         let run_id = admit_voice_turn(&app, &call_id, "utt_hangup", "Inspect scene").await;
+        assert!(
+            state
+                .live_calls
+                .owns_utterance_run(&session_id, &run_id)
+                .await
+        );
+        assert!(
+            !state
+                .live_calls
+                .owns_utterance_run(&session_id, "forged")
+                .await
+        );
 
         let claimed = match target_state {
             "queued" => None,
@@ -222,6 +234,12 @@ async fn hangup_emits_closed_once_and_preserves_persisted_task_states() {
         assert_eq!(del_status, StatusCode::OK);
         assert_eq!(del_body["closed"], true);
         assert_eq!(del_body["callId"], call_id);
+        assert!(
+            !state
+                .live_calls
+                .owns_utterance_run(&session_id, &run_id)
+                .await
+        );
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
 
         // live.closed is emitted exactly once with reason=client_hangup and ends the SSE stream.

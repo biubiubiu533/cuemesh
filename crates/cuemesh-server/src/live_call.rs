@@ -1486,6 +1486,26 @@ impl LiveCallRegistry {
         self.by_session.lock().await.keys().cloned().collect()
     }
 
+    /// A generic task can claim source "live". Only this registry can attest
+    /// that the live session actually admitted the named utterance run.
+    pub(crate) async fn owns_utterance_run(&self, session: &str, run: &str) -> bool {
+        let Some(id) = self.by_session.lock().await.get(session).cloned() else {
+            return false;
+        };
+        let Some(call) = self.calls.lock().await.get(&id).cloned() else {
+            return false;
+        };
+        let admitted = call
+            .utterances
+            .lock()
+            .await
+            .values()
+            .any(|utterance| utterance.run_id.as_deref() == Some(run));
+        admitted
+            && call.session_id == session
+            && !call.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Gracefully stop every active live call and terminate its upstream voice process tree.
     pub(crate) async fn stop_all(&self) {
         // Keep lock acquisition order identical to `create_session` (`by_session` then `calls`)

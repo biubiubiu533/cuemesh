@@ -714,20 +714,20 @@ impl Store for PostgresStore {
         dispatch!(self, Store::check_handoff, &request)
     }
 
-    async fn admit_handoff(
+    async fn admit_handoff_turn(
         &self,
         task: &TaskRecord,
         admission: &Admission,
         new: &NewHandoff,
         fingerprint: &str,
-    ) -> Result<(), PersistError> {
+    ) -> Result<(TaskRecord, bool), PersistError> {
         let task = task.to_owned();
         let admission = admission.to_owned();
         let new = new.to_owned();
         let fingerprint = fingerprint.to_owned();
         dispatch!(
             self,
-            Store::admit_handoff,
+            Store::admit_handoff_turn,
             &task,
             &admission,
             &new,
