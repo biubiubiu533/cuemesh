@@ -380,6 +380,18 @@ struct ReadExternalSessionArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CreateThreadArgs {
+    title: String,
+    #[serde(default)]
+    project_dir: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    git_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ControlDesktopUiArgs {
     action: String,
     #[serde(default)]
@@ -393,6 +405,14 @@ struct ControlDesktopUiArgs {
     #[serde(default)]
     artifact_id: Option<String>,
     #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    pane: Option<String>,
+    #[serde(default)]
+    activate: Option<bool>,
+    #[serde(default)]
+    preserve_call: Option<bool>,
+    #[serde(default)]
     view: Option<String>,
     #[serde(default)]
     mode: Option<String>,
@@ -400,6 +420,10 @@ struct ControlDesktopUiArgs {
     open: Option<bool>,
     #[serde(default)]
     query: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    liked: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -808,11 +832,13 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "open_file",
             "open_report",
             "open_artifact",
+            "open_session_tab",
             "navigate_view",
             "toggle_right_pane",
             "toggle_sidebar",
             "switch_workspace_mode",
-            "refresh_feed"
+            "refresh_feed",
+            "set_hotspot_like"
         ]
     }))
 }
@@ -833,6 +859,125 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     .await)
 }
 
+async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: CreateThreadArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid create_thread arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let title = request.title.trim();
+    if title.is_empty() || title.chars().any(char::is_control) {
+        return Err(invalid("create_thread requires a non-empty `title`"));
+    }
+    let agent_id = request
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&scope.agent)
+        .to_string();
+    let project_dir = request
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // Pin the selected project at creation, so a later selection cannot
+    // redirect a new thread's first message into another workspace.
+    let project_dir = match project_dir {
+        Some(path) => Some(path),
+        None => active_project_dir_for_agent(&scope.state, &agent_id).await,
+    };
+    let git_branch = request
+        .git_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Deduplicate repeated voice requests for an identical active empty thread.
+    let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
+    if let Some(entries) = meta_map.as_object() {
+        for (existing_id, meta) in entries {
+            if meta
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || meta
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let meta_title = meta.get("title").and_then(Value::as_str).map(str::trim);
+            let meta_project = meta
+                .get("projectDir")
+                .or_else(|| meta.get("project_dir"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let meta_branch = meta
+                .get("gitBranch")
+                .or_else(|| meta.get("git_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if meta_title == Some(title)
+                && meta_project == project_dir.as_deref()
+                && meta_branch == git_branch.as_deref()
+            {
+                if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
+                    if existing.agent_id == agent_id {
+                        let is_empty = scope
+                            .state
+                            .store
+                            .list_messages(existing_id)
+                            .await
+                            .map(|msgs| msgs.is_empty())
+                            .unwrap_or(false);
+                        if is_empty {
+                            return Ok(json!({
+                                "ok": true,
+                                "sessionId": existing.id,
+                                "agentId": existing.agent_id,
+                                "title": title,
+                                "projectDir": project_dir,
+                                "gitBranch": meta_branch,
+                                "dispatched": false,
+                                "deduplicated": true,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let session = crate::open_session_for_agent(&scope.state, &agent_id).await?;
+    let updated = crate::apply_session_meta_patch(
+        &scope.state,
+        &session,
+        crate::UpdateSessionRequest {
+            title: Some(title.to_string()),
+            archived: Some(false),
+            project_dir: project_dir.clone(),
+            git_branch: git_branch.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "sessionId": updated.get("id").and_then(Value::as_str).unwrap_or(&session.id),
+        "agentId": agent_id,
+        "title": title,
+        "projectDir": project_dir,
+        "gitBranch": git_branch,
+        "dispatched": false,
+        "deduplicated": false,
+    }))
+}
+
 async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: ControlDesktopUiArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid control_desktop_ui arguments: {error}")))?;
@@ -843,16 +988,57 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
     if action == "schedules_updated" {
         return Err(invalid("schedules_updated is an internal system event"));
     }
+    if action == "open_session_tab" {
+        let target_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("open_session_tab requires `session_id`"))?;
+        let exists = scope.state.store.get_session(target_id).await?.is_some();
+        if !exists {
+            return Err(ServerError::NotFound(format!(
+                "Session '{target_id}' was not found"
+            )));
+        }
+        let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
+        if let Some(meta) = meta_map.get(target_id) {
+            if meta
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(ServerError::NotFound(format!(
+                    "Session '{target_id}' has been deleted"
+                )));
+            }
+            if meta
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(invalid(format!(
+                    "Session '{target_id}' is archived; unarchive it before opening a tab"
+                )));
+            }
+        }
+    }
     let params = json!({
         "url": request.url,
         "file_path": request.file_path,
         "title": request.title,
         "markdown": request.markdown,
         "artifact_id": request.artifact_id,
+        "session_id": request.session_id,
+        "pane": request.pane,
+        "activate": request.activate,
+        "preserve_call": request.preserve_call,
         "view": request.view,
         "mode": request.mode,
         "open": request.open,
         "query": request.query,
+        "id": request.id,
+        "liked": request.liked,
     });
     let (ev, delivered) = scope
         .state
@@ -1025,7 +1211,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         },
         {
             "name": "list_hotspots",
-            "description": "Read the user's current curated Feed / Hotspots synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Supports optional keyword `query`, `topic` filter, and `limit`.",
+            "description": "Read the user's current curated Feed / Hotspots and subscribed topics synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Returns stable item `id`s, explicit `liked` state, and `subscriptions`. Supports optional keyword `query`, `topic` filter, and `limit`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1039,24 +1225,45 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "annotations": {"readOnlyHint": true}
         },
         {
+            "name": "create_thread",
+            "description": "Create an empty titled CueMesh conversation thread scoped to an explicit project and agent without dispatching a message. Deduplicates identical active empty threads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Non-empty title for the new conversation thread"},
+                    "project_dir": {"type": "string", "description": "Optional project directory to bind the thread to"},
+                    "agent_id": {"type": "string", "description": "Optional target agent id (defaults to the current automation agent)"},
+                    "git_branch": {"type": "string", "description": "Optional git branch metadata for the thread"}
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "control_desktop_ui",
-            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); or refresh hotspots (`refresh_feed`).",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), interactive Space artifact (`open_artifact`), or existing conversation tab (`open_session_tab`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); or explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"]
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"]
                     },
                     "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
                     "file_path": {"type": "string", "description": "Local file path for `open_file`"},
-                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, or `open_artifact`"},
+                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, `open_artifact`, or `open_session_tab`"},
                     "markdown": {"type": "string", "description": "Markdown body for `open_report`"},
                     "artifact_id": {"type": "string", "description": "Optional artifact id for `open_artifact`"},
+                    "session_id": {"type": "string", "description": "Target CueMesh session id for `open_session_tab`"},
+                    "pane": {"type": "string", "enum": ["right", "main"], "description": "Target pane for `open_session_tab` ('right' opens a tab alongside without switching the active thread; 'main' switches active thread)"},
+                    "activate": {"type": "boolean", "description": "Whether `open_session_tab` switches the active thread (defaults to false for 'right' pane)"},
+                    "preserve_call": {"type": "boolean", "description": "Keep the current voice call active unless explicitly transferred (defaults to true)"},
                     "view": {"type": "string", "enum": ["home", "feed", "memory", "automations", "files", "plugins", "settings"]},
                     "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
                     "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
-                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"}
+                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"},
+                    "id": {"type": "string", "description": "Stable hotspot item ID for `set_hotspot_like`"},
+                    "liked": {"type": "boolean", "description": "Explicit like state (never toggles on retry) for `set_hotspot_like`"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1350,7 +1557,7 @@ fn slugify_project_name(name: &str) -> String {
         .trim()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
                 c.to_ascii_lowercase()
             } else {
                 '-'
@@ -1576,8 +1783,10 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         return Err(invalid("Automation session has ended"));
     }
     let name = request.name.trim();
-    if name.is_empty() {
-        return Err(invalid("Project name must not be empty"));
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "Project name must be 1 to 128 printable characters",
+        ));
     }
     let on_collision = request.on_collision.as_deref().unwrap_or("error");
     if !matches!(on_collision, "error" | "reuse" | "suffix") {
@@ -1602,7 +1811,20 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                 "Attach path does not exist or is not a directory: {attach_path}"
             )));
         }
-        (name.to_string(), canonical_path_string(p), "attached", None)
+        let resolved = resolve_canonical_path(p)?;
+        if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
+            && !is_path_within(&resolved, &resolved_ws)
+        {
+            return Err(invalid(
+                "Attached project is outside this account's workspace",
+            ));
+        }
+        (
+            name.to_string(),
+            canonical_path_string(&resolved),
+            "attached",
+            None,
+        )
     } else {
         let raw_root = if let Some(custom_root) = request
             .root
@@ -1794,11 +2016,14 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                 "project directory must be within the authorized agent workspace",
             ));
         }
-        if !resolved_dir.exists() {
-            std::fs::create_dir_all(&resolved_dir)
-                .map_err(|e| invalid(format!("Failed to create project directory: {e}")))?;
-            created = true;
+        if resolved_dir.exists() {
+            return Err(invalid(
+                "Project location already exists. Attach the folder explicitly with path.",
+            ));
         }
+        std::fs::create_dir(&resolved_dir)
+            .map_err(|e| invalid(format!("Failed to create project directory: {e}")))?;
+        created = true;
         final_path = canonical_path_string(&resolved_dir);
     }
 
@@ -1871,6 +2096,20 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         store.projects.push(found.clone());
         found
     };
+    let path = std::path::Path::new(&project.path);
+    let canonical = resolve_canonical_path(path)?;
+    if !canonical.is_dir() || !paths_equal(&project.path, &canonical.to_string_lossy()) {
+        return Err(invalid(
+            "Project location is missing or changed. Reattach the intended folder.",
+        ));
+    }
+    if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
+        && !is_path_within(&canonical, &resolve_canonical_path(&workspace)?)
+    {
+        return Err(invalid(
+            "Selected project is outside this account's workspace",
+        ));
+    }
     store.active_project_id = Some(project.id.clone());
     save_projects_store(&workspace, &store)?;
     let persisted = load_projects_store(&workspace)?;
@@ -2249,6 +2488,7 @@ async fn rpc(
                 "list_external_providers" => list_external_providers_tool(&scope, args).await,
                 "list_external_sessions" => list_external_sessions_tool(&scope, args).await,
                 "read_external_session" => read_external_session_tool(&scope, args).await,
+                "create_thread" => create_thread_tool(&scope, args).await,
                 "control_desktop_ui" => control_desktop_ui_tool(&scope, args).await,
                 "list_command_receipts" => list_command_receipts_tool(&scope, args).await,
                 "read_command_output" => read_command_output_tool(&scope, args).await,
@@ -2653,6 +2893,7 @@ mod tests {
                 "read_conversation",
                 "get_workspace_environment",
                 "list_hotspots",
+                "create_thread",
                 "control_desktop_ui",
                 "list_external_providers",
                 "list_external_sessions",
@@ -3502,7 +3743,10 @@ mod tests {
         assert_eq!(retry["project"]["id"], project_id);
 
         // Attaching an existing folder with the same name triggers an explicit collision error by default.
-        let external_dir = dir.path().join("existing-lighting");
+        let outside =
+            create_project_tool(&scope, json!({"name":"Unsafe", "path":dir.path()})).await;
+        assert!(outside.is_err());
+        let external_dir = workspace_root(&scope.state, &scope.agent).join("existing-lighting");
         std::fs::create_dir_all(&external_dir).unwrap();
         std::fs::write(external_dir.join("keep.txt"), "do-not-overwrite").unwrap();
         let collision_resp = invoke(
@@ -3774,5 +4018,399 @@ mod tests {
             std::fs::read_to_string(&store_file).unwrap(),
             "{not valid json"
         );
+    }
+
+    #[tokio::test]
+    async fn create_thread_creates_empty_deduplicates_and_respects_state() {
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_thread_1".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // 1. Creates an empty titled thread without dispatching messages.
+        let created_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created_resp["isError"], false);
+        let created: Value =
+            serde_json::from_str(created_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_id = created["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["dispatched"], false);
+        assert_eq!(created["deduplicated"], false);
+        assert_eq!(created["gitBranch"], "feat/lighting");
+        assert!(state
+            .store
+            .list_messages(&first_id)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 2. Repeated request with matching title, project_dir, agent_id, git_branch deduplicates.
+        let dup_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(dup_resp["isError"], false);
+        let dup: Value =
+            serde_json::from_str(dup_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dup["sessionId"], first_id);
+        assert_eq!(dup["gitBranch"], "feat/lighting");
+        assert_eq!(dup["deduplicated"], true);
+
+        // 3. Different git_branch creates a new thread instead of colliding.
+        let branch_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/other"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(branch_resp["isError"], false);
+        let other: Value =
+            serde_json::from_str(branch_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let other_id = other["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(other_id, first_id);
+        assert_eq!(other["gitBranch"], "feat/other");
+        assert_eq!(other["deduplicated"], false);
+
+        // 4. Archived session is skipped by deduplication.
+        let first_session = state.store.get_session(&first_id).await.unwrap().unwrap();
+        crate::apply_session_meta_patch(
+            &state,
+            &first_session,
+            crate::UpdateSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let after_archive_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_archive_resp["isError"], false);
+        let after_archive: Value =
+            serde_json::from_str(after_archive_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(after_archive["sessionId"].as_str().unwrap(), first_id);
+        assert_eq!(after_archive["deduplicated"], false);
+
+        // 5. Non-empty session is skipped by deduplication.
+        let active_id = after_archive["sessionId"].as_str().unwrap().to_string();
+        state
+            .store
+            .append_message(&cuemesh_core::MessageRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: active_id.clone(),
+                role: "user".into(),
+                content: "hello".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                context: None,
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        let after_msg_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_msg_resp["isError"], false);
+        let after_msg: Value =
+            serde_json::from_str(after_msg_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_ne!(after_msg["sessionId"].as_str().unwrap(), active_id);
+        assert_eq!(after_msg["deduplicated"], false);
+
+        // 6. Deleted empty session is skipped by deduplication.
+        let deleted_id = after_msg["sessionId"].as_str().unwrap().to_string();
+        let (revision, current_map) = crate::load_session_threads_meta(&state).await.unwrap();
+        let mut entry = current_map
+            .get(&deleted_id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("deleted".into(), json!(true));
+        let mut patch = serde_json::Map::new();
+        patch.insert(deleted_id.clone(), Value::Object(entry));
+        state
+            .store
+            .merge_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+            .unwrap();
+        let after_delete_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "create_thread",
+                "arguments": {
+                    "title": "Lighting pass",
+                    "project_dir": "/projects/film",
+                    "git_branch": "feat/lighting"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(after_delete_resp["isError"], false);
+        let after_delete: Value =
+            serde_json::from_str(after_delete_resp["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_ne!(after_delete["sessionId"].as_str().unwrap(), deleted_id);
+        assert_eq!(after_delete["deduplicated"], false);
+    }
+
+    #[tokio::test]
+    async fn open_session_tab_validates_target_and_defaults() {
+        async fn invoke(scope: &Scope, method: &str, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_tab_1".into(),
+            lease_generation: 1,
+            session_id: None,
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+
+        // Missing session is rejected.
+        let missing = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": "non-existent" }
+            }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+
+        // Create an active session and open it alongside (default right pane, preserve_call).
+        let session = crate::open_session_for_agent(&state, "buddy")
+            .await
+            .unwrap();
+        let open_default = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": session.id }
+            }),
+        )
+        .await;
+        assert_eq!(open_default["isError"], false);
+        let payload: Value =
+            serde_json::from_str(open_default["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["deliveredSubscribers"], 0);
+        assert_eq!(payload["action"], "open_session_tab");
+        assert_eq!(payload["params"]["pane"], "right");
+        assert_eq!(payload["params"]["activate"], false);
+        assert_eq!(payload["params"]["preserveCall"], true);
+
+        // Explicit main-thread switch.
+        let open_main = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": {
+                    "action": "open_session_tab",
+                    "session_id": session.id,
+                    "pane": "main",
+                    "activate": true,
+                    "preserve_call": false
+                }
+            }),
+        )
+        .await;
+        assert_eq!(open_main["isError"], false);
+        let main_payload: Value =
+            serde_json::from_str(open_main["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(main_payload["params"]["pane"], "main");
+        assert_eq!(main_payload["params"]["activate"], true);
+        assert_eq!(main_payload["params"]["preserveCall"], false);
+
+        // Actions dispatched while disconnected are still recorded in bridge history.
+        let history = state.surface_bridge.history_snapshot().await;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].action, "open_session_tab");
+        assert_eq!(history[0].params["sessionId"], session.id);
+        assert_eq!(history[0].params["pane"], "right");
+        assert_eq!(history[0].params["activate"], false);
+        assert_eq!(history[0].params["preserveCall"], true);
+        assert_eq!(history[1].action, "open_session_tab");
+        assert_eq!(history[1].params["sessionId"], session.id);
+        assert_eq!(history[1].params["pane"], "main");
+        assert_eq!(history[1].params["activate"], true);
+        assert_eq!(history[1].params["preserveCall"], false);
+
+        // Deleted session is rejected.
+        let deleted_session = crate::open_session_for_agent(&state, "buddy")
+            .await
+            .unwrap();
+        let (revision, current_map) = crate::load_session_threads_meta(&state).await.unwrap();
+        let mut entry = current_map
+            .get(&deleted_session.id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("deleted".into(), json!(true));
+        let mut patch = serde_json::Map::new();
+        patch.insert(deleted_session.id.clone(), Value::Object(entry));
+        state
+            .store
+            .merge_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+            .unwrap();
+        let deleted = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": deleted_session.id }
+            }),
+        )
+        .await;
+        assert_eq!(deleted["isError"], true);
+
+        // Archived session is rejected.
+        crate::apply_session_meta_patch(
+            &state,
+            &session,
+            crate::UpdateSessionRequest {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let archived = invoke(
+            &scope,
+            "tools/call",
+            json!({
+                "name": "control_desktop_ui",
+                "arguments": { "action": "open_session_tab", "session_id": session.id }
+            }),
+        )
+        .await;
+        assert_eq!(archived["isError"], true);
     }
 }

@@ -2736,7 +2736,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "cuemesh_surface",
-            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
+            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed, set_hotspot_like).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2751,7 +2751,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
                     "ui_action": {
                         "type": "string",
-                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
+                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"],
                         "description": "Allowlisted Desktop UI command for action='dispatch'."
                     },
                     "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report or {session_id, label, model, pane} for open_session_tab)." }
