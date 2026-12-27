@@ -1656,6 +1656,7 @@ mod tests {
                 "search_conversations",
                 "read_conversation",
                 "get_workspace_environment",
+                "list_plugins",
                 "list_hotspots",
                 "control_desktop_ui",
                 "list_external_providers",
