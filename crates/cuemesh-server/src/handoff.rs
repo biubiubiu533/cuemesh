@@ -35,13 +35,15 @@ pub(super) async fn admit(
     admission: &Admission,
     new: NewHandoff,
 ) -> Result<TaskRecord, ServerError> {
-    state
+    let (task, created) = state
         .store
-        .admit_handoff(&turn.task, admission, &new, &turn.fingerprint)
+        .admit_handoff_turn(&turn.task, admission, &new, &turn.fingerprint)
         .await?;
-    session_provenance::record_provenance_if_absent(state, turn.provenance).await?;
-    state.scheduler_notify.notify_one();
-    Ok(turn.task)
+    if created {
+        session_provenance::record_provenance_if_absent(state, turn.provenance).await?;
+        state.scheduler_notify.notify_one();
+    }
+    Ok(task)
 }
 
 pub(super) async fn dispatch_pending(state: &AppState) -> Result<(), ServerError> {

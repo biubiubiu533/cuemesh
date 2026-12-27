@@ -41,6 +41,7 @@ struct Candidate<'a> {
     key: &'a str,
     agent: &'a str,
     session: Option<&'a str>,
+    instance: Option<&'a str>,
     at: &'a str,
 }
 
@@ -59,6 +60,7 @@ pub(crate) fn check(db: &Connection, request: &HandoffRequest) -> Result<(), Per
         key: &request.key,
         agent: &request.target_agent_id,
         session: None,
+        instance: None,
         at: &now(),
     };
     let outcome = candidate.evaluate(&tx, None);
@@ -74,17 +76,75 @@ pub(crate) fn insert(
     source: Option<&str>,
     run: Option<&str>,
     key: &str,
+    fingerprint: Option<&str>,
 ) -> Result<(), PersistError> {
+    let session = task
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or(PersistError::InvalidInput("missing target session"))?;
     Candidate {
         attempt: &task.id,
         source,
         run,
         key,
         agent: &task.agent_id,
-        session: task.session_id.as_deref(),
+        session: Some(session),
+        instance: task
+            .context
+            .as_ref()
+            .and_then(|c| c.pointer("/attrs/gateway_session"))
+            .and_then(Value::as_str),
         at: &task.created_at,
     }
-    .evaluate(db, Some(task))
+    .evaluate(db, fingerprint)
+}
+
+/// A queued correction is a new dispatch on the original branch, even if
+/// the sender has since changed agent or delegated other work.
+pub(crate) fn inherit(
+    db: &Connection,
+    parent: &str,
+    task: &TaskRecord,
+) -> Result<(), PersistError> {
+    if !matches!(task.source.as_str(), "subagent" | "subagent_followup") {
+        return Ok(());
+    }
+    let prior = db
+        .query_row(
+            "SELECT h.root_id,h.parent_handoff_id,h.depth,h.source_session_id,h.source_run_id,
+                h.target_agent_id,h.target_dcc_instance,COALESCE(s.agent_id,origin.agent_id)
+         FROM handoffs h JOIN sessions origin ON origin.id=h.source_session_id
+         LEFT JOIN handoff_senders s ON s.handoff_id=h.handoff_id
+         WHERE h.target_run_id=?1 AND h.target_session_id=?2",
+            params![parent, task.session_id],
+            |r| {
+                Ok((
+                    branch_row(r)?,
+                    r.get::<String>(3)?,
+                    r.get::<Option<String>>(4)?,
+                    r.get::<String>(5)?,
+                    r.get::<Option<String>>(6)?,
+                    r.get::<String>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((branch, source, run, agent, instance, sender)) = prior else {
+        // Pre-ledger runs have no handoff to inherit.
+        return Ok(());
+    };
+    Candidate {
+        attempt: &task.id,
+        source: Some(&source),
+        run: run.as_deref(),
+        key: &format!("steer:{}", task.id),
+        agent: &agent,
+        session: task.session_id.as_deref(),
+        instance: instance.as_deref(),
+        at: &task.created_at,
+    }
+    .record(db, branch, Some(&sender), Some(&task.id))
 }
 
 impl Candidate<'_> {
@@ -116,7 +176,7 @@ impl Candidate<'_> {
         if let Some(branch) = db
             .query_row(
                 "SELECT root_id,parent_handoff_id,depth FROM handoffs WHERE source_session_id=?1
-                 AND target_session_id<>'' AND (target_session_id=?2 OR source_run_id=?3)
+                 AND ((target_session_id<>'' AND target_session_id=?2) OR source_run_id=?3)
                  ORDER BY created_at,handoff_id LIMIT 1",
                 params![self.source, self.session, self.run],
                 branch_row,
@@ -136,6 +196,7 @@ impl Candidate<'_> {
         &self,
         db: &Connection,
         branch: &Branch,
+        sender: Option<&str>,
     ) -> Result<Option<ReturnReason>, PersistError> {
         if self.agent.trim().is_empty() {
             return Ok(Some(ReturnReason::MissingOwner));
@@ -149,17 +210,10 @@ impl Candidate<'_> {
         // Walk only this path, never siblings. A fresh session may use the
         // sender's runtime; returning to an earlier owner is disallowed.
         let mut cursor = branch.parent.clone();
-        let mut sender = self
-            .source
-            .map(|s| {
-                db.query_row("SELECT agent_id FROM sessions WHERE id=?1", [s], |row| {
-                    row.get::<String>(0)
-                })
-            })
-            .transpose()?;
+        let mut sender = sender.map(str::to_owned);
         for level in 0..branch.depth {
-            let (previous, session, agent, target) = db.query_row(
-                "SELECT h.parent_handoff_id,h.source_session_id,s.agent_id,h.target_agent_id
+            let (previous, session, agent, target, target_session) = db.query_row(
+                "SELECT h.parent_handoff_id,h.source_session_id,s.agent_id,h.target_agent_id,h.target_session_id
                  FROM handoffs h LEFT JOIN handoff_senders s ON s.handoff_id=h.handoff_id
                  WHERE h.handoff_id=?1 AND h.root_id=?2",
                 params![cursor, branch.root],
@@ -169,6 +223,7 @@ impl Candidate<'_> {
                         r.get::<Option<String>>(1)?,
                         r.get::<Option<String>>(2)?,
                         r.get::<String>(3)?,
+                        r.get::<String>(4)?,
                     ))
                 },
             )?;
@@ -176,6 +231,7 @@ impl Candidate<'_> {
                 sender = Some(target.clone());
             }
             if (session.is_some() && session.as_deref() == self.session)
+                || self.session == Some(target_session.as_str())
                 || agent.as_deref() == Some(self.agent)
                 || (level > 0 && target == self.agent)
             {
@@ -221,7 +277,7 @@ impl Candidate<'_> {
         Ok((recent >= MAX_HANDOFFS).then_some(ReturnReason::TotalLimit))
     }
 
-    fn evaluate(&self, db: &Connection, task: Option<&TaskRecord>) -> Result<(), PersistError> {
+    fn evaluate(&self, db: &Connection, fingerprint: Option<&str>) -> Result<(), PersistError> {
         // A rejected key stays rejected across restart and window expiration.
         if let Some((handoff_id, code)) = db
             .query_row(
@@ -239,14 +295,41 @@ impl Candidate<'_> {
         }
         let id = format!("handoff_{}", self.attempt);
         let branch = self.branch(db, &id)?;
-        let reason = self.refusal(db, &branch)?;
-        if reason.is_none() && task.is_none() {
+        // Match the historical receipt migration. A run is the authority on
+        // its sender, and must belong to this session. Only direct assignments
+        // with no source run use the current session owner.
+        let sender = match (self.source, self.run) {
+            (Some(source), Some(run)) => Some(
+                db.query_row(
+                    "SELECT agent_id FROM tasks WHERE id=?1 AND session_id=?2",
+                    params![run, source],
+                    |r| r.get::<String>(0),
+                )
+                .optional()?
+                .ok_or(PersistError::Conflict("invalid handoff source run"))?,
+            ),
+            (Some(source), None) => Some(db.query_row(
+                "SELECT agent_id FROM sessions WHERE id=?1",
+                [source],
+                |r| r.get::<String>(0),
+            )?),
+            (None, _) => None,
+        };
+        self.record(db, branch, sender.as_deref(), fingerprint)
+    }
+
+    fn record(
+        &self,
+        db: &Connection,
+        branch: Branch,
+        sender: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> Result<(), PersistError> {
+        let reason = self.refusal(db, &branch, sender)?;
+        if reason.is_none() && self.session.is_none() {
             return Ok(());
         }
-        let instance = task
-            .and_then(|t| t.context.as_ref())
-            .and_then(|c| c.pointer("/attrs/gateway_session"))
-            .and_then(Value::as_str);
+        let id = format!("handoff_{}", self.attempt);
         // v1 requires a unique, non-null run key. Reserve a private key on
         // refusal, never publish it as an executable run or a child session.
         let (session, run, status, result) = if reason.is_some() {
@@ -280,7 +363,7 @@ impl Candidate<'_> {
                 session,
                 run,
                 self.agent,
-                instance,
+                self.instance,
                 self.key,
                 status,
                 result,
@@ -294,6 +377,15 @@ impl Candidate<'_> {
                 handoff_id: id,
                 reason,
             });
+        }
+        if let Some(sender) = sender {
+            let receipt = fingerprint.ok_or(PersistError::InvalidInput(
+                "managed handoff requires a receipt",
+            ))?;
+            db.execute(
+                "INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint) VALUES(?1,?2,?3)",
+                params![id, sender, receipt],
+            )?;
         }
         Ok(())
     }

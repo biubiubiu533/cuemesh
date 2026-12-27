@@ -110,6 +110,18 @@ pub(super) async fn submit(
             }
         }
     }
+    if input.state == "handoff_returned" {
+        let id = format!("handoff_run_steer_{}", input.id);
+        let handoff =
+            state.store.handoff(&id).await?.ok_or_else(|| {
+                ServerError::Conflict("missing returned correction receipt".into())
+            })?;
+        return Ok(
+            json!({"run_id":task.id,"input_id":input.id,"steer":capability,
+            "outcome":"refused","reason":handoff.return_reason,
+            "handoff_id":handoff.handoff_id,"next_run_id":null}),
+        );
+    }
     let outcome = match input.state.as_str() {
         "steered" => "steered",
         "stopped" | "unconfirmed" => "refused",

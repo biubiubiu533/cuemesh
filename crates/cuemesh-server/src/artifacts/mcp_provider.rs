@@ -943,6 +943,7 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                 args.get("effort")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                args.get("idempotency_key").and_then(Value::as_str),
             )
             .await
         }
@@ -2683,7 +2684,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                         "enum": ["spawn", "list", "inspect", "send", "cancel"],
                         "default": "list"
                     },
-                    "parent_session_id": { "type": "string", "description": "Parent coordinator session ID (auto-created on spawn if omitted)." },
+                    "parent_session_id": { "type": "string", "description": "Parent session ID. Spawn uses the parent run's session when given, otherwise creates a session if omitted." },
                     "child_session_id": { "type": "string", "description": "Subagent session ID for inspect, send, or cancel." },
                     "label": { "type": "string", "description": "Human-readable worker name (e.g. 'Laplace', 'Reviewer')." },
                     "role": { "type": "string", "description": "Optional role label (e.g. 'vision-tester', 'worker')." },
@@ -2700,7 +2701,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "issue_id": { "type": "string", "description": "Optional CueMesh Issue ID or key (e.g. 'CM-101') to bind to this subagent." },
                     "auto_create_issue": { "type": "boolean", "default": false, "description": "Auto-create a CueMesh Issue bound to this subagent when no issue_id is supplied." },
                     "runtime_fallback": { "type": "array", "items": { "type": "string" }, "description": "Optional ordered fallback runtime/agent IDs tried when the selected runtime cannot start safely." },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string", "description": "Stable retry key for spawn within the parent session or send within the child session." }
                 },
                 "additionalProperties": false
             }
