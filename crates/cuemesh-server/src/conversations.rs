@@ -3,6 +3,7 @@ use super::*;
 #[derive(Deserialize)]
 pub(super) struct CreateRunRequest {
     content: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
     context: Option<Value>,
     #[serde(default)]
     options: run_options::RunOptions,
@@ -98,7 +99,7 @@ pub(super) async fn create_session_run(
             context: request.context,
             source: "web",
             key: request_key(&headers)?,
-            options: request.options,
+            options: request.options.with_notification(request.notification)?,
             thread_id: None,
             max_attempts: 1,
             run_after: request.run_after,
@@ -125,7 +126,7 @@ pub(super) async fn create_session_run(
 pub(super) fn prompt_run(task: &TaskRecord) -> Value {
     let mut run = json!({
         "id": task.id, "session_id": task.session_id, "agent_id": task.agent_id,
-        "kind": "prompt", "source": task.source, "status": task.status,
+        "kind": task.kind, "source": task.source, "status": task.status,
         "attempts": task.attempts, "max_attempts": task.max_attempts,
         "run_after": task.run_after,
         "created_at": task.created_at, "updated_at": task.updated_at,
@@ -136,6 +137,9 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "needs_reconciliation": task.needs_reconciliation(),
         "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
     });
+    if let Some(policy) = task.notification() {
+        run["notification"] = json!(policy);
+    }
     if task.kind == crate::execution_nodes::TASK_KIND {
         run["kind"] = json!(task.kind);
     }

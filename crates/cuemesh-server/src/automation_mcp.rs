@@ -16,6 +16,8 @@ use crate::personal::workspace::{
 use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod tracker_connections;
+
 /// Most schedules one agent may hold, so a looping turn cannot grow without bound.
 pub(crate) const MAX_SCHEDULES: usize = 50;
 /// Longest stored schedule prompt. A schedule repeats; it should say what to do,
@@ -47,7 +49,14 @@ impl Scope {
     }
 
     async fn verify_live_external_session_claim(&self) -> Result<(), ServerError> {
-        if !self.can_read_external_sessions() || self.lease_generation <= 0 {
+        if !self.can_read_external_sessions() {
+            return Err(ServerError::Forbidden);
+        }
+        self.live_task().await.map(|_| ())
+    }
+
+    async fn live_task(&self) -> Result<TaskRecord, ServerError> {
+        if !self.active.load(Ordering::SeqCst) || self.lease_generation <= 0 {
             return Err(ServerError::Forbidden);
         }
         let task = self
@@ -69,7 +78,7 @@ impl Scope {
         {
             return Err(ServerError::Forbidden);
         }
-        Ok(())
+        Ok(task)
     }
 
     async fn recall(&self) -> Result<context_recall::Recall<'_>, ServerError> {
@@ -156,9 +165,15 @@ pub(super) fn append_instructions(
     } else {
         NOTE_SCOPED
     };
+    let note = format!(
+        "{note} When list_collaboration_providers is available, use its discovered targets \
+         for GitHub, Multica or ShotGrid setup. Never request credentials in chat. Preview \
+         the workspace and project before saving and report a connection to DCC Buddy as \
+         verified only after a fresh verified receipt."
+    );
     match existing.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => format!("{text}\n\n{note}"),
-        None => note.to_owned(),
+        None => note,
     }
 }
 
@@ -298,6 +313,7 @@ pub(crate) fn every_minutes(minutes: u32) -> Option<String> {
 struct CreateSchedule {
     name: String,
     prompt: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default)]
     every_minutes: Option<u32>,
     #[serde(default)]
@@ -534,6 +550,9 @@ fn schedule_view(item: &PersonalScheduleItem) -> Value {
     if let Some(ignore_hold) = item.ignore_rate_limit_hold {
         view["ignore_rate_limit_hold"] = json!(ignore_hold);
     }
+    if let Some(policy) = &item.notification {
+        view["notification"] = json!(policy);
+    }
     view
 }
 
@@ -613,6 +632,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         target_dcc: target_dcc.map(|dcc| redact_secrets(&dcc)),
         timezone,
         ignore_rate_limit_hold: request.ignore_rate_limit_hold,
+        notification: request.notification,
         runtime_fallback,
         enabled: true,
         created_at: now(),
@@ -1159,7 +1179,7 @@ async fn read_external_session_tool(scope: &Scope, args: Value) -> Result<Value,
     Ok(payload)
 }
 
-fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
+fn tools(can_recall: bool, can_read_external_sessions: bool, can_connect: bool) -> Value {
     let mut catalog = json!({ "tools": [
         {
             "name": "create_schedule",
@@ -1178,6 +1198,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"},
                     "timezone": {"type": "string", "description": "Optional IANA timezone for the cron expression, for example 'Asia/Tokyo'; omitted uses host local time"},
                     "ignore_rate_limit_hold": {"type": "boolean", "description": "Optional opt-out from the scheduler's quota rate-limit hold"},
+                    "notification": crate::notification::schema(),
                     "runtime_fallback": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -1405,6 +1426,9 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         }));
     }
     if let Some(list) = catalog["tools"].as_array_mut() {
+        if can_connect {
+            list.extend(tracker_connections::tools());
+        }
         list.push(json!({
             "name": "list_command_receipts",
             "description": "Read normalized command execution receipts for the current run (command ID, attempt, execution node, lifecycle state, exit code or termination reason, elapsed time, bounded sanitized output summary, and linked log artifact reference). Read-only: never replays commands or injects a second prompt.",
@@ -2219,7 +2243,8 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
     let version_match =
         capability_version_match(service_version, negotiated_client_version.as_deref());
 
-    let listed = tools(can_recall, can_read_external_sessions);
+    let can_connect = tracker_connections::authorized(scope).await;
+    let listed = tools(can_recall, can_read_external_sessions, can_connect);
     let available: Vec<String> = listed["tools"]
         .as_array()
         .map(|arr| {
@@ -2275,6 +2300,8 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
         }
     }
 
+    let collaboration =
+        tracker_connections::capabilities(scope, can_connect, refreshed, &mut unavailable).await;
     let surface_snap = scope.state.surface_bridge.snapshot().await;
     let live_subscribers = scope.state.surface_bridge.subscriber_count();
     let supported_actions: Vec<String> = surface_snap
@@ -2408,6 +2435,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
                 "scope": "agent",
                 "freshness": freshness_label
             },
+            "collaboration": collaboration,
             "schedules": {
                 "read": session_active,
                 "write": session_active,
@@ -2517,6 +2545,7 @@ async fn rpc(
         "tools/list" => tools(
             scope.recall().await.is_ok(),
             scope.can_read_external_sessions(),
+            tracker_connections::authorized(&scope).await,
         ),
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
@@ -2544,6 +2573,11 @@ async fn rpc(
                 "list_projects" => list_projects_tool(&scope, args).await,
                 "create_project" => create_project_tool(&scope, args).await,
                 "select_project" => select_project_tool(&scope, args).await,
+                name if tracker_connections::handles(name) => {
+                    let result = tracker_connections::call(&scope, name, args).await;
+                    return Json(json!({"jsonrpc":"2.0", "id":id, "result":result}))
+                        .into_response();
+                }
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -2986,13 +3020,14 @@ mod tests {
         let (err, text) = call(
             3,
             "create_schedule",
-            json!({"name": "dcc-check", "prompt": "check dcc-mcp", "every_minutes": 5}),
+            json!({"name": "dcc-check", "prompt": "check dcc-mcp", "every_minutes": 5, "notification":"silent"}),
         )
         .await;
         assert!(!err, "{text}");
         let created: Value = serde_json::from_str(&text).unwrap();
         let sched_id = created["schedule"]["id"].as_str().unwrap().to_owned();
         assert_eq!(created["schedule"]["cron"], "*/5 * * * *");
+        assert_eq!(created["schedule"]["notification"], "silent");
 
         // The scheduler reads the exact file this tool wrote.
         let stored = load_schedules(&workspace_root(&state, "buddy"));
@@ -3014,6 +3049,7 @@ mod tests {
             json!({"name": "x", "prompt": "y"}),
             json!({"name": "x", "prompt": "y", "every_minutes": 5, "cron": "*/5 * * * *"}),
             json!({"name": "x", "prompt": "y", "every_minutes": 7}),
+            json!({"name": "x", "prompt": "y", "every_minutes": 5, "notification":{"mode":"on_condition","conditions":[]}}),
             json!({"name": "x", "prompt": "y", "cron": "60 * * * *"}),
         ] {
             let (err, _) = call(5, "create_schedule", bad).await;
@@ -3025,6 +3061,10 @@ mod tests {
         assert!(err);
         let (err, text) = call(7, "list_schedules", json!({})).await;
         assert!(!err && text.contains(&sched_id));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["schedules"][0]["notification"],
+            "silent"
+        );
         let (err, _) = call(70, "list_plugins", json!({"agentId": "other"})).await;
         assert!(err, "list_plugins must reject caller-supplied agentId");
         let (err, text) = call(71, "list_plugins", json!({})).await;

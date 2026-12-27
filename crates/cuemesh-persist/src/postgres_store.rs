@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("handoff_sender.sql"),
     include_str!("issues.sql"),
     include_str!("postgres/009_task_waiting_reason.sql"),
+    include_str!("postgres/010_notification_policy.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -713,20 +714,20 @@ impl Store for PostgresStore {
         dispatch!(self, Store::check_handoff, &request)
     }
 
-    async fn admit_handoff(
+    async fn admit_handoff_turn(
         &self,
         task: &TaskRecord,
         admission: &Admission,
         new: &NewHandoff,
         fingerprint: &str,
-    ) -> Result<(), PersistError> {
+    ) -> Result<(TaskRecord, bool), PersistError> {
         let task = task.to_owned();
         let admission = admission.to_owned();
         let new = new.to_owned();
         let fingerprint = fingerprint.to_owned();
         dispatch!(
             self,
-            Store::admit_handoff,
+            Store::admit_handoff_turn,
             &task,
             &admission,
             &new,

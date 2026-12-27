@@ -24,6 +24,10 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 > `PUT /api/v1/bots/{id}/schedules/{schedule_id}`) when tools are unavailable.
 > The service token is never passed to the agent process.
 
+For interactive turns, [connect and verify a collaboration project](collaboration-connections.md)
+in Multica, GitHub or ShotGrid (Flow Production Tracking) through the same
+automation endpoint.
+
 ## A five-minute check, end to end
 
 1. Create (or reuse) a bot whose workflow runs the check with
@@ -39,6 +43,14 @@ following interval. Elapsed intervals after downtime coalesce into one.
 
 The bot's schedule is durable: a restart resumes from `next_run_at_unix`, and a
 long run cannot overlap itself.
+
+## Background notifications
+
+Set `"notification": "silent"` to keep successful results in run history
+and receive failures and requests for input or approval. Use
+[`on_condition` rules](notification-policy.md) to select cancellations,
+failures or matching result text. The setting is optional and is copied
+into each run at admission.
 
 ## Ordered runtime fallback
 

@@ -16,7 +16,9 @@ pub(crate) async fn list_watchers(
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
-    Ok(Json(json!({ "watchers": script_watcher::load_watchers(&root) })))
+    Ok(Json(
+        json!({ "watchers": script_watcher::load_watchers(&root) }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -25,6 +27,7 @@ pub(crate) struct SaveWatcherRequest {
     id: String,
     name: String,
     command: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -69,6 +72,7 @@ pub(crate) async fn save_watcher(
         id: req.id,
         name: req.name,
         command: req.command,
+        notification: req.notification,
         args: req.args,
         schedule: req.schedule,
         interval_seconds: req.interval_seconds,
@@ -104,10 +108,8 @@ pub(crate) async fn set_watcher_enabled(
     Path((agent_id, watcher_id)): Path<(String, String)>,
     Json(req): Json<EnabledRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    let item = script_watcher::set_watcher_enabled(
-        &state, &agent_id, &watcher_id, req.enabled,
-    )
-    .await?;
+    let item =
+        script_watcher::set_watcher_enabled(&state, &agent_id, &watcher_id, req.enabled).await?;
     Ok(Json(json!({ "ok": true, "watcher": item })))
 }
 
@@ -150,13 +152,9 @@ pub(crate) async fn validate_result(Json(body): Json<Value>) -> Result<Json<Valu
     let text = match body.get("stdout") {
         Some(Value::String(s)) => s.clone(),
         Some(value) => value.to_string(),
-        None => {
-            return Err(ServerError::InvalidRequest(
-                "stdout is required".into(),
-            ))
-        }
+        None => return Err(ServerError::InvalidRequest("stdout is required".into())),
     };
-    let parsed = script_watcher::parse_result_for_api(&text)
-        .map_err(ServerError::InvalidRequest)?;
+    let parsed =
+        script_watcher::parse_result_for_api(&text).map_err(ServerError::InvalidRequest)?;
     Ok(Json(json!({ "ok": true, "result": parsed })))
 }

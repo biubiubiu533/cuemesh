@@ -11,7 +11,13 @@ frontends and workers that use the same workspace database.
 | `conversation` | Inbound WeCom, Feishu or bridge turns and completed agent replies | Session with a message sequence and optional run ID |
 | `approval` | An approval request or status change | Approval and its linked session or run |
 | `run_outcome` | Background completion, failed prompt run, or terminal team result | Prompt run and session, or team run and its exact DCC instance |
-| `delivery_issue` | A Feishu transport delivery failure | Run, session and channel |
+| `delivery_issue` | A failed channel reply or notification delivery | Run, session and channel |
+
+[Notification policies](notification-policy.md) control background results.
+A filtered run can produce one matching `run_outcome` without refreshing its
+conversation. Runtime questions appear as pending `approval` items with
+`target.run_id` and `target.event_type`. Closing a question clears its pending
+count. Delivery failures are independent of result filtering.
 
 Each conversation uses one item. Imported transcripts and earlier history
 start as read. Stream deltas, heartbeats and provider probes stay out of the
@@ -38,7 +44,7 @@ If an item has `target.team_run_id`, open
 inbox item. The target also includes the bound DCC `instance_id`. Fetch the
 run by ID even when it has fallen out of the recent-runs list.
 
-DCC-MCP Desktop uses the inbox's approval projection together with the team
+DCC Buddy Desktop uses the inbox's approval projection together with the team
 run list to render its personal work report. Routine chat messages stay in
 their existing sessions. The report shows recent deliveries and items that
 need a decision, and it opens the selected team's execution receipts.

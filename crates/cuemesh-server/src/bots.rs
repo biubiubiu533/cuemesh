@@ -30,6 +30,7 @@ pub(super) fn workflow_request(config: &BotConfig) -> workflows::StartRequest {
     workflows::StartRequest {
         instance_id: config.instance_id.clone(),
         input: config.input.clone(),
+        notification: config.notification.clone(),
     }
 }
 
@@ -136,11 +137,15 @@ pub(super) async fn dispatch_due(state: &AppState, at: i64) -> Result<(), Server
             .config
             .next_run_after(at, schedule.next_run_at_unix)
             .ok_or_else(|| invalid("Saved schedule has no next occurrence"))?;
+        let mut request = workflow_request(&bot.config);
+        if let Some(policy) = &schedule.config.notification {
+            request.notification = Some(policy.clone());
+        }
         let task = match workflows::find(state, &bot.config.workflow_id) {
             Ok(workflow) => Ok(workflows::make_task(
                 format!("team_{}", Uuid::new_v4().simple()),
                 workflow,
-                &workflow_request(&bot.config),
+                &request,
                 Some(&bot),
                 Some(&schedule.id),
             )),

@@ -21,8 +21,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
     }
     connection.execute(
         &format!(
-            "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22)"
+            "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23)"
         ),
         params![
             task.id,
@@ -46,7 +46,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             task.completed_at,
             task.options_json,
             task.context,
-            task.waiting_reason
+            task.waiting_reason,
+            notification::outcome(connection, task, None)?
         ],
     )?;
     Ok(())
@@ -414,10 +415,11 @@ fn enqueue_in(
             Some(&new.source_session_id),
             new.source_run_id.as_deref(),
             &new.key,
+            idempotency.map(|(_, fingerprint)| fingerprint),
         )
     } else if task.source == "team-workflow" && task.kind == "prompt" {
         if let (Some((run, _)), Some((key, _))) = (parent, idempotency) {
-            handoff::insert(&transaction, task, None, Some(run), key)
+            handoff::insert(&transaction, task, None, Some(run), key, None)
         } else {
             Ok(())
         }
@@ -433,20 +435,6 @@ fn enqueue_in(
     admit_new(&transaction, task, admission)?;
     if let Some(new) = handoff {
         write_checkpoint(&transaction, &new.checkpoint)?;
-        let (_, fingerprint) = idempotency.ok_or(PersistError::InvalidInput(
-            "managed handoff requires a receipt",
-        ))?;
-        // Under the same write reservation as the pair check, freeze the
-        // sender even for direct assignments with no source run.
-        let written = transaction.execute(
-            "INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint)
-             SELECT h.handoff_id,s.agent_id,?2 FROM handoffs h
-             JOIN sessions s ON s.id=h.source_session_id WHERE h.target_run_id=?1",
-            params![task.id, fingerprint],
-        )?;
-        if written != 1 {
-            return Err(PersistError::Conflict("missing handoff sender"));
-        }
     } else if let Some((key, fingerprint)) = idempotency {
         transaction.execute(
             "INSERT INTO prompt_requests(session_id, key, fingerprint, task_id) VALUES (?1, ?2, ?3, ?4)",
@@ -505,6 +493,10 @@ pub(super) fn stage_attempt(
     if started(&transaction, task)? {
         return Ok(false); // A repeated start is not permission to invoke the runtime again.
     }
+    if handoff::defer_busy_wake(&transaction, task, &message.created_at)? {
+        transaction.commit()?;
+        return Ok(false);
+    }
     // A claim can outlive another run in the same session becoming uncertain, so
     // recheck here: a fenced session must not stage or dispatch a new prompt even
     // though this run still holds a valid lease.
@@ -561,7 +553,7 @@ pub(super) fn finish(
             )?;
         }
     }
-    settle(&transaction, &task, output.map(|m| m.id.as_str()))?;
+    settle(&transaction, &task, output)?;
     transaction.commit()?;
     Ok(true)
 }
@@ -848,9 +840,9 @@ fn mark_uncertain(task: &mut TaskRecord) {
 fn settle(
     connection: &Connection,
     task: &TaskRecord,
-    message_id: Option<&str>,
+    output: Option<&MessageRecord>,
 ) -> Result<(), PersistError> {
-    update_finished(connection, task, message_id)?;
+    update_finished(connection, task, output)?;
     if task.completed_at.is_some() {
         // An in-flight provider write may have landed. Never replay it, but
         // allow later untouched inputs to resume after reconciliation.
@@ -942,7 +934,7 @@ pub(super) fn merged_context_json(
 fn update_finished(
     connection: &Connection,
     task: &TaskRecord,
-    message_id: Option<&str>,
+    output: Option<&MessageRecord>,
 ) -> Result<(), PersistError> {
     let waiting_reason = if task.completed_at.is_some() {
         None
@@ -953,7 +945,7 @@ fn update_finished(
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,
-         waiting_reason = ?8, context_json = ?9 WHERE id = ?6",
+         waiting_reason = ?8, context_json = ?9, notify_outcome = ?10 WHERE id = ?6",
         params![
             task.status,
             task.run_after,
@@ -963,16 +955,22 @@ fn update_finished(
             task.id,
             task.attempts,
             waiting_reason,
-            context_json
+            context_json,
+            notification::outcome(connection, task, output)?
         ],
     )?;
     if task.status == "retry_wait" {
         handoff::transition(connection, task, "waiting", None, &task.updated_at)?;
     }
+    if task.session_id.is_some() && (task.completed_at.is_some() || task.status == "retry_wait") {
+        notification::close_requests(connection, task)?;
+    }
     if task.completed_at.is_some() {
         let event_id = task_event_id(task, terminal_event(&task.status));
         let result = if task.status == "completed" {
-            message_id.unwrap_or(&event_id)
+            output
+                .map(|message| message.id.as_str())
+                .unwrap_or(&event_id)
         } else {
             &event_id
         };

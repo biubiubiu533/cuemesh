@@ -22,7 +22,8 @@ const SERVICE_VARIABLES: [&str; 10] = [
     "DCC_MCP_DESKTOP_CUEMESH_TOKEN",
 ];
 
-const SERVICE_PREFIXES: [&str; 5] = [
+const SERVICE_PREFIXES: [&str; 6] = [
+    "CUEMESH_COLLABORATION_",
     "CUEMESH_OPENMAUSBOT_",
     "CUEMESH_WEBHOOK_",
     "CUEMESH_MULTICA_",
@@ -212,6 +213,8 @@ mod tests {
             "CUEMESH_WEBHOOK_GITHUB",
             "CUEMESH_MULTICA_INSTANCES",
             "cuemesh_multica_token_studio",
+            "CUEMESH_COLLABORATION_PROFILES",
+            "cuemesh_collaboration_token_studio",
             "CUEMESH_SUBSCRIPTION_GRANTS_FILE",
             "cuemesh_subscription_relay_token",
             "CUEMESH_SYNC_NODE_TOKEN",
