@@ -1080,7 +1080,10 @@ pub(super) async fn query_plugin_availability(
             transport: Some(REMOTE_TRANSPORT.to_string()),
             source: Some("installed".to_string()),
             workspace: None,
-            extra: std::collections::BTreeMap::new(),
+            extra: std::collections::BTreeMap::from([
+                ("endpoint".into(), json!(plugin.endpoint)),
+                ("version".into(), json!(plugin.version)),
+            ]),
         };
         let transport_supported =
             crate::plugin_capability::transport_supported(&directory, agent_id, &synth_entry);
