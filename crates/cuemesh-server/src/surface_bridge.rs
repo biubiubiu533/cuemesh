@@ -66,6 +66,8 @@ pub struct SurfaceHotspotItem {
     pub published_at: Option<String>,
     #[serde(default)]
     pub liked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -122,6 +124,7 @@ pub struct SurfaceBridgeRegistry {
     snapshot: Arc<Mutex<Option<SurfaceSnapshot>>>,
     history: Arc<Mutex<(u64, Vec<SurfaceActionEvent>)>>,
     tx: broadcast::Sender<SurfaceActionEvent>,
+    pub(crate) read_state_lock: Arc<Mutex<()>>,
 }
 
 impl Default for SurfaceBridgeRegistry {
@@ -131,6 +134,7 @@ impl Default for SurfaceBridgeRegistry {
             snapshot: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new((0, Vec::new()))),
             tx,
+            read_state_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -252,6 +256,79 @@ impl SurfaceBridgeRegistry {
             }
         }
         false
+    }
+
+    pub async fn set_hotspot_read_in_snapshot(&self, id: &str, read: bool) -> bool {
+        let target = id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let mut guard = self.snapshot.lock().await;
+        if let Some(snap) = guard.as_mut() {
+            if let Some(item) = snap
+                .hotspots
+                .iter_mut()
+                .find(|item| item.id.trim() == target)
+            {
+                item.read = Some(read);
+                snap.updated_at = now();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn dispatch_with_state(
+        &self,
+        state: &AppState,
+        action: &str,
+        params: Value,
+        agent_id: Option<String>,
+        run_id: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<(SurfaceActionEvent, usize), ServerError> {
+        let validated_params = validate_surface_action(action, params)?;
+        let mut guard = self.history.lock().await;
+        if action == "set_hotspot_like" {
+            if let (Some(id), Some(liked)) = (
+                validated_params.get("id").and_then(Value::as_str),
+                validated_params.get("liked").and_then(Value::as_bool),
+            ) {
+                let updated = self.set_hotspot_liked(id, liked).await;
+                if !updated && id.starts_with("feed_") {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "set_hotspot_like is not supported for native feed item '{id}'"
+                    )));
+                }
+            }
+        } else if action == "set_hotspot_read" {
+            if let (Some(id), Some(read)) = (
+                validated_params.get("id").and_then(Value::as_str),
+                validated_params.get("read").and_then(Value::as_bool),
+            ) {
+                hotspot_read_state::set_read_state(state, id, read).await?;
+                self.set_hotspot_read_in_snapshot(id, read).await;
+            }
+        }
+        guard.0 += 1;
+        let ev = SurfaceActionEvent {
+            seq: guard.0,
+            id: format!("act_{}", Uuid::new_v4().simple()),
+            action: action.to_owned(),
+            params: validated_params,
+            agent_id,
+            run_id,
+            session_id,
+            created_at: now(),
+        };
+        guard.1.push(ev.clone());
+        if guard.1.len() > MAX_ACTION_HISTORY {
+            let drain = guard.1.len() - MAX_ACTION_HISTORY;
+            guard.1.drain(0..drain);
+        }
+        let delivered = self.tx.send(ev.clone()).unwrap_or(0);
+        drop(guard);
+        Ok((ev, delivered))
     }
 
     pub fn subscriber_count(&self) -> usize {
@@ -484,21 +561,7 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
             Ok(json!({ "query": query }))
         }
         "set_hotspot_like" => {
-            let id = obj
-                .get("id")
-                .or_else(|| obj.get("item_id"))
-                .or_else(|| obj.get("itemId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.chars().count() <= 128
-                        && !s.chars().any(char::is_control)
-                        && !contains_credential_assignment(s)
-                })
-                .ok_or_else(|| {
-                    ServerError::InvalidRequest("set_hotspot_like requires a valid `id`".into())
-                })?;
+            let id = validate_hotspot_id(&obj, "set_hotspot_like")?;
             let liked = obj.get("liked").and_then(Value::as_bool).ok_or_else(|| {
                 ServerError::InvalidRequest(
                     "set_hotspot_like requires explicit boolean `liked`".into(),
@@ -506,11 +569,39 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
             })?;
             Ok(json!({ "id": id, "liked": liked }))
         }
+        "set_hotspot_read" => {
+            let id = validate_hotspot_id(&obj, "set_hotspot_read")?;
+            let read = obj.get("read").and_then(Value::as_bool).ok_or_else(|| {
+                ServerError::InvalidRequest(
+                    "set_hotspot_read requires explicit boolean `read`".into(),
+                )
+            })?;
+            Ok(json!({ "id": id, "read": read }))
+        }
         "schedules_updated" => Ok(Value::Object(obj)),
         other => Err(ServerError::InvalidRequest(format!(
             "Unsupported desktop UI action '{other}'"
         ))),
     }
+}
+
+fn validate_hotspot_id(
+    obj: &serde_json::Map<String, Value>,
+    action: &str,
+) -> Result<String, ServerError> {
+    obj.get("id")
+        .or_else(|| obj.get("item_id"))
+        .or_else(|| obj.get("itemId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars().count() <= 128
+                && !s.chars().any(char::is_control)
+                && !contains_credential_assignment(s)
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| ServerError::InvalidRequest(format!("{action} requires a valid `id`")))
 }
 
 fn contains_credential_assignment(value: &str) -> bool {
@@ -566,11 +657,16 @@ pub(crate) fn sort_and_dedup_hotspots(items: &mut Vec<SurfaceHotspotItem>) {
                 .and_then(superagent::parse_timestamp_ms);
             let liked = existing.liked || item.liked;
             if (incoming_ts.is_some(), incoming_ts) > (existing_ts.is_some(), existing_ts) {
+                let read = item.read.or(existing.read);
                 let mut newer = item;
                 newer.liked = liked;
+                newer.read = read;
                 *existing = newer;
             } else {
                 existing.liked = liked;
+                if existing.read.is_none() {
+                    existing.read = item.read;
+                }
                 if existing.summary.is_none() {
                     existing.summary = item.summary;
                 }
@@ -611,6 +707,7 @@ pub(crate) async fn query_hotspots_core(
     topic: Option<&str>,
     limit: usize,
     sort_mode: Option<&str>,
+    unread_only: bool,
 ) -> Value {
     let cap = limit.clamp(1, MAX_HOTSPOTS);
     let q_low = query.unwrap_or("").trim().to_lowercase();
@@ -618,9 +715,12 @@ pub(crate) async fn query_hotspots_core(
     let sort = sort_mode.unwrap_or("latest");
 
     let snapshot = state.surface_bridge.snapshot().await;
-    let mut ranked: Vec<(Option<i64>, bool, String, Value)> = Vec::new();
+    let read_states = hotspot_read_state::load_read_states(state);
+    let mut ranked: Vec<(Option<i64>, bool, Option<bool>, String, Value)> = Vec::new();
     let mut seen_titles: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
+    let mut known_unread: usize = 0;
+    let mut unknown_read_count: usize = 0;
 
     if let Some(snap) = snapshot.as_ref() {
         for item in &snap.hotspots {
@@ -651,6 +751,17 @@ pub(crate) async fn query_hotspots_core(
                 .to_ascii_lowercase();
             let title_key = item.title.trim().to_ascii_lowercase();
             seen_titles.insert((src_key, title_key));
+            let effective_read = item
+                .read
+                .or_else(|| read_states.get(item.id.trim()).map(|e| e.read));
+            match effective_read {
+                Some(false) => known_unread += 1,
+                Some(true) => {}
+                None => unknown_read_count += 1,
+            }
+            if unread_only && effective_read != Some(false) {
+                continue;
+            }
             let ts_ms = item
                 .published_at
                 .as_deref()
@@ -659,6 +770,7 @@ pub(crate) async fn query_hotspots_core(
             ranked.push((
                 ts_ms,
                 item.liked,
+                effective_read,
                 raw_ts,
                 json!({
                     "id": item.id,
@@ -670,6 +782,7 @@ pub(crate) async fn query_hotspots_core(
                     "publishedAt": item.published_at,
                     "publishedAtMs": ts_ms,
                     "liked": item.liked,
+                    "read": effective_read,
                     "origin": "desktop_feed",
                 }),
             ));
@@ -704,6 +817,16 @@ pub(crate) async fn query_hotspots_core(
             if !seen_titles.insert((src_key, title_key)) {
                 continue;
             }
+            let feed_id = format!("feed_{}", entry.seq);
+            let effective_read = read_states.get(&feed_id).map(|e| e.read);
+            match effective_read {
+                Some(false) => known_unread += 1,
+                Some(true) => {}
+                None => unknown_read_count += 1,
+            }
+            if unread_only && effective_read != Some(false) {
+                continue;
+            }
             let ts_ms = if entry.observed_at_ms > 0 {
                 Some(entry.observed_at_ms)
             } else {
@@ -716,9 +839,10 @@ pub(crate) async fn query_hotspots_core(
             ranked.push((
                 ts_ms,
                 highlighted,
+                effective_read,
                 entry.created_at.clone(),
                 json!({
-                    "id": format!("feed_{}", entry.seq),
+                    "id": feed_id,
                     "title": inner.title,
                     "summary": inner.body.chars().take(360).collect::<String>(),
                     "topicTag": inner.kind,
@@ -727,6 +851,7 @@ pub(crate) async fn query_hotspots_core(
                     "publishedAt": entry.created_at,
                     "publishedAtMs": ts_ms,
                     "liked": highlighted,
+                    "read": effective_read,
                     "origin": "cuemesh_feed",
                 }),
             ));
@@ -738,17 +863,24 @@ pub(crate) async fn query_hotspots_core(
             b.1.cmp(&a.1)
                 .then_with(|| b.0.is_some().cmp(&a.0.is_some()))
                 .then_with(|| b.0.cmp(&a.0))
-                .then_with(|| superagent::compare_created_at_desc(&a.2, &b.2))
+                .then_with(|| superagent::compare_created_at_desc(&a.3, &b.3))
         }),
         _ => ranked.sort_by(|a, b| {
             b.0.is_some()
                 .cmp(&a.0.is_some())
                 .then_with(|| b.0.cmp(&a.0))
-                .then_with(|| superagent::compare_created_at_desc(&a.2, &b.2))
+                .then_with(|| superagent::compare_created_at_desc(&a.3, &b.3))
         }),
     }
+    let total_count = ranked.len();
     ranked.truncate(cap);
-    let items: Vec<Value> = ranked.into_iter().map(|(_, _, _, v)| v).collect();
+    let items: Vec<Value> = ranked.into_iter().map(|(_, _, _, _, v)| v).collect();
+    let read_state_known = unknown_read_count == 0;
+    let unread_count = if read_state_known {
+        Some(known_unread)
+    } else {
+        None
+    };
 
     let subscriptions = snapshot
         .as_ref()
@@ -757,7 +889,13 @@ pub(crate) async fn query_hotspots_core(
 
     json!({
         "sort": sort,
+        "unreadOnly": unread_only,
         "count": items.len(),
+        "totalCount": total_count,
+        "unreadCount": unread_count,
+        "knownUnreadCount": known_unread,
+        "unknownReadCount": unknown_read_count,
+        "readStateKnown": read_state_known,
         "updatedAt": snapshot.as_ref().map(|s| s.updated_at.clone()),
         "clientConnected": state.surface_bridge.subscriber_count() > 0 || snapshot.is_some(),
         "subscriptions": subscriptions,
@@ -778,16 +916,22 @@ pub(super) async fn get_client_state(
 
 pub(super) async fn update_client_state(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(incoming): Json<SurfaceSnapshot>,
-) -> Json<Value> {
+    Json(mut incoming): Json<SurfaceSnapshot>,
+) -> Result<Json<Value>, ServerError> {
+    let mut sanitized_ids = incoming.hotspots;
+    for item in &mut sanitized_ids {
+        item.id = clamp_text(&item.id, 128);
+    }
+    hotspot_read_state::sync_read_states_from_snapshot(&state, &mut sanitized_ids).await?;
+    incoming.hotspots = sanitized_ids;
     let saved = state.surface_bridge.update_snapshot(incoming).await;
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "updatedAt": saved.updated_at,
         "hotspotCount": saved.hotspots.len(),
         "tabCount": saved.open_tabs.len(),
         "dccCount": saved.online_dccs.len(),
-    }))
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -810,7 +954,8 @@ pub(super) async fn post_client_action(
 ) -> Result<Json<Value>, ServerError> {
     let (ev, delivered) = state
         .surface_bridge
-        .dispatch(
+        .dispatch_with_state(
+            &state,
             req.action.trim(),
             req.params,
             req.agent_id,
@@ -1164,5 +1309,351 @@ mod tests {
             "dispatch must update snapshot before broadcast"
         );
         assert!(!snap.hotspots[1].liked);
+    }
+
+    async fn make_hotspot_test_state(root: &std::path::Path) -> AppState {
+        let db = root.join("cuemesh.db");
+        let relational = cuemesh_persist::RelationalStore::open(&db).unwrap();
+        relational.migrate().await.unwrap();
+        let store: Arc<dyn crate::Store> = Arc::new(relational);
+        let manifest_dir = root.join("manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: test-hotspots
+agents:
+  - id: muse
+    type: model-api
+    name: Muse
+    model: muse-wonder-1.0
+    entrypoints:
+      model:
+        base_url: https://api.example.invalid/v1
+        token_env: CUEMESH_TEST_MODEL_KEY
+        protocol: responses
+    capabilities:
+      sessions: supported
+"#,
+        )
+        .unwrap();
+        let set = cuemesh_manifest::ManifestSet::load(&manifest_dir).unwrap();
+        let directory = cuemesh_core::Directory::new(set);
+        AppState::new(
+            directory,
+            store,
+            "local",
+            "127.0.0.1:0",
+            Some("hotspot-token".into()),
+        )
+        .unwrap()
+        .with_personal_directory(root.join("personal"))
+        .with_accounts_directory(root.join("accounts"))
+    }
+
+    #[tokio::test]
+    async fn hotspot_read_state_counts_filters_idempotency_legacy_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+
+        // Validation guards: explicit boolean `read` and safe non-empty `id`.
+        assert!(validate_surface_action("set_hotspot_read", json!({ "id": "h1" })).is_err());
+        assert!(
+            validate_surface_action("set_hotspot_read", json!({ "id": " ", "read": true }))
+                .is_err()
+        );
+        assert!(validate_surface_action(
+            "set_hotspot_read",
+            json!({ "id": "token=secret", "read": true })
+        )
+        .is_err());
+        assert_eq!(
+            validate_surface_action("set_hotspot_read", json!({ "id": "h1", "read": true }))
+                .unwrap(),
+            json!({ "id": "h1", "read": true })
+        );
+
+        // Legacy client omits `read` on all 3 items -> explicit unknown, NOT 0 or 3 unread.
+        state
+            .surface_bridge
+            .update_snapshot(SurfaceSnapshot {
+                client_id: "legacy-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "legacy-1".into(),
+                        title: "Legacy One".into(),
+                        topic_tag: Some("Blender".into()),
+                        published_at: Some("2026-12-27T10:00:00Z".into()),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "legacy-2".into(),
+                        title: "Legacy Two".into(),
+                        topic_tag: Some("Maya".into()),
+                        published_at: Some("2026-12-27T09:00:00Z".into()),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "legacy-3".into(),
+                        title: "Legacy Three".into(),
+                        topic_tag: Some("Blender".into()),
+                        published_at: Some("2026-12-27T08:00:00Z".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .await;
+
+        let legacy = query_hotspots_core(&state, None, None, 1, None, false).await;
+        assert_eq!(legacy["count"], 1);
+        assert_eq!(legacy["totalCount"], 3);
+        assert!(
+            legacy["unreadCount"].is_null(),
+            "legacy unknown must not report 0"
+        );
+        assert_eq!(legacy["knownUnreadCount"], 0);
+        assert_eq!(legacy["unknownReadCount"], 3);
+        assert_eq!(legacy["readStateKnown"], false);
+        assert!(legacy["hotspots"][0]["read"].is_null());
+
+        let legacy_unread_only = query_hotspots_core(&state, None, None, 10, None, true).await;
+        assert_eq!(legacy_unread_only["count"], 0);
+        assert_eq!(legacy_unread_only["totalCount"], 0);
+        assert!(legacy_unread_only["unreadCount"].is_null());
+        assert_eq!(legacy_unread_only["unknownReadCount"], 3);
+        assert_eq!(legacy_unread_only["readStateKnown"], false);
+        assert!(
+            !hotspot_read_state::state_file_path(&state).exists(),
+            "read-only queries must never write read-state storage"
+        );
+
+        // Modern client pushes 3 items (2 unread, 1 read); limit=1 must still report 2 unread.
+        let mut modern_items = vec![
+            SurfaceHotspotItem {
+                id: "h1".into(),
+                title: "Blender 5.1".into(),
+                topic_tag: Some("Blender".into()),
+                published_at: Some("2026-12-27T12:00:00Z".into()),
+                liked: false,
+                read: Some(false),
+                ..Default::default()
+            },
+            SurfaceHotspotItem {
+                id: "h2".into(),
+                title: "Maya USD Update".into(),
+                topic_tag: Some("Maya".into()),
+                published_at: Some("2026-12-27T11:00:00Z".into()),
+                liked: true,
+                read: Some(false),
+                ..Default::default()
+            },
+            SurfaceHotspotItem {
+                id: "h3".into(),
+                title: "Blender Addon Guide".into(),
+                topic_tag: Some("Blender".into()),
+                published_at: Some("2026-12-27T10:00:00Z".into()),
+                liked: false,
+                read: Some(true),
+                ..Default::default()
+            },
+        ];
+        hotspot_read_state::sync_read_states_from_snapshot(&state, &mut modern_items)
+            .await
+            .unwrap();
+        state
+            .surface_bridge
+            .update_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                hotspots: modern_items,
+                ..Default::default()
+            })
+            .await;
+
+        let page1 = query_hotspots_core(&state, None, None, 1, None, false).await;
+        assert_eq!(page1["count"], 1);
+        assert_eq!(page1["totalCount"], 3);
+        assert_eq!(page1["unreadCount"], 2);
+        assert_eq!(page1["unknownReadCount"], 0);
+        assert_eq!(page1["readStateKnown"], true);
+        assert_eq!(page1["hotspots"][0]["id"], "h1");
+        assert_eq!(page1["hotspots"][0]["read"], false);
+        assert_eq!(page1["hotspots"][0]["liked"], false);
+
+        // Topic filter + unread_only: Blender has h1 (unread) and h3 (read) -> 1 unread.
+        let blender = query_hotspots_core(&state, None, Some("Blender"), 1, None, false).await;
+        assert_eq!(blender["count"], 1);
+        assert_eq!(blender["totalCount"], 2);
+        assert_eq!(blender["unreadCount"], 1);
+
+        let unread_only = query_hotspots_core(&state, None, None, 10, None, true).await;
+        assert_eq!(unread_only["count"], 2);
+        assert_eq!(unread_only["totalCount"], 2);
+        assert_eq!(unread_only["unreadCount"], 2);
+        assert_eq!(unread_only["hotspots"][0]["id"], "h1");
+        assert_eq!(unread_only["hotspots"][1]["id"], "h2");
+
+        // Mark h1 read -> unreadCount becomes 1; repeat mark read stays 1; liked untouched.
+        state
+            .surface_bridge
+            .dispatch_with_state(
+                &state,
+                "set_hotspot_read",
+                json!({ "id": "h1", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let after_mark = query_hotspots_core(&state, None, None, 1, None, false).await;
+        assert_eq!(after_mark["unreadCount"], 1);
+        assert_eq!(after_mark["hotspots"][0]["read"], true);
+        assert_eq!(after_mark["hotspots"][0]["liked"], false);
+
+        // Repeat identical set_hotspot_read(true) must be idempotent.
+        state
+            .surface_bridge
+            .dispatch_with_state(
+                &state,
+                "set_hotspot_read",
+                json!({ "id": "h1", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            query_hotspots_core(&state, None, None, 1, None, false).await["unreadCount"],
+            1
+        );
+
+        // Restore h1 unread -> unreadCount returns to 2.
+        state
+            .surface_bridge
+            .dispatch_with_state(
+                &state,
+                "set_hotspot_read",
+                json!({ "id": "h1", "read": false }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            query_hotspots_core(&state, None, None, 1, None, false).await["unreadCount"],
+            2
+        );
+
+        // Mark both unread items read -> explicit 0 unread, readStateKnown == true.
+        for id in ["h1", "h2"] {
+            state
+                .surface_bridge
+                .dispatch_with_state(
+                    &state,
+                    "set_hotspot_read",
+                    json!({ "id": id, "read": true }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let all_read = query_hotspots_core(&state, None, None, 1, None, false).await;
+        assert_eq!(all_read["unreadCount"], 0);
+        assert_eq!(all_read["unknownReadCount"], 0);
+        assert_eq!(all_read["readStateKnown"], true);
+        let all_read_unread_only = query_hotspots_core(&state, None, None, 10, None, true).await;
+        assert_eq!(all_read_unread_only["count"], 0);
+        assert_eq!(all_read_unread_only["totalCount"], 0);
+        assert_eq!(all_read_unread_only["unreadCount"], 0);
+
+        // set_hotspot_like does not alter `read`; set_hotspot_read supports `feed_*` items.
+        state
+            .surface_bridge
+            .dispatch_with_state(
+                &state,
+                "set_hotspot_like",
+                json!({ "id": "h1", "liked": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let after_like = query_hotspots_core(&state, None, None, 1, None, false).await;
+        assert_eq!(after_like["hotspots"][0]["liked"], true);
+        assert_eq!(after_like["hotspots"][0]["read"], true);
+        assert!(state
+            .surface_bridge
+            .dispatch_with_state(
+                &state,
+                "set_hotspot_read",
+                json!({ "id": "feed_42", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+
+        // Simulated server restart + refresh with `read: None` preserves persisted state.
+        let restarted = make_hotspot_test_state(tmp.path()).await;
+        let mut refreshed = vec![
+            SurfaceHotspotItem {
+                id: "h1".into(),
+                title: "Blender 5.1".into(),
+                published_at: Some("2026-12-27T12:00:00Z".into()),
+                read: None,
+                ..Default::default()
+            },
+            SurfaceHotspotItem {
+                id: "h2".into(),
+                title: "Maya USD Update".into(),
+                published_at: Some("2026-12-27T11:00:00Z".into()),
+                read: None,
+                ..Default::default()
+            },
+            SurfaceHotspotItem {
+                id: "h3".into(),
+                title: "Blender Addon Guide".into(),
+                published_at: Some("2026-12-27T10:00:00Z".into()),
+                read: None,
+                ..Default::default()
+            },
+        ];
+        hotspot_read_state::sync_read_states_from_snapshot(&restarted, &mut refreshed)
+            .await
+            .unwrap();
+        restarted
+            .surface_bridge
+            .update_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                hotspots: refreshed,
+                ..Default::default()
+            })
+            .await;
+        let after_restart = query_hotspots_core(&restarted, None, None, 10, None, false).await;
+        assert_eq!(after_restart["unreadCount"], 0);
+        assert_eq!(after_restart["readStateKnown"], true);
+        assert_eq!(after_restart["hotspots"][0]["read"], true);
+        assert_eq!(after_restart["hotspots"][1]["read"], true);
+        assert_eq!(after_restart["hotspots"][2]["read"], true);
+
+        // Read-only query stays side-effect-free on the restarted instance.
+        let _ = query_hotspots_core(&restarted, None, None, 1, None, false).await;
+        assert_eq!(
+            query_hotspots_core(&restarted, None, None, 1, None, false).await["unreadCount"],
+            0
+        );
     }
 }

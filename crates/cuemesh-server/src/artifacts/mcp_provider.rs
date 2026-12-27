@@ -2087,7 +2087,15 @@ async fn call_super_surface(
                 .unwrap_or(15)
                 .clamp(1, 60) as usize;
             let sort = args.get("sort").and_then(Value::as_str);
-            Ok(surface_bridge::query_hotspots_core(state, query, topic, limit, sort).await)
+            let unread_only = args
+                .get("unread_only")
+                .or_else(|| args.get("unreadOnly"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(
+                surface_bridge::query_hotspots_core(state, query, topic, limit, sort, unread_only)
+                    .await,
+            )
         }
         "dispatch" => {
             let ui_action = args
@@ -2106,7 +2114,7 @@ async fn call_super_surface(
                 .filter(|s| !s.is_empty());
             let (ev, delivered) = state
                 .surface_bridge
-                .dispatch(ui_action, params, caller, None, None)
+                .dispatch_with_state(state, ui_action, params, caller, None, None)
                 .await?;
             record_mcp_audit(
                 state,

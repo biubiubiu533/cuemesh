@@ -354,6 +354,8 @@ struct ListHotspotsArgs {
     limit: Option<usize>,
     #[serde(default)]
     sort: Option<String>,
+    #[serde(default)]
+    unread_only: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -404,6 +406,8 @@ struct ControlDesktopUiArgs {
     id: Option<String>,
     #[serde(default)]
     liked: Option<bool>,
+    #[serde(default)]
+    read: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -807,7 +811,8 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "toggle_sidebar",
             "switch_workspace_mode",
             "refresh_feed",
-            "set_hotspot_like"
+            "set_hotspot_like",
+            "set_hotspot_read"
         ]
     }))
 }
@@ -824,6 +829,7 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         request.topic.as_deref(),
         request.limit.unwrap_or(15),
         request.sort.as_deref(),
+        request.unread_only.unwrap_or(false),
     )
     .await)
 }
@@ -850,11 +856,13 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
         "query": request.query,
         "id": request.id,
         "liked": request.liked,
+        "read": request.read,
     });
     let (ev, delivered) = scope
         .state
         .surface_bridge
-        .dispatch(
+        .dispatch_with_state(
+            &scope.state,
             action,
             params,
             Some(scope.agent.clone()),
@@ -1022,14 +1030,15 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         },
         {
             "name": "list_hotspots",
-            "description": "Read the user's current curated Feed / Hotspots and subscribed topics synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Returns stable item `id`s, explicit `liked` state, and `subscriptions`. Supports optional keyword `query`, `topic` filter, and `limit`.",
+            "description": "Read the user's current curated Feed / Hotspots and subscribed topics synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Returns stable item `id`s, explicit `liked` state, per-item `read` state (`true`, `false`, or `null` when unknown from a legacy client), `totalCount`, `unreadCount` (null when any matching item's read state is unknown), `unknownReadCount`, `readStateKnown`, and `subscriptions`. Supports optional keyword `query`, `topic` filter, `unread_only`, and `limit` (unread counts are never truncated by `limit`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Optional keyword filter across hotspot title, summary, topic, and source"},
                     "topic": {"type": "string", "description": "Optional topic tag filter (e.g. Blender, Maya, AI, MCP)"},
                     "limit": {"type": "integer", "description": "Maximum hotspot items to return (1-60, default 15)"},
-                    "sort": {"type": "string", "enum": ["latest", "liked_first"], "description": "Deterministic ordering: 'latest' (default) sorts by parsed UTC timestamp DESC; 'liked_first' pins liked/highlighted items first."}
+                    "sort": {"type": "string", "enum": ["latest", "liked_first"], "description": "Deterministic ordering: 'latest' (default) sorts by parsed UTC timestamp DESC; 'liked_first' pins liked/highlighted items first."},
+                    "unread_only": {"type": "boolean", "description": "When true, return only hotspots explicitly known to be unread (`read: false`). Unknown legacy items are excluded."}
                 },
                 "additionalProperties": false
             },
@@ -1037,13 +1046,13 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         },
         {
             "name": "control_desktop_ui",
-            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); or explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`).",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`); or explicitly set a hotspot's read/unread state by stable ID (`set_hotspot_read` with `id` and boolean `read`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"]
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like", "set_hotspot_read"]
                     },
                     "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
                     "file_path": {"type": "string", "description": "Local file path for `open_file`"},
@@ -1054,8 +1063,9 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
                     "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
                     "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"},
-                    "id": {"type": "string", "description": "Stable hotspot item ID for `set_hotspot_like`"},
-                    "liked": {"type": "boolean", "description": "Explicit like state (never toggles on retry) for `set_hotspot_like`"}
+                    "id": {"type": "string", "description": "Stable hotspot item ID for `set_hotspot_like` or `set_hotspot_read`"},
+                    "liked": {"type": "boolean", "description": "Explicit like state (never toggles on retry) for `set_hotspot_like`"},
+                    "read": {"type": "boolean", "description": "Explicit read state (never toggles on retry) for `set_hotspot_read`"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
