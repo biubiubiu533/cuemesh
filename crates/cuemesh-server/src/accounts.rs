@@ -412,27 +412,7 @@ impl AccountRegistry {
                 "account '{id}' already exists"
             )));
         }
-        if base_dir
-            .join("accounts.json")
-            .try_exists()
-            .map_err(|_| ServerError::Unavailable("cannot check account registry".into()))?
-        {
-            let existing = load_records_from_dir(&base_dir).ok_or_else(|| {
-                ServerError::Unavailable("cannot read the existing account registry".into())
-            })?;
-            if existing.len() != guard.len()
-                || existing.iter().any(|(key, record)| {
-                    guard.get(key).is_none_or(|current| {
-                        current.updated_at != record.updated_at
-                            || current.token_hash != record.token_hash
-                    })
-                })
-            {
-                return Err(ServerError::Conflict(
-                    "account registry changed on disk; reload before provisioning".into(),
-                ));
-            }
-        }
+        let _lease = lock_registry(&base_dir, &guard)?;
         if root_dir
             .try_exists()
             .map_err(|_| ServerError::Unavailable("cannot check account directory".into()))?
@@ -476,40 +456,49 @@ impl AccountRegistry {
             secrets: secrets_plain,
         };
         let view = AccountPublicView::from_record(&record, secrets.keys().cloned().collect());
-        guard.insert(id.to_string(), record);
-        if let Err(error) = save_records_to_dir(&base_dir, &guard) {
-            guard.remove(id);
-            return Err(error);
-        }
+        publish_record(&base_dir, &mut guard, record)?;
         Ok((view, plaintext))
     }
 
-    pub fn rotate_token(&self, id: &str) -> Result<String, ServerError> {
+    fn update_record<T>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut AccountRecord) -> Result<T, ServerError>,
+    ) -> Result<T, ServerError> {
         let base_dir = self.effective_base_dir()?;
-        let plaintext = format!(
-            "{ACCOUNT_TOKEN_PREFIX}{id}_{}{}",
-            Uuid::new_v4().simple(),
-            Uuid::new_v4().simple()
-        );
         let mut guard = self
             .records
             .write()
             .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
-        let rec = guard
-            .get_mut(id)
+        let mut next = guard
+            .get(id)
+            .cloned()
             .ok_or_else(|| ServerError::NotFound(format!("account '{id}' not found")))?;
-        if rec.revoked {
-            return Err(ServerError::InvalidRequest(format!(
-                "account '{id}' is revoked"
-            )));
-        }
-        rec.token_hash = sha256_hex(&plaintext);
-        let cutoff = Utc::now().timestamp();
-        rec.external_revoked_through =
-            Some(rec.external_revoked_through.unwrap_or(cutoff).max(cutoff));
-        rec.updated_at = now();
-        save_records_to_dir(&base_dir, &guard)?;
-        Ok(plaintext)
+        let _lease = lock_registry(&base_dir, &guard)?;
+        let result = edit(&mut next)?;
+        publish_record(&base_dir, &mut guard, next)?;
+        Ok(result)
+    }
+
+    pub fn rotate_token(&self, id: &str) -> Result<String, ServerError> {
+        self.update_record(id, |rec| {
+            if rec.revoked {
+                return Err(ServerError::InvalidRequest(format!(
+                    "account '{id}' is revoked"
+                )));
+            }
+            let plaintext = format!(
+                "{ACCOUNT_TOKEN_PREFIX}{id}_{}{}",
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
+            );
+            rec.token_hash = sha256_hex(&plaintext);
+            let cutoff = Utc::now().timestamp();
+            rec.external_revoked_through =
+                Some(rec.external_revoked_through.unwrap_or(cutoff).max(cutoff));
+            rec.updated_at = now();
+            Ok(plaintext)
+        })
     }
 
     pub async fn update_secrets(
@@ -519,16 +508,8 @@ impl AccountRegistry {
         inherit_host_secrets: Option<bool>,
     ) -> Result<AccountPublicView, ServerError> {
         validate_secrets(&secrets)?;
-        let base_dir = self.effective_base_dir()?;
         let mut envs = self.envs.lock().await;
-        let (view, inherit, generation) = {
-            let mut guard = self
-                .records
-                .write()
-                .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
-            let rec = guard
-                .get_mut(id)
-                .ok_or_else(|| ServerError::NotFound(format!("account '{id}' not found")))?;
+        let (view, inherit, generation) = self.update_record(id, |rec| {
             // See `create_account`: an unencrypted bundle must still be stored.
             let (secrets_enc, secrets_plain) = match encrypt_secrets(&secrets)? {
                 Some(encoded) => (Some(encoded), BTreeMap::new()),
@@ -542,11 +523,8 @@ impl AccountRegistry {
             }
             rec.updated_at = now();
             let view = AccountPublicView::from_record(rec, secrets.keys().cloned().collect());
-            let inherit = rec.inherit_host_secrets;
-            let generation = rec.generation;
-            save_records_to_dir(&base_dir, &guard)?;
-            (view, inherit, generation)
-        };
+            Ok((view, rec.inherit_host_secrets, rec.generation))
+        })?;
         if let Some(env) = envs.get_mut(id) {
             *env.scope
                 .account_secrets
@@ -564,19 +542,12 @@ impl AccountRegistry {
 
     pub async fn revoke_account(&self, id: &str, purge: bool) -> Result<(), ServerError> {
         let base_dir = self.effective_base_dir()?;
-        {
-            let mut guard = self
-                .records
-                .write()
-                .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
-            let rec = guard
-                .get_mut(id)
-                .ok_or_else(|| ServerError::NotFound(format!("account '{id}' not found")))?;
+        self.update_record(id, |rec| {
             rec.revoked = true;
             rec.generation = Uuid::new_v4();
             rec.updated_at = now();
-            save_records_to_dir(&base_dir, &guard)?;
-        }
+            Ok(())
+        })?;
         let account_scope = self.envs.lock().await.get(id).map(|env| env.scope.clone());
         if let Some(scope) = account_scope {
             scope.live_calls.stop_all().await;
@@ -865,37 +836,106 @@ fn load_records_from_dir(dir: &FsPath) -> Option<HashMap<String, AccountRecord>>
     let path = dir.join("accounts.json");
     let raw = fs::read_to_string(path).ok()?;
     let list: Vec<AccountRecord> = serde_json::from_str(&raw).ok()?;
-    Some(list.into_iter().map(|r| (r.id.clone(), r)).collect())
+    let mut records = HashMap::new();
+    for record in list {
+        validate_account_id(&record.id).ok()?;
+        if records.insert(record.id.clone(), record).is_some() {
+            return None;
+        }
+    }
+    Some(records)
 }
 
-fn save_records_to_dir(
+/// Serialize writers sharing an account directory, even when they use
+/// different service homes. The lock lives beside the replaceable JSON file.
+fn lock_registry(
     dir: &FsPath,
-    records: &HashMap<String, AccountRecord>,
-) -> Result<(), ServerError> {
+    current: &HashMap<String, AccountRecord>,
+) -> Result<fs::File, ServerError> {
     fs::create_dir_all(dir).map_err(|err| {
         ServerError::Unavailable(format!("failed to create accounts directory: {err}"))
     })?;
-    let mut list: Vec<&AccountRecord> = records.values().collect();
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".accounts.lock"))
+        .map_err(|_| ServerError::Unavailable("cannot open account registry lock".into()))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            ServerError::Conflict("another account update is in progress".into())
+        }
+        std::fs::TryLockError::Error(_) => {
+            ServerError::Unavailable("cannot lock account registry".into())
+        }
+    })?;
+    let exists = dir
+        .join("accounts.json")
+        .try_exists()
+        .map_err(|_| ServerError::Unavailable("cannot check account registry".into()))?;
+    let unchanged = if exists {
+        let saved = load_records_from_dir(dir).ok_or_else(|| {
+            ServerError::Unavailable("cannot read the existing account registry".into())
+        })?;
+        // Compare all persisted fields. The per-process generation is skipped
+        // by serde and must not invalidate an otherwise identical registry.
+        serde_json::to_value(saved)? == serde_json::to_value(current)?
+    } else {
+        current.is_empty()
+    };
+    if !unchanged {
+        return Err(ServerError::Conflict(
+            "account registry changed on disk; reload before updating".into(),
+        ));
+    }
+    Ok(file)
+}
+
+/// Publish the new credential to this process only after the file commit.
+fn publish_record(
+    dir: &FsPath,
+    records: &mut HashMap<String, AccountRecord>,
+    next: AccountRecord,
+) -> Result<(), ServerError> {
+    let mut list: Vec<&AccountRecord> = records.values().filter(|r| r.id != next.id).collect();
+    list.push(&next);
     list.sort_by(|a, b| a.id.cmp(&b.id));
     let body = serde_json::to_string_pretty(&list)?;
     let tmp = dir.join(format!("accounts.{}.tmp", Uuid::new_v4().simple()));
     let target = dir.join("accounts.json");
-    fs::write(&tmp, body).map_err(|err| {
-        ServerError::Unavailable(format!("failed to write accounts metadata: {err}"))
-    })?;
-    restrict_file_permissions(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut file = options.open(&tmp).map_err(|err| {
+            ServerError::Unavailable(format!("failed to create accounts metadata: {err}"))
+        })?;
+        if let Err(err) = file
+            .write_all(body.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(ServerError::Unavailable(format!(
+                "failed to write accounts metadata: {err}"
+            )));
+        }
+    }
     fs::rename(&tmp, &target).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         ServerError::Unavailable(format!("failed to commit accounts metadata: {err}"))
     })?;
     restrict_file_permissions(&target);
+    records.insert(next.id.clone(), next);
     Ok(())
 }
 
-/// Tighten permissions on the accounts metadata file on every platform.
-///
-/// On Unix this is `0600`. On Windows the file inherits the user profile ACL,
-/// so we additionally strip inheritance and grant the current user only.
+/// Keep Unix metadata private. Windows inherits the account directory ACL.
 fn restrict_file_permissions(path: &FsPath) {
     #[cfg(unix)]
     {
@@ -1834,6 +1874,64 @@ agents:
             .create_account("other", None, BTreeMap::new(), false)
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn rotation_does_not_publish_before_a_durable_registry_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AccountRegistry::new(Some(dir.path().to_owned()), Uuid::new_v4());
+        let (_, token) = registry
+            .create_account("first", None, BTreeMap::new(), false)
+            .unwrap();
+        let path = dir.path().join("accounts.json");
+        let original = fs::read(&path).unwrap();
+        let lease = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".accounts.lock"))
+            .unwrap();
+        lease.try_lock().unwrap();
+        assert!(registry.rotate_token("first").is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(registry.authenticate_token(&token).is_some());
+        drop(lease);
+        fs::remove_file(&path).unwrap();
+        assert!(registry.rotate_token("first").is_err());
+        assert!(!path.exists());
+        assert!(registry.authenticate_token(&token).is_some());
+        fs::write(&path, original).unwrap();
+        let rotated = registry.rotate_token("first").unwrap();
+        assert!(registry.authenticate_token(&rotated).is_some());
+        assert!(registry.authenticate_token(&token).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_writers_cannot_replace_new_accounts_or_purge_their_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || AccountRegistry::new(Some(dir.path().to_owned()), Uuid::new_v4());
+        let active = open();
+        let (_, first) = active
+            .create_account("first", None, BTreeMap::new(), false)
+            .unwrap();
+        let stale = open();
+        let (_, second) = active
+            .create_account("second", None, BTreeMap::new(), false)
+            .unwrap();
+        let path = dir.path().join("accounts.json");
+        let current = fs::read(&path).unwrap();
+        assert!(stale.rotate_token("first").is_err());
+        assert!(stale
+            .update_secrets("first", BTreeMap::new(), Some(true))
+            .await
+            .is_err());
+        assert!(stale.revoke_account("first", true).await.is_err());
+        assert_eq!(fs::read(path).unwrap(), current);
+        assert!(dir.path().join("first/personal").is_dir());
+        assert!(stale.authenticate_token(&first).is_some());
+        let reopened = open();
+        assert!(reopened.authenticate_token(&first).is_some());
+        assert!(reopened.authenticate_token(&second).is_some());
     }
 
     #[test]
