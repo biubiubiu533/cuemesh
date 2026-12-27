@@ -13,6 +13,7 @@ const STEPS: &[Step] = &[
     notification_policy,
     external_wakes,
     task_checkpoints,
+    user_tasks,
 ];
 
 fn external_wakes(db: &Connection) -> Result<(), PersistError> {
@@ -270,6 +271,60 @@ fn notification_policy(db: &Connection) -> Result<(), PersistError> {
     ensure_column(connection, "bot_schedules", "notification_json", "TEXT")?;
     connection.execute_batch(include_str!("inbox_notifications.sql"))?;
     Ok(())
+}
+
+fn user_tasks(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("user_tasks.sql"))?;
+    Ok(())
+}
+
+#[test]
+fn user_tasks_upgrade_preserves_the_notification_database() {
+    let db = Connection::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
+    let conn = db.sqlite().unwrap();
+    let tx = db.begin(true).unwrap();
+    for step in &STEPS[..4] {
+        step(&tx).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    tx.commit().unwrap();
+    let table_exists = |name: &str| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!table_exists("user_tasks"));
+    conn.execute_batch(
+        "INSERT INTO sessions(id,agent_id,status,created_at,updated_at)
+        VALUES ('old','buddy','open','2026-01-01','2026-01-01');
+        INSERT INTO tasks(id,session_id,agent_id,kind,source,prompt,status,attempts,max_attempts,
+            run_after,created_at,updated_at,notify_outcome)
+        VALUES ('before','old','buddy','prompt','web','first','queued',0,1,
+            '2026-01-01','2026-01-01','2026-01-01',0);",
+    )
+    .unwrap();
+    migrate(&db, conn).unwrap();
+    assert_eq!(version(conn).unwrap(), STEPS.len());
+    assert!(table_exists("user_tasks") && table_exists("user_task_actions"));
+    assert_eq!(
+        conn.query_row(
+            "SELECT notify_outcome FROM tasks WHERE id='before'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let schema = || {
+        conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let current = schema();
+    migrate(&db, conn).unwrap();
+    assert_eq!(current, schema());
 }
 
 fn ensure_column(

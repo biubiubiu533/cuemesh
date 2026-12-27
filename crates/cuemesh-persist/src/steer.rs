@@ -160,6 +160,7 @@ impl SteerStore for RelationalStore {
                 params![input.id, fingerprint],
             )?;
         }
+        user_tasks::on_steer(&tx, run, &input)?;
         tx.commit()?;
         Ok(Some(input))
     }
@@ -341,6 +342,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
                 ..Default::default()
             }),
         )?;
+        user_tasks::on_followup(tx, &parent, &task, &id)?;
         tx.execute(
             "UPDATE steer_inputs SET state='scheduled' WHERE input_id=?1",
             [id],

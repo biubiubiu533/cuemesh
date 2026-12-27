@@ -386,15 +386,19 @@ impl ActiveCall {
             if let Some(receipt) = utterances.get(utterance_id) {
                 return Ok(receipt.response());
             }
-            let receipt = Utterance::new(&update.next, None);
+            let receipt = Utterance::model_control(&update.next);
             utterances.insert(utterance_id.to_owned(), receipt.clone());
             update.commit(self, "voice", Some(utterance_id)).await;
             receipt
         };
         if let Some(model) = receipt.model.as_ref().filter(|_| changed) {
-            self.upstream.append_speech(format!(
-                "[CueMesh Model] Confirm that this call's next task will use {model}. Running tasks keep their original model."
-            )).await;
+            self.control_feedback(
+                "model",
+                &format!(
+                    "The next task will use {model}. Running tasks keep their original model."
+                ),
+            )
+            .await;
         }
         Ok(receipt.response())
     }
@@ -503,13 +507,15 @@ impl ActiveCall {
         }
         self.emit("live.options.rejected", payload).await;
         if spoken {
-            self.upstream
-                .append_speech(format!(
-                    "[CueMesh Model] Tell the caller the change failed. {} The model remains {}.",
+            self.control_feedback(
+                "model",
+                &format!(
+                    "Model change failed. {} The model remains {}.",
                     err.message(),
                     model.as_deref().unwrap_or("the runtime default")
-                ))
-                .await;
+                ),
+            )
+            .await;
         }
     }
 }
@@ -518,16 +524,44 @@ impl ActiveCall {
 #[derive(Clone)]
 pub(super) struct Utterance {
     pub run_id: Option<String>,
+    pub notification: Option<cuemesh_core::notification::NotificationPolicy>,
+    pub user_task_id: Option<String>,
+    pub origin_call: Option<String>,
     pub model: Option<String>,
     pub revision: u64,
 }
 
 impl Utterance {
-    pub fn new(execution: &Execution, run_id: Option<String>) -> Self {
+    fn model_control(execution: &Execution) -> Self {
         Self {
-            run_id,
+            run_id: None,
+            notification: None,
+            user_task_id: None,
+            origin_call: None,
             model: execution.model.clone(),
             revision: execution.revision,
+        }
+    }
+
+    /// Reopening a conversation observes the immutable admission choice. The
+    /// replacement call may already have a different model at the same revision.
+    pub fn from_run(run: &TaskRecord, user_task_id: Option<String>) -> Self {
+        let attrs = run.context.as_ref().and_then(|ctx| ctx.get("attrs"));
+        let field = |key: &str| {
+            attrs
+                .and_then(|a| a.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        Self {
+            run_id: Some(run.id.clone()),
+            notification: run.notification(),
+            user_task_id,
+            origin_call: field("call_id"),
+            model: field("execution_model"),
+            revision: attrs
+                .and_then(|a| a["model_revision"].as_u64())
+                .unwrap_or_default(),
         }
     }
 
@@ -536,10 +570,25 @@ impl Utterance {
             json!({"accepted": true, "model": self.model, "modelRevision": self.revision});
         if let Some(run_id) = &self.run_id {
             data["runId"] = json!(run_id);
+            if let Some(id) = &self.user_task_id {
+                data["userTaskId"] = json!(id);
+            }
         } else {
             data["control"] = json!("model");
         }
         (StatusCode::ACCEPTED, Json(data))
+    }
+
+    pub fn filtered(&self) -> bool {
+        self.notification
+            .as_ref()
+            .is_some_and(|p| p.filters_outcomes())
+    }
+
+    pub fn allows(&self, status: &str) -> bool {
+        self.notification
+            .as_ref()
+            .is_none_or(|p| p.allows(status, None))
     }
 
     // Only prompt.options.accepted carries runtime evidence. The selected
@@ -575,12 +624,18 @@ impl Utterance {
         }
         {
             let mut execution = call.execution.lock().await;
-            if execution.revision == self.revision {
+            data["sourceCallId"] = json!(self.origin_call);
+            if execution.revision == self.revision
+                && self.origin_call.as_deref() == Some(call.call_id.as_str())
+            {
                 execution.last_model_receipt = Some(data.clone());
             }
             call.emit("live.run.model", data).await;
         }
-        if status == "mismatch" {
+        if status == "mismatch"
+            && self.origin_call.as_deref() == Some(call.call_id.as_str())
+            && !self.filtered()
+        {
             call.upstream.append_speech(
                 "[CueMesh Model] Warn the caller that the runtime reported a different execution model. Ask them to check the provider configuration.".into()
             ).await;

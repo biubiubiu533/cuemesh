@@ -123,6 +123,8 @@ pub(crate) async fn get_timeline(
 pub(crate) struct PersonalRunRequest {
     content: String,
     notification: Option<cuemesh_core::notification::NotificationPolicy>,
+    #[serde(default, alias = "userTask")]
+    user_task: Option<crate::user_tasks::RequestHint>,
     #[serde(default = "default_personal_source")]
     source: String,
     lane: Option<String>,
@@ -212,7 +214,7 @@ pub(crate) fn is_dispatcher_lane_name(name: &str) -> bool {
 }
 
 pub(crate) async fn start_personal_run(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<PersonalRunRequest>,
@@ -233,6 +235,14 @@ pub(crate) async fn start_personal_run(
     } else {
         source_clean.as_str()
     };
+    let registration = crate::user_tasks::text_registration(
+        &state,
+        &req.content,
+        req.context.as_ref(),
+        req.user_task,
+        req.parent_run_id.is_none()
+            && !matches!(effective_source, "schedule" | "proactive" | "autonomy"),
+    )?;
 
     let root = workspace_root(&state, &agent_id);
     let _ = ensure_workspace_dirs(&root);
@@ -272,7 +282,22 @@ pub(crate) async fn start_personal_run(
     } else {
         format!("{}:lane:{effective_source}", session.id)
     };
-    let resolved_lane_id = if matches!(lane_mode, "parallel" | "worker" | "frontdesk") {
+    // Reuse the receipt's lane before computing load-dependent routing. The
+    // normal admission fingerprint still validates content, source and options.
+    let request_key = conversations::request_key(&headers)?;
+    let previous_lane = match request_key {
+        Some(key) => state.store.request_thread(&session.id, key).await?,
+        None => None,
+    };
+    let resolved_lane_id = if let Some(lane) = previous_lane.filter(|lane| match lane_mode {
+        "parallel" | "worker" | "frontdesk" => {
+            lane.starts_with(&format!("{}:lane:{}_", session.id, lane_mode))
+        }
+        "serial" => lane == &base_surface_lane,
+        _ => lane == &base_surface_lane || lane.starts_with(&format!("{}:lane:live_", session.id)),
+    }) {
+        lane
+    } else if matches!(lane_mode, "parallel" | "worker" | "frontdesk") {
         format!(
             "{}:lane:{}_{}",
             session.id,
@@ -364,14 +389,14 @@ pub(crate) async fn start_personal_run(
         }
     };
 
-    let task = conversations::enqueue_admitted_turn(
+    let task = conversations::enqueue_requested_turn(
         &state,
         &session,
         TurnRequest {
             content: &req.content,
             context: enriched_context,
             source: effective_source,
-            key: conversations::request_key(&headers)?,
+            key: request_key,
             options,
             thread_id: Some(resolved_lane_id.clone()),
             max_attempts: 1,
@@ -379,6 +404,7 @@ pub(crate) async fn start_personal_run(
             runtime_fallback: None,
         },
         &personal_admission(req.parent_run_id),
+        registration,
     )
     .await?;
 
@@ -399,6 +425,7 @@ pub(crate) async fn start_personal_run(
     );
 
     let mut run_val = conversations::prompt_run(&task);
+    crate::user_tasks::attach_receipt(&state, &task, &mut run_val).await?;
     run_val["personal_session_id"] = json!(session.id);
     run_val["lane_id"] = json!(resolved_lane_id);
     run_val["dcc_lock"] = json!(computed_dcc_lock);

@@ -40,6 +40,7 @@ pub use steer::{SteerInput, SteerStore};
 pub mod task_checkpoints;
 mod turns;
 mod usage;
+pub mod user_tasks;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use goals::{Admission, Goal, GoalLimits, GoalUsage, GOAL_LIMIT_ERROR};
@@ -111,6 +112,7 @@ pub trait Store:
     + SteerStore
     + external_wakes::ExternalWakeStore
     + task_checkpoints::CheckpointStore
+    + user_tasks::UserTaskStore
     + Send
     + Sync
 {
@@ -1463,6 +1465,7 @@ impl Store for RelationalStore {
         turns::write_event(&transaction, event)?;
         notification::runtime_request(&transaction, task, event)?;
         task_checkpoints::record_progress(&transaction, task, event)?;
+        user_tasks::on_activity(&transaction, task, event)?;
         match event.event_type.as_str() {
             "prompt.approval.requested" => handoff::transition(
                 &transaction,

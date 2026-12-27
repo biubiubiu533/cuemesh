@@ -1,5 +1,10 @@
 # DCC Buddy Voice
 
+For server-side text and voice request IDs, corrections, evidence, optional
+greetings and safe reconnects, see [User tasks](user-tasks.md). The
+[DCC Buddy automation host](dcc-buddy-automation.md) covers verified
+application observations and owner-reviewed Skill installation.
+
 A trusted desktop host supplies a final transcript and a user-selected DCC
 instance. CueMesh sends the turn to the existing session and accepts a
 correction while the task runs. Keep microphone capture, the listening

@@ -107,6 +107,7 @@ pub(super) fn task_event(
     at: &str,
 ) -> Result<(), PersistError> {
     if let Some(session_id) = &task.session_id {
+        user_tasks::on_run_event(connection, task, kind, at)?;
         let mut data = serde_json::json!({
             "run_id": task.id, "attempt": task.attempts,
             "agent_id": task.agent_id, "status": task.status, "error": task.last_error
@@ -225,7 +226,15 @@ pub(super) fn enqueue(
     handoff: Option<&NewHandoff>,
 ) -> Result<(TaskRecord, bool), PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    enqueue_in(transaction, task, idempotency, admission, handoff, None)
+    enqueue_in(
+        transaction,
+        task,
+        idempotency,
+        admission,
+        handoff,
+        None,
+        None,
+    )
 }
 
 fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
@@ -369,17 +378,19 @@ pub(super) fn enqueue_channel(
         None,
         None,
         Some(binding),
+        None,
     )?;
     Ok(fresh.then_some(stored))
 }
 
-fn enqueue_in(
+pub(super) fn enqueue_in(
     transaction: db::Transaction<'_>,
     task: &TaskRecord,
     idempotency: Option<(&str, &str)>,
     admission: Option<&crate::goals::Admission>,
     handoff: Option<&NewHandoff>,
     binding: Option<&provenance::SessionProvenance>,
+    registration: Option<&user_tasks::Registration>,
 ) -> Result<(TaskRecord, bool), PersistError> {
     let parent = admission.and_then(|a| a.parent.as_ref());
     if let Some((key, fingerprint)) = idempotency {
@@ -456,6 +467,9 @@ fn enqueue_in(
         return Err(error);
     }
     admit_new(&transaction, task, admission)?;
+    if let Some(registration) = registration {
+        user_tasks::register(&transaction, task, registration)?;
+    }
     if let Some(new) = handoff {
         write_checkpoint(&transaction, &new.checkpoint)?;
     } else if let Some((key, fingerprint)) = idempotency {

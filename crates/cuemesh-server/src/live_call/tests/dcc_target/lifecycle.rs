@@ -355,7 +355,13 @@ async fn a_rejected_automatic_input_does_not_suppress_a_valid_retry() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "decline");
     let (_, Json(retry)) = say(&state, &second, "retry", "no").await.unwrap();
-    assert!(retry["runId"].is_string());
+    assert_eq!(retry["reason"], "no_pending_approval");
+    assert!(retry.get("runId").is_none());
+    assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
+    let (_, Json(request)) = say(&state, &second, "new", "read the current scene")
+        .await
+        .unwrap();
+    assert!(request["runId"].is_string());
     assert_eq!(state.store.list_tasks().await.unwrap().len(), 2);
 }
 

@@ -2,6 +2,9 @@
 //! durable task persistence, cursor-based event replay, idempotent admission retries,
 //! and explicit cancellation separation.
 use super::*;
+mod buddy_actions;
+mod requests;
+mod stack;
 
 #[derive(Debug, PartialEq)]
 struct SseFrame {

@@ -68,6 +68,7 @@ pub(super) fn acknowledge_in(
             },
         )?;
         crate::sync::capture_run(tx, run)?;
+        user_tasks::on_reconciliation(tx, run, &at)?;
         at
     };
     Ok(receipt(session, run, note, &at))

@@ -11,7 +11,10 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+mod controls;
+mod echo;
 mod execution;
+pub(crate) mod reconnect;
 mod target;
 use target::DccTarget;
 pub mod video;
@@ -46,6 +49,7 @@ const LIVE_THREAD_FEATURES: &[(&str, bool)] = &[
 /// actionable UI states (e.g. "Sign in to Codex" or "Gateway override").
 #[derive(Debug, Clone)]
 pub enum LiveCallError {
+    TaskConflict(String),
     AuthRequired(String),
     /// The local Codex CLI predates the v3 WebRTC realtime protocol that live
     /// calls depend on. Users must upgrade their Codex installation.
@@ -85,6 +89,7 @@ pub enum LiveCallError {
 impl LiveCallError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::TaskConflict(_) => "task_conflict",
             Self::AuthRequired(_) => "auth_required",
             Self::CodexTooOld(_) => "codex_outdated",
             Self::DccTargetChanged => "dcc_target_changed",
@@ -120,7 +125,8 @@ impl LiveCallError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::ModelSelection { status, .. } => *status,
             Self::CodexTooOld(_) => StatusCode::PRECONDITION_FAILED,
-            Self::ProviderMisconfigured(_)
+            Self::TaskConflict(_)
+            | Self::ProviderMisconfigured(_)
             | Self::CallInProgress(_)
             | Self::DccTargetChanged
             | Self::LiveVideoProviderRequired(_)
@@ -150,7 +156,8 @@ impl LiveCallError {
             Self::DccTargetChanged => "Select the active DCC instance and start a new call",
             Self::Forbidden => "owner authorization is required for this action",
             Self::ModelSelection { message, .. } => message,
-            Self::AuthRequired(m)
+            Self::TaskConflict(m)
+            | Self::AuthRequired(m)
             | Self::CodexTooOld(m)
             | Self::ProviderMisconfigured(m)
             | Self::CallInProgress(m)
@@ -198,6 +205,8 @@ impl IntoResponse for LiveCallError {
 impl From<ServerError> for LiveCallError {
     fn from(err: ServerError) -> Self {
         match err {
+            ServerError::Persist(error) => error.into(),
+            ServerError::Conflict(message) => Self::TaskConflict(message),
             ServerError::DccTargetChanged => Self::DccTargetChanged,
             ServerError::NotFound(m) | ServerError::Directory(DirectoryError::AgentNotFound(m)) => {
                 Self::NotFound(m)
@@ -219,6 +228,7 @@ impl From<DirectoryError> for LiveCallError {
 impl From<PersistError> for LiveCallError {
     fn from(err: PersistError) -> Self {
         match err {
+            PersistError::Conflict(message) => Self::TaskConflict(message.into()),
             PersistError::NotFound(m) => Self::NotFound(m),
             PersistError::InvalidInput(m) => Self::InvalidRequest(m.to_string()),
             other => Self::Upstream(other.to_string()),
@@ -403,7 +413,7 @@ enum VoiceApprovalIntent {
     Other,
 }
 
-fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
+fn standalone_approval(text: &str) -> VoiceApprovalIntent {
     let normalized = text
         .trim()
         .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', '，'])
@@ -459,6 +469,18 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
     if DENY.iter().any(|phrase| normalized == *phrase) {
         return VoiceApprovalIntent::Deny;
     }
+    VoiceApprovalIntent::Other
+}
+
+fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
+    let direct = standalone_approval(text);
+    if direct != VoiceApprovalIntent::Other {
+        return direct;
+    }
+    let normalized = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', '，'])
+        .to_lowercase();
     if normalized.chars().count() <= 24 {
         // Always check denial/negation markers first so negated phrases (e.g. "不同意执行", "暂不批准执行")
         // never match approval substrings.
@@ -503,6 +525,8 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
 #[serde(rename_all = "camelCase")]
 pub(super) struct CreateLiveSessionRequest {
     pub sdp: String,
+    #[serde(default)]
+    reconnect_greeting: bool,
     #[serde(default)]
     dcc_target: Option<DccTarget>,
     #[serde(default)]
@@ -561,6 +585,14 @@ pub(super) struct UpdateLiveSessionRequest {
 pub(super) struct UtteranceRequest {
     pub text: String,
     pub utterance_id: String,
+    #[serde(default)]
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
+    #[serde(default, alias = "user_task")]
+    user_task: Option<user_tasks::RequestHint>,
+    #[serde(default)]
+    background: bool,
+    #[serde(default = "default_true")]
+    addressed_to_agent: bool,
     #[serde(default = "default_true")]
     pub r#final: bool,
     #[serde(flatten)]
@@ -625,6 +657,11 @@ pub struct NegotiatedUpstream {
 /// Uniform control surface over any upstream voice runtime (Codex realtime,
 /// Gemini Live, OpenAI Realtime, or a test double).
 pub trait LiveUpstreamHandle: Send + Sync {
+    /// Metadata for the next non-empty item on the legacy transcript stream.
+    fn take_transcript_id(&self) -> Option<String> {
+        None
+    }
+
     fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn append_text(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
@@ -890,6 +927,8 @@ impl DefaultLiveCallBackend {
         // (user utterances) are delegated into CueMesh even if the WebRTC data
         // channel only emits partial deltas.
         let (utt_tx, utt_rx) = mpsc::unbounded_channel::<String>();
+        let transcript_ids = reconnect::TranscriptIds::default();
+        let source_ids = transcript_ids.clone();
         let CodexLiveRpc {
             child,
             stdin,
@@ -922,7 +961,10 @@ impl DefaultLiveCallBackend {
                         continue;
                     }
                 }
-                if method == "thread/realtime/transcript/done" {
+                if method == "thread/realtime/transcript/delta" && params["role"] == "user" {
+                    // The first partial speech signal only yields the greeting.
+                    let _ = utt_tx.send(String::new());
+                } else if method == "thread/realtime/transcript/done" {
                     let role = params.get("role").and_then(Value::as_str).unwrap_or("");
                     let text = params
                         .get("text")
@@ -931,7 +973,7 @@ impl DefaultLiveCallBackend {
                         .map(str::trim)
                         .unwrap_or("");
                     if role == "user" && !text.is_empty() {
-                        let _ = utt_tx.send(text.to_owned());
+                        source_ids.send(&utt_tx, text, params);
                     }
                 } else if method == "thread/realtime/item/completed" {
                     // Codex realtime v3 canonical timeline commits user speech and explicit
@@ -950,7 +992,7 @@ impl DefaultLiveCallBackend {
                         _ => None,
                     };
                     if let Some(t) = text.filter(|s| !s.is_empty()) {
-                        let _ = utt_tx.send(t.to_owned());
+                        source_ids.send(&utt_tx, t, item);
                     }
                 } else if method == "thread/realtime/handoffRequested"
                     || method == "thread/realtime/handoff"
@@ -963,7 +1005,7 @@ impl DefaultLiveCallBackend {
                         .map(str::trim)
                         .unwrap_or("");
                     if !text.is_empty() {
-                        let _ = utt_tx.send(text.to_owned());
+                        source_ids.send(&utt_tx, text, params);
                     }
                 } else if method == "thread/realtime/closed" {
                     break;
@@ -972,6 +1014,7 @@ impl DefaultLiveCallBackend {
         });
 
         let handle = Arc::new(CodexLiveHandle {
+            transcript_ids,
             session_id: req.session_id.clone(),
             thread_id,
             writer: Mutex::new(Some(CodexLiveWriter { stdin, next_id })),
@@ -1294,6 +1337,7 @@ impl CodexLiveWriter {
 }
 
 struct CodexLiveHandle {
+    transcript_ids: reconnect::TranscriptIds,
     session_id: String,
     thread_id: String,
     writer: Mutex<Option<CodexLiveWriter>>,
@@ -1301,6 +1345,10 @@ struct CodexLiveHandle {
 }
 
 impl LiveUpstreamHandle for CodexLiveHandle {
+    fn take_transcript_id(&self) -> Option<String> {
+        self.transcript_ids.take()
+    }
+
     fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             let mut guard = self.writer.lock().await;
@@ -1393,6 +1441,7 @@ struct ActiveLiveRun {
 }
 
 struct ActiveCall {
+    greeting: Mutex<reconnect::Greeting>,
     call_id: String,
     session_id: String,
     dcc_target: Option<DccTarget>,
@@ -1410,10 +1459,7 @@ struct ActiveCall {
     history: Mutex<(u64, Vec<LiveEvent>)>,
     /// A retry must not redispatch a turn or reapply an earlier model command.
     utterances: Mutex<HashMap<String, execution::Utterance>>,
-    /// Short-window text deduplication (`normalized_text -> unix_ms`) so
-    /// frontend `POST /utterances` and server-side `codex` transcript pump
-    /// never execute the same spoken sentence twice.
-    recent_texts: Mutex<HashMap<String, i64>>,
+    echoes: echo::Window,
     /// Tracks the currently executing backend run so live progress queries and
     /// cancel/barge-in utterances resolve immediately without head-of-line blocking.
     active_run: Mutex<Option<ActiveLiveRun>>,
@@ -2014,7 +2060,6 @@ pub(super) async fn create_session(
     let initial_model = &execution.model;
     let initial_effort = &execution.effort;
 
-    clear_stale_live_reconciliation(&state, &session.id).await;
     // Tag session metadata so clients can visually distinguish voice threads from normal chat threads.
     let _ = super::apply_session_meta_patch(
         &state,
@@ -2057,6 +2102,7 @@ pub(super) async fn create_session(
                 if let Some(old_call) = removed {
                     video::retire_share(&old_call, "replaced").await;
                     old_call.retire().await;
+                    user_tasks::retire_input(&state, &old_call.session_id, &old_call.call_id).await;
                     state
                         .pending_run_approvals
                         .cancel_for_call(&old_call.session_id, &old_call.call_id)
@@ -2081,13 +2127,15 @@ pub(super) async fn create_session(
         }
     }
 
-    let (system_prompt, context_receipt) = build_live_voice_prompt(
+    let preview = user_tasks::local_snapshot(&state, &session.id).await?;
+    let (mut system_prompt, context_receipt) = build_live_voice_prompt(
         &state,
         &session,
         req.context.as_deref(),
         initial_model.as_deref(),
     )
     .await;
+    reconnect::instructions(&mut system_prompt, &preview);
     let prompt_preview: String = system_prompt.chars().take(600).collect();
 
     let signaling_started = std::time::Instant::now();
@@ -2131,6 +2179,7 @@ pub(super) async fn create_session(
 
     let (events_tx, _) = broadcast::channel(128);
     let active = Arc::new(ActiveCall {
+        greeting: Mutex::default(),
         call_id: call_id.clone(),
         session_id: session.id.clone(),
         dcc_target: req.dcc_target,
@@ -2145,7 +2194,7 @@ pub(super) async fn create_session(
         events_tx,
         history: Mutex::new((0, Vec::new())),
         utterances: Mutex::new(HashMap::new()),
-        recent_texts: Mutex::new(HashMap::new()),
+        echoes: echo::Window::default(),
         active_run: Mutex::new(None),
         queued_runs: Mutex::new(std::collections::VecDeque::new()),
         finalized_runs: Mutex::new(std::collections::HashSet::new()),
@@ -2229,6 +2278,28 @@ pub(super) async fn create_session(
 
     video::monitor(&active, negotiated.server_video_events).await;
 
+    // Negotiation can outlast a run or a manager operation. Build the
+    // reconnect offer from fresh receipts, never from the pre-call preview.
+    let recovery = match user_tasks::recover(&state, &session.id).await {
+        Ok(verified) => verified,
+        Err(error) => {
+            let _ =
+                delete_session(accounts::ScopedState(state.clone()), Path(call_id.clone())).await;
+            return Err(error.into());
+        }
+    };
+    let previous = match state.store.connect_call(&session.id, &call_id).await {
+        Ok(previous) => previous,
+        Err(error) => {
+            let _ =
+                delete_session(accounts::ScopedState(state.clone()), Path(call_id.clone())).await;
+            return Err(error.into());
+        }
+    };
+    let reconnected = previous.is_some() && !is_dedicated_voice_thread;
+    if reconnected {
+        active.follow_pending(&state, &recovery).await;
+    }
     if let Some(mut server_utts) = negotiated.server_utterances {
         let pump_state = state.clone();
         let pump_principal = principal;
@@ -2236,13 +2307,28 @@ pub(super) async fn create_session(
         let source = Arc::downgrade(&active);
         tokio::spawn(async move {
             while let Some(text) = server_utts.recv().await {
-                let utt_id = format!("srv_{}", Uuid::new_v4().simple());
+                let Some(active) = source.upgrade() else {
+                    break;
+                };
+                if text.is_empty() {
+                    active.yield_to_user().await;
+                    continue;
+                }
+                let utt_id = active
+                    .upstream
+                    .take_transcript_id()
+                    .unwrap_or_else(|| format!("srv_{}", Uuid::new_v4().simple()));
+                drop(active);
                 let result = post_utterance(
                     accounts::ScopedState(pump_state.clone()),
                     axum::Extension(pump_principal.clone()),
                     Path(pump_call_id.clone()),
                     Json(UtteranceRequest {
                         text,
+                        notification: None,
+                        background: false,
+                        addressed_to_agent: true,
+                        user_task: None,
                         utterance_id: utt_id.clone(),
                         r#final: true,
                         options: execution::Changes::default(),
@@ -2250,7 +2336,7 @@ pub(super) async fn create_session(
                 )
                 .await;
                 if let Err(error) = result {
-                    if let Some(call) = source.upgrade().filter(|c| c.dcc_target.is_some()) {
+                    if let Some(call) = source.upgrade() {
                         call.emit(
                             "live.transcript.rejected",
                             json!({"source":"server", "code":error.code(), "utteranceId":utt_id}),
@@ -2262,8 +2348,17 @@ pub(super) async fn create_session(
         });
     }
 
+    if reconnected {
+        active.emit("live.recovery", recovery.clone()).await;
+        if req.reconnect_greeting {
+            active.offer_greeting(&recovery);
+        }
+    }
+
     let mut response_payload = json!({
         "callId": call_id,
+        "reconnected":reconnected,
+        "recovery":recovery,
         "sessionId": session.id,
         "agentId": session.agent_id,
         "provider": active.provider,
@@ -2516,7 +2611,7 @@ async fn interrupt_active_run(
             continue;
         }
 
-        let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
+        let reply = format!("已请求停止当前任务（{}）。", in_flight.prompt_preview);
         call.emit(
             "live.interrupted",
             json!({
@@ -2536,10 +2631,7 @@ async fn interrupt_active_run(
             }),
         )
         .await;
-        call.upstream
-            .append_text(format!("[CueMesh Agent Interrupted] {reply}"))
-            .await;
-        call.upstream.append_speech(reply).await;
+        call.control_feedback("stop", &reply).await;
         return Ok(Some(in_flight));
     }
 }
@@ -2572,6 +2664,13 @@ pub(super) async fn post_utterance(
         ));
     }
     conversations::identifier(&req.utterance_id, "utteranceId")?;
+    call.yield_to_user().await;
+    if reconnect::background(&req) {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"accepted":false,"ignored":true,"reason":"background"})),
+        ));
+    }
 
     // Partial transcript: broadcast delta and wait for the final utterance.
     if !req.r#final {
@@ -2586,12 +2685,34 @@ pub(super) async fn post_utterance(
         ));
     }
 
-    // Idempotent replay check: retries with the same utteranceId must not re-run.
+    // A receipt belongs to the conversation, not the WebRTC connection.
+    let control = controls::Control::new(&call, &req);
+    if let Some(reply) = control.replay(&state).await? {
+        return Ok(reply);
+    }
+    if let Some((run, task)) = state
+        .store
+        .voice_receipt(
+            &call.session_id,
+            &req.utterance_id,
+            &reconnect::digest(&req),
+        )
+        .await?
     {
-        let seen = call.utterances.lock().await;
-        if let Some(receipt) = seen.get(&req.utterance_id) {
-            return Ok(receipt.response());
+        let original = state
+            .store
+            .get_task(&run)
+            .await?
+            .ok_or_else(|| LiveCallError::NotFound("voice task record unavailable".into()))?;
+        let receipt = execution::Utterance::from_run(&original, Some(task));
+        let (status, Json(mut response)) = receipt.response();
+        if receipt.origin_call.as_deref() != Some(&call.call_id) {
+            response["replayed"] = json!(true);
         }
+        return Ok((status, Json(response)));
+    }
+    if let Some(receipt) = call.utterances.lock().await.get(&req.utterance_id) {
+        return Ok(receipt.response());
     }
 
     // Keep a stop available even if the host crashed. A replacement process
@@ -2613,7 +2734,8 @@ pub(super) async fn post_utterance(
     // Validate requests before reserving an echo. Model controls never enqueue
     // work, so a fresh command can safely reselect a model within the window.
     let spoken = execution::voice_model(text);
-    let staged = if spoken.is_some() || !req.options.is_empty() {
+    let kind = controls::kind(&req);
+    if spoken.is_some() {
         match call
             .stage_execution(&state, &principal, &req.options, spoken)
             .await
@@ -2623,7 +2745,7 @@ pub(super) async fn post_utterance(
                     .await;
                 return Err(err);
             }
-            Ok(update) if spoken.is_some() => {
+            Ok(update) => {
                 call.emit(
                     "live.transcript.done",
                     json!({
@@ -2631,40 +2753,55 @@ pub(super) async fn post_utterance(
                     }),
                 )
                 .await;
-                return call
-                    .apply_voice_model(&state, update, &req.utterance_id)
+                return control
+                    .apply(
+                        &state,
+                        &call,
+                        "model",
+                        call.apply_voice_model(&state, update, &req.utterance_id),
+                    )
                     .await;
             }
-            Ok(update) => Some(update),
         }
-    } else {
-        None
-    };
+    }
 
-    // Reserve a short echo window across the client and server transcript sources.
-    let now_ms = Utc::now().timestamp_millis();
-    let norm = text.to_lowercase();
-    {
-        let mut recent = call.recent_texts.lock().await;
-        recent.retain(|_, ts| now_ms - *ts < 6_000);
-        if recent.contains_key(&norm) {
-            let mut data = json!({"accepted":true, "deduplicated":true});
-            if let Some(update) = &staged {
-                data["model"] = json!(update.current.model);
-                data["modelRevision"] = json!(update.current.revision);
+    let ticket = match call.echoes.admit(&state, &call, &req).await? {
+        echo::Admission::Duplicate(receipt) => return Ok((StatusCode::ACCEPTED, Json(receipt))),
+        echo::Admission::Fresh(ticket) => ticket,
+    };
+    // Never hold the model selection lock while waiting on an in-flight
+    // client/provider echo. The first input may itself need this lock.
+    let submit = async {
+        let staged = if kind.is_none() && !req.options.is_empty() {
+            match call
+                .stage_execution(&state, &principal, &req.options, None)
+                .await
+            {
+                Ok(update) => Some(update),
+                Err(err) => {
+                    call.report_rejection(&err, Some(&req.utterance_id), false)
+                        .await;
+                    return Err(err);
+                }
             }
-            return Ok((StatusCode::ACCEPTED, Json(data)));
-        }
-        recent.insert(norm.clone(), now_ms);
-    }
-    let outcome = submit_live_input(state, call.clone(), req, stopping, &principal, staged).await;
-    if outcome.is_err() {
-        // Never release a reservation replaced by a newer successful turn.
-        let mut recent = call.recent_texts.lock().await;
-        if recent.get(&norm) == Some(&now_ms) {
-            recent.remove(&norm);
-        }
-    }
+        } else {
+            None
+        };
+        submit_live_input(
+            state.clone(),
+            call.clone(),
+            req,
+            stopping,
+            &principal,
+            staged,
+        )
+        .await
+    };
+    let outcome = match kind {
+        Some(kind) => control.apply(&state, &call, kind, submit).await,
+        None => submit.await,
+    };
+    call.echoes.finish(ticket, &outcome).await;
     outcome
 }
 
@@ -2687,17 +2824,19 @@ async fn submit_live_input(
     // in the original conversation without blocking new turns on this call.
     let scope = call.dcc_target.as_ref().map(|_| call.call_id.as_str());
     let intent = parse_voice_approval_intent(text);
+    let status_request = controls::kind(&req) == Some("status");
     if let Some(pending) = state
         .pending_run_approvals
         .peek_for_call(&call.session_id, scope)
         .await
         .filter(|candidate| {
-            if stopping {
-                scope.is_none() && candidate.bound_call.is_none()
-            } else {
-                candidate.bound_call.as_deref() == scope
-                    || !matches!(intent, VoiceApprovalIntent::Other)
+            // Status is read-only. Stop owns the active run, never a
+            // different approval that appeared in the conversation.
+            if status_request || stopping {
+                return false;
             }
+            candidate.bound_call.as_deref() == scope
+                || !matches!(intent, VoiceApprovalIntent::Other)
         })
     {
         if pending.bound_call.as_deref() != scope {
@@ -2739,12 +2878,7 @@ async fn submit_live_input(
                         .store
                         .append_event(&event(&call.session_id, "live.approval.audit", audit))
                         .await;
-                    call.upstream
-                        .append_text(format!(
-                            "[CueMesh Approval Resolved] User approved '{}' by voice; the backend agent is resuming.",
-                            pending.title
-                        ))
-                        .await;
+                    call.control_feedback("approval", "Approved.").await;
                     return Ok((
                         StatusCode::ACCEPTED,
                         Json(json!({
@@ -2768,11 +2902,7 @@ async fn submit_live_input(
                         .store
                         .append_event(&event(&call.session_id, "live.approval.audit", audit))
                         .await;
-                    call.upstream
-                        .append_speech(format!(
-                            "[CueMesh Approval Policy — tell the user concisely that '{}' requires clicking Allow in the approval card inside the app UI]: {}",
-                            pending.title, pending.title
-                        ))
+                    call.control_feedback("approval", "Review this action in the approval card.")
                         .await;
                     return Ok((
                         StatusCode::ACCEPTED,
@@ -2809,12 +2939,7 @@ async fn submit_live_input(
                     .store
                     .append_event(&event(&call.session_id, "live.approval.audit", audit))
                     .await;
-                call.upstream
-                    .append_text(format!(
-                        "[CueMesh Approval Resolved] User declined '{}' by voice.",
-                        pending.title
-                    ))
-                    .await;
+                call.control_feedback("approval", "Declined.").await;
                 return Ok((
                     StatusCode::ACCEPTED,
                     Json(json!({
@@ -2850,10 +2975,6 @@ async fn submit_live_input(
         }
     }
 
-    // Auto-clear stale interrupted runs from prior crashes/restarts so a live
-    // voice session is never permanently deadlocked by `blocked_by_uncertain_predecessor`.
-    clear_stale_live_reconciliation(&state, &call.session_id).await;
-
     // Handle live progress queries and cancel/stop commands immediately when a
     // backend run is already in flight or queued on this session (prevents
     // head-of-line queue deadlock while a long tool task is executing).
@@ -2869,6 +2990,15 @@ async fn submit_live_input(
         ));
     }
 
+    // A delayed approval must not become a new request after its card is gone.
+    if standalone_approval(text) != VoiceApprovalIntent::Other {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted":false, "ignored":true, "approvalResolved":false, "reason":"no_pending_approval"
+            })),
+        ));
+    }
     let maybe_in_flight = {
         let mut candidate = call.active_run.lock().await.clone();
         if candidate.is_none() {
@@ -2898,7 +3028,7 @@ async fn submit_live_input(
         }
     };
     if let Some(in_flight) = maybe_in_flight {
-        if is_live_progress_query(text) {
+        if status_request {
             let emitted_snapshot = {
                 let active = call.active_run.lock().await;
                 let finalized = call.finalized_runs.lock().await;
@@ -2914,7 +3044,7 @@ async fn submit_live_input(
                         ((Utc::now().timestamp_millis() - live_info.started_at_ms) / 1000).max(1);
                     let reply = if let Some(ref update) = live_info.latest_update {
                         format!(
-                            "最新进展：{}（已运行 {} 秒，已执行 {} 步工具），完成后我会立刻播报最终结果。",
+                            "最新进展：{}（已运行 {} 秒，已执行 {} 步工具）。",
                             update, elapsed_sec, live_info.tool_count
                         )
                     } else {
@@ -2924,7 +3054,7 @@ async fn submit_live_input(
                             .map(|t| format!("，当前正在执行：{t}"))
                             .unwrap_or_default();
                         format!(
-                            "任务「{}」正在执行中（已运行 {} 秒，已调用 {} 次工具{}），完成后我会立刻播报结果。",
+                            "任务「{}」正在执行中（已运行 {} 秒，已调用 {} 次工具{}）。",
                             live_info.prompt_preview, elapsed_sec, live_info.tool_count, step_note
                         )
                     };
@@ -2943,14 +3073,7 @@ async fn submit_live_input(
             };
             if let Some(reply) = emitted_snapshot {
                 if !call.finalized_runs.lock().await.contains(&in_flight.run_id) {
-                    call.upstream
-                        .append_text(format!("[CueMesh Live Progress] {reply}"))
-                        .await;
-                    call.upstream
-                        .append_speech(format!(
-                            "[CueMesh Live Progress — tell the user this exact progress update concisely right now]: {reply}"
-                        ))
-                        .await;
+                    call.control_feedback("status", &reply).await;
                 }
                 return Ok((
                     StatusCode::ACCEPTED,
@@ -2968,6 +3091,32 @@ async fn submit_live_input(
     // run pipeline, honouring the user's selected execution brain model, effort,
     // and permission mode (defaulting to low effort + workspace-write for snappy
     // tool dispatch when unset) so voice calls execute on the exact chosen model.
+    if status_request {
+        let recovery = user_tasks::recover(&state, &call.session_id).await?;
+        let summary = if recovery["needs_reconciliation"] == true {
+            "上次操作的结果还需要核对，尚未重试。".to_owned()
+        } else if let Some(topic) = recovery
+            .pointer("/checkpoints/0/task/summary")
+            .and_then(Value::as_str)
+        {
+            format!(
+                "还有待处理的任务「{}」。",
+                topic.chars().take(48).collect::<String>()
+            )
+        } else {
+            "当前对话里没有待处理的任务。".to_owned()
+        };
+        call.emit(
+            "live.reply.done",
+            json!({"role":"assistant","statusSnapshot":true,"text":summary}),
+        )
+        .await;
+        call.control_feedback("status", &summary).await;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"accepted":true,"statusSnapshot":true,"recovery":recovery})),
+        ));
+    }
     let session = ensure_session(&state, &call.session_id).await?;
     let live_cfg = load_live_config(&state).await.unwrap_or_default();
     let default_permission_mode = if live_cfg.approval.mode == "auto" {
@@ -2982,10 +3131,20 @@ async fn submit_live_input(
                 .await?
         }
     };
-    let voice_options = update.next.run_options(default_permission_mode);
+    let voice_options = update
+        .next
+        .run_options(default_permission_mode)
+        .with_notification(req.notification.clone())?;
     let mut voice_context = build_voice_turn_context(&state, &call, &req.utterance_id).await;
     voice_context["attrs"]["execution_model"] = json!(update.next.model);
     voice_context["attrs"]["model_revision"] = json!(update.next.revision);
+    let hint = match req.user_task.clone() {
+        Some(hint) => hint,
+        None => user_tasks::RequestHint::for_voice(&state, &call.session_id, text).await?,
+    };
+    let mut registration = hint.registration(&state, text)?;
+    registration.call_id = Some(call.call_id.clone());
+    registration.source_digest = Some(reconnect::digest(&req));
     let admission = cuemesh_persist::Admission::default();
     let prepared = conversations::prepare_turn(
         &state,
@@ -3012,9 +3171,15 @@ async fn submit_live_input(
         return Ok(receipt.response());
     }
     let (task, provenance) = prepared
+        .with_registration(Some(registration))
         .commit(&state, Some(&req.utterance_id), &admission)
         .await?;
-    let receipt = execution::Utterance::new(&update.next, Some(task.id.clone()));
+    let user_task_id = state
+        .store
+        .task_for_run(&task.id)
+        .await?
+        .map(|task| task.id);
+    let receipt = execution::Utterance::from_run(&task, user_task_id);
     call.utterances
         .lock()
         .await
@@ -3062,6 +3227,7 @@ async fn submit_live_input(
         task.id.clone(),
         prompt_preview,
         receipt.clone(),
+        -1,
     );
 
     Ok(receipt.response())
@@ -3089,6 +3255,7 @@ pub(super) async fn interrupt(
         )));
     }
 
+    call.yield_to_user().await;
     let interrupted = interrupt_active_run(&state, &call, "client_interrupt").await?;
     Ok((
         StatusCode::ACCEPTED,
@@ -3099,15 +3266,6 @@ pub(super) async fn interrupt(
             "transport": "client_managed",
         })),
     ))
-}
-
-async fn clear_stale_live_reconciliation(state: &AppState, session_id: &str) {
-    let _ = thread_recall::reconcile_all_uncertain_runs(
-        state,
-        session_id,
-        "Auto-acknowledged interrupted run on active live voice call",
-    )
-    .await;
 }
 
 fn is_live_progress_query(text: &str) -> bool {
@@ -3414,10 +3572,14 @@ async fn finalize_live_run_success(
     started_at_ms: i64,
     accumulated: &str,
 ) {
-    let store_output = if let Ok(Some(task)) = state.store.get_task(run_id).await {
-        run_output(state, &task).await.ok().flatten()
+    let (store_output, notify) = if let Ok(Some(task)) = state.store.get_task(run_id).await {
+        let output = run_output(state, &task).await.ok().flatten();
+        let notify = task
+            .notification()
+            .is_none_or(|p| p.allows("completed", output.as_deref()));
+        (output, notify)
     } else {
-        None
+        (None, false)
     };
     let final_text = store_output
         .filter(|s| !s.trim().is_empty())
@@ -3438,7 +3600,8 @@ async fn finalize_live_run_success(
                     "role": "assistant",
                     "runId": run_id,
                     "text": final_text,
-                    "spokenText": spoken,
+                    "spokenText": notify.then_some(&spoken),
+                    "notificationSuppressed": !notify,
                 }),
             )
             .await;
@@ -3447,7 +3610,7 @@ async fn finalize_live_run_success(
             false
         }
     };
-    if !should_speak {
+    if !should_speak || !notify {
         return;
     }
     call.upstream
@@ -3462,7 +3625,12 @@ async fn finalize_live_run_success(
         .await;
 }
 
-async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg: &str) {
+async fn finalize_live_run_failure(
+    call: &Arc<ActiveCall>,
+    run_id: &str,
+    raw_msg: &str,
+    notify: bool,
+) {
     let msg = raw_msg.trim();
     let msg = if msg.is_empty() {
         "run did not complete"
@@ -3485,6 +3653,7 @@ async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg
                     "runId": run_id,
                     "text": msg,
                     "failed": true,
+                    "notificationSuppressed": !notify,
                 }),
             )
             .await;
@@ -3493,7 +3662,7 @@ async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg
             false
         }
     };
-    if !should_announce {
+    if !should_announce || !notify {
         return;
     }
     call.upstream
@@ -3506,7 +3675,7 @@ async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg
         .await;
 }
 
-async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
+async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str, notify: bool) {
     let _interrupt = call.interrupt_lock.lock().await;
     let should_announce = {
         let mut active = call.active_run.lock().await;
@@ -3524,6 +3693,7 @@ async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
                     "runId": run_id,
                     "text": "Task cancelled.",
                     "cancelled": true,
+                    "notificationSuppressed": !notify,
                 }),
             )
             .await;
@@ -3532,7 +3702,7 @@ async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
             false
         }
     };
-    if !should_announce {
+    if !should_announce || !notify {
         return;
     }
     call.upstream
@@ -3592,13 +3762,14 @@ fn spawn_reply_follower(
     run_id: String,
     prompt_preview: String,
     receipt: execution::Utterance,
+    after: i64,
 ) {
     tokio::spawn(async move {
         let mut stream = conversations::subscribe(
             state.clone(),
             call.session_id.clone(),
             Some(run_id.clone()),
-            -1,
+            after,
         );
         let mut started_at_ms = Utc::now().timestamp_millis();
         let mut accumulated = String::new();
@@ -3693,13 +3864,14 @@ fn spawn_reply_follower(
                                 json!({
                                     "runId": run_id,
                                     "stage": "tool.started",
+                                    "timeToFirstActionMs": (tool_count==1).then(||(now_ms-started_at_ms).max(0)),
                                     "tool": tool_label,
                                     "toolCount": tool_count,
                                     "elapsedSec": elapsed_sec,
                                 }),
                             )
                             .await;
-                            if now_ms - last_progress_push_ms >= 6_000 {
+                            if !receipt.filtered() && now_ms - last_progress_push_ms >= 6_000 {
                                 last_progress_push_ms = now_ms;
                                 call.upstream
                                     .append_text(format!(
@@ -3723,7 +3895,7 @@ fn spawn_reply_follower(
                                 }),
                             )
                             .await;
-                            if status == "failed" {
+                            if status == "failed" && !receipt.filtered() {
                                 call.upstream
                                     .append_text(
                                         "[CueMesh Live Progress] A tool call failed; the backend agent is trying an alternative approach."
@@ -3744,7 +3916,7 @@ fn spawn_reply_follower(
                             accumulated.clear();
                             milestone_buf.clear();
                             in_code_fence = false;
-                            if !promoted.is_empty() {
+                            if !receipt.filtered() && !promoted.is_empty() {
                                 let mut temp = format!("{promoted}\n");
                                 let mut fence = false;
                                 let extracted = extract_commentary_milestones(&mut temp, &mut fence);
@@ -3767,13 +3939,14 @@ fn spawn_reply_follower(
                         "prompt.delta" => {
                             if let Some(delta) = ev.data.get("delta").and_then(Value::as_str) {
                                 accumulated.push_str(delta);
-                                milestone_buf.push_str(delta);
+                                if !receipt.filtered() { milestone_buf.push_str(delta); }
                                 call.emit(
                                     "live.reply.delta",
                                     json!({
                                         "role": "assistant",
                                         "runId": run_id,
                                         "delta": delta,
+                                        "notificationSuppressed": receipt.filtered(),
                                     }),
                                 )
                                 .await;
@@ -3852,7 +4025,7 @@ fn spawn_reply_follower(
                             break;
                         }
                         "prompt.cancelled" => {
-                            finalize_live_run_cancelled(&call, &run_id).await;
+                            finalize_live_run_cancelled(&call, &run_id, receipt.allows("cancelled")).await;
                             finalized = true;
                             break;
                         }
@@ -3865,7 +4038,7 @@ fn spawn_reply_follower(
                                 .get("error")
                                 .and_then(Value::as_str)
                                 .unwrap_or("run did not complete");
-                            finalize_live_run_failure(&call, &run_id, msg).await;
+                            finalize_live_run_failure(&call, &run_id, msg, receipt.allows("failed")).await;
                             finalized = true;
                             break;
                         }
@@ -3888,13 +4061,13 @@ fn spawn_reply_follower(
                                 )
                                 .await;
                             } else if task.status == "cancelled" {
-                                finalize_live_run_cancelled(&call, &run_id).await;
+                                finalize_live_run_cancelled(&call, &run_id, receipt.allows("cancelled")).await;
                             } else {
                                 let err = task
                                     .last_error
                                     .as_deref()
                                     .unwrap_or("run did not complete");
-                                finalize_live_run_failure(&call, &run_id, err).await;
+                                finalize_live_run_failure(&call, &run_id, err, receipt.allows("failed")).await;
                             }
                             finalized = true;
                             break;
@@ -3911,10 +4084,10 @@ fn spawn_reply_follower(
                     finalize_live_run_success(&state, &call, &run_id, started_at_ms, &accumulated)
                         .await;
                 } else if task.status == "cancelled" {
-                    finalize_live_run_cancelled(&call, &run_id).await;
+                    finalize_live_run_cancelled(&call, &run_id, receipt.allows("cancelled")).await;
                 } else if terminal(&task.status) {
                     let err = task.last_error.as_deref().unwrap_or("run did not complete");
-                    finalize_live_run_failure(&call, &run_id, err).await;
+                    finalize_live_run_failure(&call, &run_id, err, receipt.allows("failed")).await;
                 }
             }
         }
@@ -4005,6 +4178,7 @@ pub(super) async fn delete_session(
         .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
 
     call.retire().await;
+    user_tasks::retire_input(&state, &call.session_id, &call.call_id).await;
     {
         let mut by_session = state.live_calls.by_session.lock().await;
         if by_session.get(&call.session_id).map(String::as_str) == Some(call_id.as_str()) {

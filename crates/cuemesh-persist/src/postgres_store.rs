@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("postgres/010_notification_policy.sql"),
     include_str!("external_wakes.sql"),
     include_str!("task_checkpoints.sql"),
+    include_str!("user_tasks.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -204,6 +205,10 @@ fn connection_config(dsn: &str) -> Result<ConnectionConfig, PersistError> {
 }
 
 pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
+    migrate_through(connection, MIGRATIONS)
+}
+
+fn migrate_through(connection: &db::Connection, migrations: &[&str]) -> Result<(), PersistError> {
     let transaction = connection.begin(true)?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS cuemesh_schema_migrations (version BIGINT PRIMARY KEY)",
@@ -214,7 +219,7 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
         params![],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if present > MIGRATIONS.len() as i64 {
+    if present > migrations.len() as i64 {
         return Err(PersistError::Conflict(
             "PostgreSQL schema requires a newer CueMesh version",
         ));
@@ -226,7 +231,7 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
             "PostgreSQL migration history is not contiguous",
         ));
     }
-    for (index, migration) in MIGRATIONS.iter().enumerate().skip(present as usize) {
+    for (index, migration) in migrations.iter().enumerate().skip(present as usize) {
         if index + 1 == 6 {
             subscription_migration::postgres(&transaction)?;
         }
@@ -253,6 +258,8 @@ macro_rules! dispatch {
 mod checkpoints;
 #[path = "external_wakes_postgres.rs"]
 mod external_wakes_postgres;
+#[path = "user_tasks/postgres.rs"]
+mod user_task_store;
 
 #[async_trait]
 impl SteerStore for PostgresStore {

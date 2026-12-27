@@ -329,8 +329,8 @@ pub(super) async fn session_context_handler(
     Ok(Json(result))
 }
 
-/// Acknowledge all unresolved uncertain runs on `session_id` (bounded multi-pass
-/// loop covering both `unresolved_run_ids` and `recent_terminal_tasks`).
+/// Preserve legacy bulk recovery for runs without a user request. A registered
+/// task needs its own verified evidence via the per-run reconciliation route.
 pub(crate) async fn reconcile_all_uncertain_runs(
     state: &AppState,
     session_id: &str,
@@ -375,6 +375,13 @@ pub(crate) async fn reconcile_all_uncertain_runs(
             if !seen.insert(run_id.clone()) {
                 continue;
             }
+            if !matches!(state.store.task_for_run(&run_id).await, Ok(None)) {
+                continue;
+            }
+            if !matches!(state.store.get_task(&run_id).await, Ok(Some(task)) if task.source!=cuemesh_persist::coding_thread::SOURCE)
+            {
+                continue;
+            }
             if state
                 .store
                 .acknowledge_uncertain(session_id, &run_id, &clean_note)
@@ -399,7 +406,7 @@ pub(crate) struct ResetSessionBody {
 }
 
 /// Start Fresh (`POST /api/v1/sessions/{id}/reset`): discards warm upstream
-/// engine state, reconciles any stale uncertain runs, and writes a durable
+/// engine state, checkpoints user requests, and writes a durable
 /// fresh-start divider while preserving visible history and agent memory.
 pub(super) async fn reset_session_handler(
     accounts::ScopedState(state): accounts::ScopedState,
@@ -427,6 +434,7 @@ pub(super) async fn reset_session_handler(
     )
     .await?;
     let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, &note).await;
+    let task_recovery = crate::user_tasks::recover(&state, &id).await?;
 
     let reset_at = now();
     let _ = state
@@ -451,6 +459,7 @@ pub(super) async fn reset_session_handler(
         "session_id": id,
         "acknowledged_runs": acknowledged_runs,
         "warm_reset": true,
+        "task_recovery": task_recovery,
         "reset_at": reset_at,
     })))
 }

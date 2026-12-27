@@ -1,5 +1,5 @@
 # Requires PowerShell 7, cargo and PostgreSQL 16+ binaries (no running service needed).
-# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -ExternalWakesOnly | -SchedulerOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
+# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -ExternalWakesOnly | -SchedulerOnly | -UserTasksOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
 # Run as a normal user on platforms where initdb refuses to run as root.
 [CmdletBinding(DefaultParameterSetName='Full')]
 param(
@@ -10,6 +10,10 @@ param(
     [Parameter(ParameterSetName='Coding')][switch]$CodingOnly,
     [Parameter(ParameterSetName='ExternalWakes')][switch]$ExternalWakesOnly,
     [Parameter(ParameterSetName='Scheduler')][switch]$SchedulerOnly,
+    [Parameter(ParameterSetName='UserTasks')][switch]$UserTasksOnly,
+    [Parameter(ParameterSetName='TaskStore',Mandatory=$true)]
+    [ValidateSet('Channel','DccLock','Lease','Issues')]
+    [string]$TaskStoreContract,
     [switch]$UseVx,
     [string]$PgBin,
     [string]$Toolchain,
@@ -111,6 +115,24 @@ port = $port
     $started = $true
     $dsn = "postgresql://${role}:${secret}@127.0.0.1:${port}/postgres?sslmode=disable"
     Write-Host "Testing on $version, loopback only."
+    if ($TaskStoreContract) {
+        # Each contract needs a fresh queue. Run exactly one per disposable
+        # cluster. The caller cannot supply a database or arbitrary test name.
+        $test = switch ($TaskStoreContract) {
+            'Channel' { 'postgres_channel_admission_recovery' }
+            'DccLock' { 'tests::dcc_lock_serializes_same_host_and_allows_distinct_hosts_in_postgres' }
+            'Lease'   { 'tests::deferred_team_fences_the_earlier_claim_in_postgres' }
+            'Issues'  { 'issues::tests::postgres_issue_store_contract' }
+        }
+        $target = if ($TaskStoreContract -eq 'Channel') { @('--test', 'prompt_recovery') } else { @('--lib') }
+        Invoke-RustTest (@($target) + @($test, '--', '--ignored', '--exact', '--format=pretty')) $test
+        return
+    }
+    if ($UserTasksOnly -or $PSCmdlet.ParameterSetName -eq 'Full') {
+        $test = 'postgres_store::user_task_store::postgres_user_tasks_upgrade_and_replay'
+        Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test
+        if ($UserTasksOnly) { return }
+    }
     if ($CodingOnly) {
         $test = 'automation_mcp::coding_thread::tests::postgres_coding_dispatch_and_delivery_are_durable_across_connections'
         Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'

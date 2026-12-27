@@ -88,6 +88,7 @@ mod tool_output_preview;
 mod turn_admission;
 mod turn_timeouts;
 mod user_schedules;
+mod user_tasks;
 mod web_chat;
 mod work;
 mod work_trackers;
@@ -152,6 +153,7 @@ pub struct AppState {
     subscription_stream_slots: Arc<tokio::sync::Semaphore>,
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
+    dcc_buddy: Option<user_tasks::BuddyHost>,
     pub monica_adapter: Arc<dyn Adapter>,
     audio: Arc<audio::Registry>,
     backup_dir: Option<std::path::PathBuf>,
@@ -551,6 +553,7 @@ impl AppState {
             )),
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
+            dcc_buddy: user_tasks::BuddyHost::configured()?,
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
             audio: Arc::default(),
             backup_dir: None,
@@ -689,6 +692,7 @@ pub fn router(state: AppState) -> Router {
         admission::Admission::from_env(&state.bind, state.token.is_some(), origins.clone());
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
+        .merge(user_tasks::routes())
         .merge(
             collaboration::routes()
                 .merge(integrations::routes())
@@ -3107,6 +3111,14 @@ async fn prompt_acp_session(
         }
     };
     leader_recall::attach(state, entrypoint, task, &mut prompt).await?;
+    if let Some(checkpoint) = user_tasks::turn_checkpoint(state, task).await? {
+        if let Some(blocks) = prompt.as_array_mut() {
+            blocks.insert(
+                blocks.len().saturating_sub(1),
+                json!({"type":"text","text":checkpoint}),
+            );
+        }
+    }
     if entrypoint.extra.contains_key("studio_dcc_agent") && receipt.is_none() {
         let targets = studio::available_targets(state).await;
         if let Some(blocks) = prompt.as_array_mut() {

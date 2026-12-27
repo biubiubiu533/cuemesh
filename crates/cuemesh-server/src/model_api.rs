@@ -1202,9 +1202,13 @@ pub(crate) async fn execute_prompt(
             content: m.content.clone(),
         })
         .collect();
+    let content = match user_tasks::turn_checkpoint(state, task).await? {
+        Some(checkpoint) => format!("{checkpoint}\n\n{}", task.prompt),
+        None => task.prompt.clone(),
+    };
     turn_messages.push(ModelTurnMessage {
         role: "user".into(),
-        content: task.prompt.clone(),
+        content,
     });
 
     let base_instructions = settings::instructions(state, agent).await?;

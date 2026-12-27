@@ -5,6 +5,8 @@ pub(super) struct CreateRunRequest {
     content: String,
     notification: Option<cuemesh_core::notification::NotificationPolicy>,
     context: Option<Value>,
+    #[serde(default, alias = "userTask")]
+    user_task: Option<user_tasks::RequestHint>,
     #[serde(default)]
     options: run_options::RunOptions,
     /// Schedule a run instead of starting it now; omitted means immediately due.
@@ -91,7 +93,14 @@ pub(super) async fn create_session_run(
             .map(|goal| (goal.objective.clone(), goal.limits.clone())),
         parent: parent.clone(),
     };
-    let task = enqueue_admitted_turn(
+    let registration = user_tasks::text_registration(
+        &state,
+        &request.content,
+        request.context.as_ref(),
+        request.user_task,
+        parent.is_none(),
+    )?;
+    let task = enqueue_requested_turn(
         &state,
         &session,
         TurnRequest {
@@ -106,9 +115,11 @@ pub(super) async fn create_session_run(
             runtime_fallback: request.runtime_fallback,
         },
         &admission,
+        registration,
     )
     .await?;
     let mut run = prompt_run(&task);
+    user_tasks::attach_receipt(&state, &task, &mut run).await?;
     if let Some((parent, policy)) = parent {
         // Linked in the admission transaction; a replay with another parent is 409.
         run["parent_run_id"] = json!(parent);
@@ -387,8 +398,20 @@ pub(super) async fn enqueue_admitted_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
+    enqueue_requested_turn(state, session, request, admission, None).await
+}
+
+pub(super) async fn enqueue_requested_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+    registration: Option<cuemesh_persist::user_tasks::Registration>,
+) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    let prepared = prepare_turn_without_skill_check(state, session, &request, admission)
+        .await?
+        .with_registration(registration);
     if let Err(err) = runtime_policy::ensure_session_not_revoked(
         state.store.as_ref(),
         &session.id,
@@ -463,6 +486,23 @@ pub(super) async fn enqueue_admitted_turn(
 }
 
 impl PreparedTurn {
+    pub(super) fn with_registration(
+        mut self,
+        registration: Option<cuemesh_persist::user_tasks::Registration>,
+    ) -> Self {
+        if let Some(reg) = &registration {
+            // Default text admission must still replay pre-upgrade keys.
+            if reg.intent != cuemesh_persist::user_tasks::Intent::New
+                || reg.alias.is_some()
+                || reg.summary_supplied
+            {
+                self.fingerprint = digest(&json!([self.fingerprint, reg]));
+            }
+        }
+        self.registration = registration;
+        self
+    }
+
     /// Finish only the storage work once validation and runtime preparation are done.
     pub(super) async fn commit(
         self,
@@ -491,6 +531,7 @@ impl PreparedTurn {
             task,
             fingerprint,
             mut provenance,
+            registration,
         } = self;
         if let Some(sid) = task.session_id.as_deref() {
             if let Err(err) = runtime_policy::ensure_session_not_revoked(
@@ -522,7 +563,12 @@ impl PreparedTurn {
             }
         }
         let idempotency = key.map(|key| (key, fingerprint.as_str()));
-        let (task, created) = if admission.goal.is_some() || admission.parent.is_some() {
+        let (task, created) = if let Some(registration) = registration {
+            state
+                .store
+                .admit_request(&task, idempotency, admission, registration)
+                .await?
+        } else if admission.goal.is_some() || admission.parent.is_some() {
             state
                 .store
                 .admit_task(&task, idempotency, admission)
@@ -537,6 +583,7 @@ impl PreparedTurn {
 }
 
 pub(super) struct PreparedTurn {
+    registration: Option<cuemesh_persist::user_tasks::Registration>,
     pub task: TaskRecord,
     pub provenance: super::session_provenance::SessionProvenance,
     pub(super) fingerprint: String,
@@ -798,6 +845,7 @@ async fn encode_turn(
         bound_at: task.created_at.clone(),
     };
     Ok(PreparedTurn {
+        registration: None,
         task,
         fingerprint,
         provenance,
@@ -933,6 +981,9 @@ pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRec
         .await?
         .ok_or_else(|| ServerError::NotFound(id.into()))?;
     state.pending_run_approvals.cancel_for_run(id).await;
+    if matches!(task.status.as_str(), "cancel_requested" | "cancelled") {
+        user_tasks::interrupt_actions(state, &task).await?;
+    }
     // The store cancelled request_cancel descendants in the same transaction;
     // release any approval prompt they were waiting on as well.
     let mut stack = vec![id.to_owned()];

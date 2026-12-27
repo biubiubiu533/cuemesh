@@ -131,6 +131,14 @@ async fn project(scope: &Scope, id: &str) -> Result<RegisteredProject, ServerErr
         ));
     }
     let path = FsPath::new(&project.path);
+    if scope.state.account_id != accounts::DEFAULT_ACCOUNT_ID
+        && !is_path_within(
+            &resolve_canonical_path(path)?,
+            &resolve_canonical_path(&root)?,
+        )
+    {
+        return Err(ServerError::Forbidden);
+    }
     if project.kind != "local_workspace"
         || !path.is_absolute()
         || !path.is_dir()

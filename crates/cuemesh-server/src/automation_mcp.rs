@@ -16,7 +16,6 @@ use crate::personal::workspace::{
 use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) mod coding_thread;
 mod tracker_connections;
 #[path = "external_wakes_mcp.rs"]
 mod wake_tools;
@@ -47,6 +46,11 @@ struct Scope {
 }
 
 impl Scope {
+    async fn request_turn(&self) -> Result<user_tasks::automation::Turn<'_>, ServerError> {
+        let task = self.live_task().await?;
+        user_tasks::automation::Turn::from_claim(&self.state, task).await
+    }
+
     fn can_read_external_sessions(&self) -> bool {
         self.active.load(Ordering::SeqCst) && allows_external_sessions(&self.state)
     }
@@ -62,6 +66,17 @@ impl Scope {
         if !self.active.load(Ordering::SeqCst) || self.lease_generation <= 0 {
             return Err(ServerError::Forbidden);
         }
+        // Revocation followed by account recreation must not revive an old
+        // MCP URL, even when the replacement uses the same account ID.
+        if self.state.account_id != accounts::DEFAULT_ACCOUNT_ID
+            && !self
+                .state
+                .for_account_id(&self.state.account_id)
+                .await
+                .is_ok_and(|current| Arc::ptr_eq(&current.scope, &self.state.scope))
+        {
+            return Err(ServerError::Forbidden);
+        }
         let task = self
             .state
             .store
@@ -73,7 +88,8 @@ impl Scope {
             .as_deref()
             .and_then(|until| chrono::DateTime::parse_from_rfc3339(until).ok())
             .is_some_and(|until| until > Utc::now());
-        if task.status != "running"
+        if !self.active.load(Ordering::SeqCst)
+            || task.status != "running"
             || task.agent_id != self.agent
             || task.session_id != self.session_id
             || task.lease_generation != self.lease_generation
@@ -175,6 +191,7 @@ pub(super) fn append_instructions(
          verified only after a fresh verified receipt."
     );
     let note = format!("{note}\n{}", coding_thread::GUIDANCE);
+    let note = format!("{note}\n{}", user_tasks::automation::INSTRUCTIONS);
     match existing.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => format!("{text}\n\n{note}"),
         None => note,
@@ -198,7 +215,7 @@ impl Connection {
         task: &TaskRecord,
         entrypoint: &cuemesh_manifest::Entrypoint,
     ) -> Result<Option<Self>, ServerError> {
-        if !enabled(entrypoint) || task.source == cuemesh_persist::coding_thread::SOURCE {
+        if !enabled(entrypoint) {
             return Ok(None);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1188,6 +1205,7 @@ fn tools(
     can_read_external_sessions: bool,
     can_connect: bool,
     can_bind_external: bool,
+    can_tasks: bool,
 ) -> Value {
     let mut catalog = json!({ "tools": [
         {
@@ -1347,6 +1365,9 @@ fn tools(
             }
         }
     ]});
+    if can_tasks {
+        user_tasks::automation::extend(catalog["tools"].as_array_mut().expect("static tool list"));
+    }
     if can_read_external_sessions {
         let tools = catalog["tools"].as_array_mut().expect("static tool list");
         tools.push(json!({
@@ -1525,7 +1546,6 @@ fn tools(
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
         }));
-        list.extend(coding_thread::tools());
     }
     if can_bind_external {
         wake_tools::extend(catalog["tools"].as_array_mut().expect("static tool list"));
@@ -1582,9 +1602,21 @@ pub(crate) async fn active_project_dir_for_agent(
     let _guard = projects_lock().lock().await;
     let store = load_projects_store(&root).ok()?;
     let active_id = store.active_project_id.as_deref()?;
-    let project = store.projects.iter().find(|p| p.id == active_id)?;
+    let mut matches = store.projects.iter().filter(|p| p.id == active_id);
+    let project = matches.next()?;
+    if matches.next().is_some() || project.kind != "local_workspace" {
+        return None;
+    }
     let path = std::path::Path::new(&project.path);
-    if path.is_dir() {
+    if path.is_absolute()
+        && path.is_dir()
+        && stable_project_id(&project.kind, &canonical_path_string(path)) == active_id
+        && (state.account_id == accounts::DEFAULT_ACCOUNT_ID
+            || is_path_within(
+                &resolve_canonical_path(path).ok()?,
+                &resolve_canonical_path(&root).ok()?,
+            ))
+    {
         Some(project.path.clone())
     } else {
         None
@@ -2258,11 +2290,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
 
     let can_connect = tracker_connections::authorized(scope).await;
     let can_bind_external = wake_tools::available(scope).await;
+    let can_tasks = scope.request_turn().await.is_ok();
     let listed = tools(
         can_recall,
         can_read_external_sessions,
         can_connect,
         can_bind_external,
+        can_tasks,
     );
     let available: Vec<String> = listed["tools"]
         .as_array()
@@ -2450,13 +2484,6 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "can_read_external_sessions": can_read_external_sessions
         },
         "domains": {
-            "coding_threads": {
-                "read": session_active && scope.session_id.is_some(),
-                "write": session_active && scope.session_id.is_some(),
-                "scope": "origin_session",
-                "state": base_state,
-                "freshness": freshness_label
-            },
             "projects": {
                 "read": session_active,
                 "write": session_active,
@@ -2472,6 +2499,8 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
                 "scope": "run",
                 "freshness": freshness_label
             },
+            "user_tasks":{"read":can_tasks,"write":can_tasks,"scope":"current_conversation",
+                "dcc_buddy_host_configured":allows_external && scope.state.dcc_buddy.is_some()},
             "schedules": {
                 "read": session_active,
                 "write": session_active,
@@ -2583,6 +2612,7 @@ async fn rpc(
             scope.can_read_external_sessions(),
             tracker_connections::authorized(&scope).await,
             wake_tools::available(&scope).await,
+            scope.request_turn().await.is_ok(),
         ),
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
@@ -2611,13 +2641,19 @@ async fn rpc(
                 "list_projects" => list_projects_tool(&scope, args).await,
                 "create_project" => create_project_tool(&scope, args).await,
                 "select_project" => select_project_tool(&scope, args).await,
-                "start_coding_thread" => coding_thread::start(&scope, args).await,
-                "get_coding_run" => coding_thread::track(&scope, args, false).await,
-                "cancel_coding_run" => coding_thread::track(&scope, args, true).await,
                 name if tracker_connections::handles(name) => {
                     let result = tracker_connections::call(&scope, name, args).await;
                     return Json(json!({"jsonrpc":"2.0", "id":id, "result":result}))
                         .into_response();
+                }
+                "start_coding_thread" => coding_thread::start(&scope, args).await,
+                "get_coding_run" => coding_thread::track(&scope, args, false).await,
+                "cancel_coding_run" => coding_thread::track(&scope, args, true).await,
+                name if user_tasks::automation::NAMES.contains(&name) => {
+                    match scope.request_turn().await {
+                        Ok(turn) => turn.call(name, args).await,
+                        Err(err) => Err(err),
+                    }
                 }
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
@@ -3028,9 +3064,6 @@ mod tests {
                 "list_projects",
                 "create_project",
                 "select_project",
-                "start_coding_thread",
-                "get_coding_run",
-                "cancel_coding_run",
             ]
         );
 
