@@ -20,16 +20,18 @@ pub use sync::{
     SyncRecord, SyncResult, SyncRole, SyncStatus, MAX_CHANGE_PAGE_BYTES,
 };
 
-use rusqlite::OptionalExtension as _;
 mod goals;
 mod handoff;
 pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};
 mod inbox;
+pub mod issues;
 mod lineage;
 pub mod memory_fts;
 mod postgres_store;
+pub mod provenance;
 mod reconciliation;
 mod resume;
+mod sqlite_migration;
 mod steer;
 pub use steer::{SteerInput, SteerStore};
 mod turns;
@@ -118,6 +120,23 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     fn supports_local_backups(&self) -> bool {
         true
     }
+
+    async fn issue_snapshot(
+        &self,
+        selection: issues::IssueSelection,
+    ) -> Result<issues::IssueSnapshot, PersistError>;
+    async fn commit_issues(
+        &self,
+        revision: i64,
+        next_seq: u64,
+        changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
+    ) -> Result<(), PersistError>;
+    async fn issue_page(
+        &self,
+        filter: issues::IssueFilter,
+    ) -> Result<issues::IssuePage, PersistError>;
+    async fn issue_detail(&self, id: &str) -> Result<issues::IssueDetail, PersistError>;
+    async fn issue_counts(&self) -> Result<issues::IssueCounts, PersistError>;
 
     async fn migrate(&self) -> Result<(), PersistError>;
     async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError>;
@@ -247,6 +266,34 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         session: &SessionRecord,
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError>;
+    /// Atomically replace one key inside a task's context JSON without
+    /// overwriting unrelated task fields changed by concurrent writers.
+    async fn patch_task_context(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), PersistError>;
+    /// Atomically defer an unclaimed queued/retry-wait task (`attempts = 0`) to
+    /// `until` and record `hold` under `context_key`, preserving its original
+    /// `run_after` lower bound and unrelated task/context fields.
+    async fn defer_queued_task(
+        &self,
+        id: &str,
+        at: &str,
+        until: &str,
+        context_key: &str,
+        hold: &Value,
+    ) -> Result<bool, PersistError>;
+    /// Atomically clear `context_key` on an unclaimed queued/retry-wait task
+    /// (`attempts = 0`) and make it due at `at` without moving `run_after`
+    /// earlier than its original requested start time.
+    async fn release_queued_task_hold(
+        &self,
+        id: &str,
+        at: &str,
+        context_key: &str,
+    ) -> Result<bool, PersistError>;
 
     /// Record an early refusal without opening a child session. Admission rechecks.
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError>;
@@ -282,6 +329,21 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// Skip previously accepted deliveries before resolving a mutable agent.
+    async fn channel_event_exists(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<bool, PersistError>;
+    /// Commit the inbox receipt, prompt and first binding. None denotes a duplicate.
+    async fn enqueue_channel_task(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        task: &TaskRecord,
+        idempotency: (&str, &str),
+        binding: &provenance::SessionProvenance,
+    ) -> Result<Option<TaskRecord>, PersistError>;
     /// ADR 0006/0007: admit a run with its parent link and goal in one transaction.
     async fn admit_task(
         &self,
@@ -289,6 +351,17 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         idempotency: Option<(&str, &str)>,
         admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// Resolve a stored receipt under the same write reservation as admission,
+    /// validating the submitted goal, options, schedule and parent lineage.
+    async fn replay_task(
+        &self,
+        task: &TaskRecord,
+        key: &str,
+        fingerprint: &str,
+        admission: &Admission,
+        harness_id: Option<String>,
+        default_model: Option<String>,
+    ) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError>;
     /// Commit all queued tasks, lineage, goals and orchestration state together.
     async fn commit_run_batch(
         &self,
@@ -341,6 +414,9 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError>;
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
+    /// Synchronous task lookup for `spawn_blocking` workers that must not hold
+    /// a Tokio runtime thread while querying SQLite.
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError>;
     async fn record_usage(&self, entry: UsageEntry) -> Result<(UsageRecord, bool), PersistError>;
     async fn usage_page(&self, filter: UsageFilter) -> Result<UsagePage, PersistError>;
@@ -351,6 +427,31 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         lease_until: &str,
         lease_owner: &str,
     ) -> Result<Option<TaskRecord>, PersistError>;
+    /// Claim the oldest eligible task whose runtime/agent is not in `exclude_runtimes`,
+    /// recording `waiting_for_runtime_capacity` on eligible tasks skipped due to saturation.
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_runtimes: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError>;
+    /// Synchronize `waiting_for_runtime_capacity` across eligible queued/retry_wait tasks
+    /// for the currently saturated runtime/agent keys and return their ordered task ids.
+    async fn sync_waiting_for_runtime_capacity(
+        &self,
+        now: &str,
+        saturated_runtimes: &[String],
+    ) -> Result<Vec<String>, PersistError>;
+    /// Read the ordered ids of queued/retry_wait tasks currently marked as waiting for
+    /// runtime capacity without acquiring the database writer lock.
+    async fn waiting_for_runtime_capacity_ids(&self) -> Result<Vec<String>, PersistError>;
+    /// Record why an eligible queued task was skipped by the scheduler.
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError>;
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError>;
     async fn renew_task_lease(
         &self,
@@ -376,6 +477,18 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         task: &TaskRecord,
         output: Option<&MessageRecord>,
         usage: Option<&UsageRecord>,
+    ) -> Result<bool, PersistError>;
+    /// Requeue a claimed run on another runtime under the caller's lease when
+    /// the current attempt is proven free of unconfirmed external effects.
+    /// Increments `lease_generation` so the original worker's heartbeat and
+    /// completion cannot touch the requeued attempt.
+    async fn requeue_claimed_task(
+        &self,
+        task: &TaskRecord,
+        agent_id: &str,
+        context: &Value,
+        options_json: Option<&str>,
+        at: &str,
     ) -> Result<bool, PersistError>;
     async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError>;
     async fn event_page(
@@ -407,7 +520,10 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError>;
     async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError>;
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError>;
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError>;
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError>;
     async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError>;
     async fn remember_channel_event(
@@ -542,10 +658,8 @@ impl ReadPool {
         if connections.is_empty() {
             return None;
         }
-        let index = self
-            .next
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % connections.len();
+        let index =
+            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % connections.len();
         Some(
             connections[index]
                 .lock()
@@ -570,10 +684,7 @@ impl RelationalStore {
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         }
         let connection = rusqlite::Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        // A committed dispatch receipt must survive loss of power, not just a process
-        // crash. NORMAL can lose a WAL commit after the runtime has already acted.
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        sqlite_migration::configure(&connection)?;
         let reads = ReadPool::open(path)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection::sqlite_connection(connection))),
@@ -630,6 +741,15 @@ fn write_checkpoint(
     Ok(())
 }
 
+fn write_settings(connection: &Connection, key: &str, value: &Value) -> Result<(), PersistError> {
+    connection.execute(
+        "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+         ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
 fn read_settings(connection: &Connection, key: &str) -> Result<(i64, Value), PersistError> {
     let entry: Option<(i64, String)> = connection
         .query_row(
@@ -662,10 +782,8 @@ fn read_settings_many(
     let sql = format!(
         "SELECT key, revision, value FROM workspace_settings WHERE key IN ({placeholders})"
     );
-    let params: Vec<&dyn rusqlite::ToSql> = keys
-        .iter()
-        .map(|key| key as &dyn rusqlite::ToSql)
-        .collect();
+    let params: Vec<&dyn rusqlite::ToSql> =
+        keys.iter().map(|key| key as &dyn rusqlite::ToSql).collect();
     let mut found: std::collections::HashMap<String, (i64, Value)> =
         std::collections::HashMap::new();
     let mut statement = connection.prepare(&sql)?;
@@ -681,11 +799,7 @@ fn read_settings_many(
     }
     Ok(keys
         .iter()
-        .map(|key| {
-            found
-                .remove(*key)
-                .unwrap_or((0, serde_json::json!({})))
-        })
+        .map(|key| found.remove(*key).unwrap_or((0, serde_json::json!({}))))
         .collect())
 }
 
@@ -729,6 +843,32 @@ impl Store for RelationalStore {
         )
     }
 
+    async fn issue_snapshot(
+        &self,
+        selection: issues::IssueSelection,
+    ) -> Result<issues::IssueSnapshot, PersistError> {
+        issues::snapshot(&*self.read_connection()?, &selection)
+    }
+    async fn commit_issues(
+        &self,
+        revision: i64,
+        next_seq: u64,
+        changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
+    ) -> Result<(), PersistError> {
+        issues::commit(&*self.connection()?, revision, next_seq, &changes)
+    }
+    async fn issue_page(
+        &self,
+        filter: issues::IssueFilter,
+    ) -> Result<issues::IssuePage, PersistError> {
+        issues::page(&*self.read_connection()?, &filter)
+    }
+    async fn issue_detail(&self, id: &str) -> Result<issues::IssueDetail, PersistError> {
+        issues::detail(&*self.read_connection()?, id)
+    }
+    async fn issue_counts(&self) -> Result<issues::IssueCounts, PersistError> {
+        issues::counts(&*self.read_connection()?)
+    }
     fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
         Some(history_embeddings::HistoryEmbeddings(self.clone()))
     }
@@ -865,7 +1005,9 @@ impl Store for RelationalStore {
     }
 
     async fn inbox_page(&self, filter: InboxFilter) -> Result<Value, PersistError> {
-        inbox::page(&mut *self.connection()?, filter)
+        // The page uses a deferred read transaction only. Keeping it on the
+        // writer would make every inbox refresh queue behind mutations.
+        inbox::page(&mut *self.read_connection()?, filter)
     }
 
     async fn inbox_item(&self, id: &str) -> Result<Value, PersistError> {
@@ -909,11 +1051,7 @@ impl Store for RelationalStore {
         } else {
             merge_json_patch(value, patch)
         };
-        transaction.execute(
-            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
-            params![key, updated.to_string()],
-        )?;
+        write_settings(&transaction, key, &updated)?;
         let updated = read_settings(&transaction, key)?;
         transaction.commit()?;
         Ok(updated)
@@ -931,11 +1069,7 @@ impl Store for RelationalStore {
         if current != revision {
             return Err(PersistError::StaleRevision);
         }
-        transaction.execute(
-            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
-            params![key, value.to_string()],
-        )?;
+        write_settings(&transaction, key, &value)?;
         let updated = read_settings(&transaction, key)?;
         transaction.commit()?;
         Ok(updated)
@@ -972,197 +1106,10 @@ impl Store for RelationalStore {
         let Some(connection) = db.sqlite() else {
             return postgres_store::migrate(&db);
         };
-        connection.execute_batch(
-            r#"
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                agent_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                closed_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                agent_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'api',
-                thread_id TEXT,
-                worker_id TEXT,
-                execution_dir TEXT,
-                prompt TEXT NOT NULL,
-                status TEXT NOT NULL,
-                attempts INTEGER NOT NULL,
-                max_attempts INTEGER NOT NULL,
-                run_after TEXT NOT NULL,
-                lease_until TEXT,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                completed_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS tasks_due_idx ON tasks(status, run_after, lease_until);
-            CREATE TABLE IF NOT EXISTS usage_records (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                agent_id TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL,
-                source TEXT NOT NULL,
-                input_tokens INTEGER NOT NULL,
-                output_tokens INTEGER NOT NULL,
-                input_bytes INTEGER NOT NULL,
-                output_bytes INTEGER NOT NULL,
-                cost_micros INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS usage_created_idx ON usage_records(created_at);
-            CREATE INDEX IF NOT EXISTS usage_agent_idx ON usage_records(agent_id, created_at);
-            CREATE TABLE IF NOT EXISTS runs (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                agent_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                status TEXT NOT NULL,
-                skill_id TEXT,
-                server_id TEXT,
-                tool TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                finished_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                seq INTEGER NOT NULL,
-                event_type TEXT NOT NULL,
-                data_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(session_id, seq)
-            );
-            CREATE TABLE IF NOT EXISTS approvals (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                run_id TEXT REFERENCES runs(id),
-                status TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                decided_at TEXT,
-                decided_by TEXT
-            );
-            CREATE TABLE IF NOT EXISTS prompt_requests (
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                key TEXT NOT NULL,
-                fingerprint TEXT NOT NULL,
-                task_id TEXT NOT NULL REFERENCES tasks(id),
-                PRIMARY KEY(session_id, key)
-            );
-            CREATE TABLE IF NOT EXISTS session_imports (
-                agent_id TEXT NOT NULL,
-                source TEXT NOT NULL,
-                external_id TEXT NOT NULL,
-                digest TEXT NOT NULL,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                PRIMARY KEY(agent_id, source, external_id)
-            );
-            CREATE INDEX IF NOT EXISTS tasks_session_status ON tasks(session_id, status);
-            CREATE TABLE IF NOT EXISTS agent_plugin_overrides (
-                agent_id TEXT NOT NULL,
-                plugin_id TEXT NOT NULL,
-                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                PRIMARY KEY(agent_id, plugin_id)
-            );
-            CREATE TABLE IF NOT EXISTS channel_inbox (
-                channel_id TEXT NOT NULL,
-                platform_event_id TEXT NOT NULL,
-                processed_at TEXT NOT NULL,
-                PRIMARY KEY(channel_id, platform_event_id)
-            );
-            CREATE TABLE IF NOT EXISTS channel_sessions (
-                channel_id TEXT NOT NULL,
-                conversation_id TEXT NOT NULL,
-                agent_id TEXT NOT NULL,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                PRIMARY KEY(channel_id, conversation_id, agent_id)
-            );
-            "#,
-        )?;
-        // Earlier local databases could contain tied message sequences.
-        connection.execute_batch(
-            "BEGIN IMMEDIATE;
-             WITH ranked AS (
-                SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq, created_at, id) - 1 AS next_seq
-                FROM messages
-                WHERE session_id IN (SELECT session_id FROM messages GROUP BY session_id, seq HAVING COUNT(*) > 1)
-             )
-             UPDATE messages SET seq = (SELECT next_seq FROM ranked WHERE ranked.id = messages.id)
-             WHERE id IN (SELECT id FROM ranked);
-             CREATE UNIQUE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
-             COMMIT;"
-        )?;
-        let migration =
-            rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-        for (table, name, definition) in [
-            ("tasks", "lease_owner", "TEXT"),
-            ("tasks", "lease_generation", "INTEGER NOT NULL DEFAULT 0"),
-            ("tasks", "source", "TEXT NOT NULL DEFAULT 'api'"),
-            ("tasks", "thread_id", "TEXT"),
-            ("tasks", "worker_id", "TEXT"),
-            ("tasks", "execution_dir", "TEXT"),
-            ("tasks", "options_json", "TEXT"),
-            ("tasks", "context_json", "TEXT"),
-            ("messages", "context_json", "TEXT"),
-        ] {
-            let present = migration
-                .query_row(
-                    "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1",
-                    [table, name],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if !present {
-                migration.execute(
-                    &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
-                    params![],
-                )?;
-            }
-        }
-        inbox::migrate(&migration)?;
-        bots::migrate(&migration)?;
-        migration.execute_batch(include_str!("work.sql"))?;
-        migration.execute_batch(include_str!("feed.sql"))?;
-        migration.execute_batch(include_str!("resume.sql"))?;
-        migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
-        migration.execute_batch(include_str!("sync.sql"))?;
-        migration.execute_batch(include_str!("lineage.sql"))?;
-        migration.execute_batch(include_str!("steer.sql"))?;
-        migration.execute_batch(include_str!("goals.sql"))?;
-        migration.execute_batch(include_str!("handoff.sql"))?;
-        migration.execute_batch(include_str!("handoff_returns.sql"))?;
-        migration.execute_batch(include_str!("handoff_sender.sql"))?;
-        let has_usage_details: bool = migration.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_details')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_usage_details {
-            migration.execute_batch(include_str!("usage.sql"))?;
-            usage::backfill(&db)?;
-        }
-        memory_fts::migrate_sqlite_fts(&migration)?;
-        migration.commit()?;
+        sqlite_migration::migrate(&db, connection)?;
+        // Run feature checks even when the versioned schema was already current.
         subscription_migration::sqlite(&db)?;
+        issues::migrate(&db)?;
         Ok(())
     }
 
@@ -1360,6 +1307,40 @@ impl Store for RelationalStore {
         turns::enqueue(&mut *self.connection()?, task, idempotency, None, None)
     }
 
+    async fn channel_event_exists(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<bool, PersistError> {
+        Ok(self
+            .read_connection()?
+            .query_row(
+                "SELECT 1 FROM channel_inbox WHERE channel_id=?1 AND platform_event_id=?2",
+                params![channel_id, event_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    async fn enqueue_channel_task(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        task: &TaskRecord,
+        idempotency: (&str, &str),
+        binding: &provenance::SessionProvenance,
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        turns::enqueue_channel(
+            &mut *self.connection()?,
+            channel_id,
+            event_id,
+            task,
+            idempotency,
+            binding,
+        )
+    }
+
     async fn admit_task(
         &self,
         task: &TaskRecord,
@@ -1372,6 +1353,26 @@ impl Store for RelationalStore {
             idempotency,
             Some(admission),
             None,
+        )
+    }
+
+    async fn replay_task(
+        &self,
+        task: &TaskRecord,
+        key: &str,
+        fingerprint: &str,
+        admission: &Admission,
+        harness_id: Option<String>,
+        default_model: Option<String>,
+    ) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
+        turns::replay(
+            &mut *self.connection()?,
+            task,
+            key,
+            fingerprint,
+            admission,
+            harness_id,
+            default_model,
         )
     }
 
@@ -1491,7 +1492,7 @@ impl Store for RelationalStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute(
-            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json"),
+            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason"),
             params![
                 task.id,
                 task.session_id,
@@ -1514,9 +1515,200 @@ impl Store for RelationalStore {
                 task.completed_at,
                 task.options_json,
                 task.context,
+                task.waiting_reason,
             ],
         )?;
         Ok(())
+    }
+
+    async fn patch_task_context(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let current: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(PersistError::NotFound(format!("task {id}")));
+        };
+        let mut context: Value = current
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        if !context.is_object() {
+            context = Value::Object(Default::default());
+        }
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(key.to_owned(), value.clone());
+        transaction.execute(
+            "UPDATE tasks SET context_json = ?1 WHERE id = ?2",
+            params![context.to_string(), id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    async fn defer_queued_task(
+        &self,
+        id: &str,
+        at: &str,
+        until: &str,
+        context_key: &str,
+        hold: &Value,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let current: Option<(String, i64, Option<String>, String, Option<String>)> = transaction
+            .query_row(
+                "SELECT status, attempts, lease_until, run_after, context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, attempts, lease_until, current_run_after, current_context)) = current
+        else {
+            return Ok(false);
+        };
+        if !matches!(status.as_str(), "queued" | "retry_wait")
+            || attempts != 0
+            || lease_until
+                .as_deref()
+                .is_some_and(|lease| timestamp_gt(lease, at))
+        {
+            return Ok(false);
+        }
+        let mut context: Value = current_context
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        if !context.is_object() {
+            context = Value::Object(Default::default());
+        }
+        let original_run_after = context
+            .get(context_key)
+            .and_then(Value::as_object)
+            .and_then(|prev| prev.get("originalRunAfter"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| current_run_after.clone());
+        let effective_until = if timestamp_gt(&original_run_after, until) {
+            chrono::DateTime::parse_from_rfc3339(&original_run_after)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|_| original_run_after.clone())
+        } else {
+            until.to_owned()
+        };
+        let mut next_hold = hold.clone();
+        if let Some(hold_obj) = next_hold.as_object_mut() {
+            hold_obj.insert("until".into(), Value::String(effective_until.clone()));
+            hold_obj.insert("originalRunAfter".into(), Value::String(original_run_after));
+        }
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(context_key.to_owned(), next_hold);
+        let changed = transaction.execute(
+            "UPDATE tasks SET run_after = ?1, context_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND status IN ('queued', 'retry_wait') AND attempts = 0
+             AND (lease_until IS NULL OR lease_until <= ?3)",
+            params![effective_until, context.to_string(), at, id],
+        )?;
+        transaction.commit()?;
+        Ok(changed == 1)
+    }
+
+    async fn release_queued_task_hold(
+        &self,
+        id: &str,
+        at: &str,
+        context_key: &str,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let current: Option<(String, i64, Option<String>, String, Option<String>)> = transaction
+            .query_row(
+                "SELECT status, attempts, lease_until, run_after, context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, attempts, lease_until, current_run_after, current_context)) = current
+        else {
+            return Ok(false);
+        };
+        if !matches!(status.as_str(), "queued" | "retry_wait")
+            || attempts != 0
+            || lease_until
+                .as_deref()
+                .is_some_and(|lease| timestamp_gt(lease, at))
+        {
+            return Ok(false);
+        }
+        let mut context: Value = current_context
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let Some(hold_obj) = context.get(context_key).and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        let next_run_after = if let Some(orig) = hold_obj
+            .get("originalRunAfter")
+            .and_then(Value::as_str)
+            .filter(|orig| timestamp_gt(orig, at))
+        {
+            chrono::DateTime::parse_from_rfc3339(orig)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|_| orig.to_owned())
+        } else if hold_obj
+            .get("until")
+            .and_then(Value::as_str)
+            .is_some_and(|until| timestamp_gt(&current_run_after, until))
+            && timestamp_gt(&current_run_after, at)
+        {
+            chrono::DateTime::parse_from_rfc3339(&current_run_after)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or(current_run_after)
+        } else {
+            at.to_owned()
+        };
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(context_key.to_owned(), Value::Null);
+        let changed = transaction.execute(
+            "UPDATE tasks SET run_after = ?1, context_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND status IN ('queued', 'retry_wait') AND attempts = 0
+             AND (lease_until IS NULL OR lease_until <= ?3)",
+            params![next_run_after, context.to_string(), at, id],
+        )?;
+        transaction.commit()?;
+        Ok(changed == 1)
     }
 
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError> {
@@ -1531,6 +1723,10 @@ impl Store for RelationalStore {
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
+        self.get_task_blocking(id)
+    }
+
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
         Ok(turns::task_by_id(&*self.read_connection()?, id)?)
     }
 
@@ -1557,40 +1753,38 @@ impl Store for RelationalStore {
         lease_until: &str,
         lease_owner: &str,
     ) -> Result<Option<TaskRecord>, PersistError> {
+        self.claim_next_task_excluding(now, lease_until, lease_owner, &[])
+            .await
+    }
+
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_runtimes: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         turns::recover_expired(&transaction, now)?;
         steer::schedule_followups(&transaction, now)?;
+        let _ = sync_capacity_waiting_in(&transaction, now, exclude_runtimes)?;
+        let exclude: Vec<&str> = exclude_runtimes
+            .iter()
+            .map(String::as_str)
+            .filter(|item| !item.is_empty())
+            .collect();
+        let sql = claim_ready_task_sql(exclude.len());
+        let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(now.to_owned()),
+            Box::new(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.to_owned()),
+        ];
+        for runtime in &exclude {
+            bound.push(Box::new((*runtime).to_owned()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
         let task = transaction
-            .query_row(
-                &format!("SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
-                AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
-                    AND t.status IN ('failed','cancelled') AND t.last_error=?2
-                    AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
-                AND (ready.source<>'handoff_wake' OR (
-                    NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
-                    AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
-                        AND b.status IN ('running','cancel_requested'))))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
-                    AND (blocker.status IN ('running', 'cancel_requested') OR
-                        (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS dcc_owner
-                    WHERE COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
-                                  json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session')) IS NOT NULL
-                    AND COALESCE(json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.dcc_lock'),
-                                 json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.gateway_session'))
-                        = COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
-                                   json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session'))
-                    AND (dcc_owner.status IN ('running', 'cancel_requested') OR
-                        (dcc_owner.status IN ('queued', 'retry_wait') AND (dcc_owner.created_at, dcc_owner.id) < (ready.created_at, ready.id))))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
-                    AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
-                    AND (owner.status IN ('running', 'cancel_requested') OR
-                        (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))
-                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"),
-                params![now, cuemesh_core::RECONCILIATION_REQUIRED_ERROR],
-                task_from_row,
-            )
+            .query_row(&sql, refs.as_slice(), task_from_row)
             .optional()?;
         let Some(mut task) = task else {
             transaction.commit()?;
@@ -1610,7 +1804,8 @@ impl Store for RelationalStore {
             .ok_or(PersistError::Conflict("task lease generation exhausted"))?;
         transaction.execute(
             "UPDATE tasks SET status = 'running', attempts = ?1, lease_until = ?2,
-             lease_owner = ?3, worker_id = ?3, updated_at = ?4, lease_generation = ?5 WHERE id = ?6",
+             lease_owner = ?3, worker_id = ?3, updated_at = ?4, lease_generation = ?5,
+             waiting_reason = NULL WHERE id = ?6",
             params![attempts, lease_until, lease_owner, now, generation, task.id],
         )?;
         handoff::transition(&transaction, &task, "running", None, now)?;
@@ -1622,7 +1817,65 @@ impl Store for RelationalStore {
         task.lease_generation = generation;
         task.worker_id = Some(lease_owner.to_string());
         task.updated_at = now.to_string();
+        task.waiting_reason = None;
         Ok(Some(task))
+    }
+
+    async fn sync_waiting_for_runtime_capacity(
+        &self,
+        now: &str,
+        saturated_runtimes: &[String],
+    ) -> Result<Vec<String>, PersistError> {
+        let exclude: Vec<&str> = saturated_runtimes
+            .iter()
+            .map(String::as_str)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if exclude.is_empty() {
+            let any_marked: bool = self.read_connection()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1)",
+                params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY],
+                |row| row.get(0),
+            )?;
+            if !any_marked {
+                return Ok(Vec::new());
+            }
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let waiting = sync_capacity_waiting_in(&transaction, now, saturated_runtimes)?;
+        transaction.commit()?;
+        Ok(waiting)
+    }
+
+    async fn waiting_for_runtime_capacity_ids(&self) -> Result<Vec<String>, PersistError> {
+        let connection = self.read_connection()?;
+        let mut statement = connection.prepare(
+            "SELECT id FROM tasks WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1
+             ORDER BY run_after ASC, created_at ASC, id ASC",
+        )?;
+        let ids = statement
+            .query_map(params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY], |row| {
+                row.get::<String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.execute(
+            "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2
+             AND status IN ('queued', 'retry_wait')
+             AND ((waiting_reason IS NULL AND CAST(?1 AS TEXT) IS NOT NULL)
+                  OR (waiting_reason IS NOT NULL
+                      AND (CAST(?1 AS TEXT) IS NULL OR waiting_reason <> CAST(?1 AS TEXT))))",
+            params![reason, id],
+        )? > 0)
     }
 
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError> {
@@ -1712,6 +1965,79 @@ impl Store for RelationalStore {
         usage: Option<&UsageRecord>,
     ) -> Result<bool, PersistError> {
         turns::finish(&mut *self.connection()?, task, output, usage)
+    }
+
+    async fn requeue_claimed_task(
+        &self,
+        task: &TaskRecord,
+        agent_id: &str,
+        context: &Value,
+        options_json: Option<&str>,
+        at: &str,
+    ) -> Result<bool, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if turns::active_task(&transaction, task, at)?.as_deref() != Some("running") {
+            return Ok(false);
+        }
+        if !turns::can_fallback_attempt(&transaction, task)? {
+            return Ok(false);
+        }
+        let generation = task
+            .lease_generation
+            .checked_add(1)
+            .ok_or(PersistError::Conflict("task lease generation exhausted"))?;
+        let original = context
+            .get("original_runtime")
+            .and_then(Value::as_str)
+            .unwrap_or(task.agent_id.as_str());
+        let remove_external_resume = agent_id != original
+            && context
+                .as_object()
+                .is_some_and(|obj| !obj.contains_key("external_resume"));
+        let remove_keys: &[&str] = if remove_external_resume {
+            &["external_resume"]
+        } else {
+            &[]
+        };
+        let merged_json =
+            turns::merged_context_json(&transaction, &task.id, Some(context), remove_keys)?;
+        let merged_context = merged_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .or_else(|| Some(context.clone()));
+        let changed = transaction.execute(
+            "UPDATE tasks SET status = 'queued', agent_id = ?1, context_json = ?2,
+             options_json = ?3,
+             max_attempts = CASE WHEN max_attempts > attempts THEN max_attempts ELSE attempts + 1 END,
+             run_after = ?4, updated_at = ?4, lease_until = NULL, lease_owner = NULL,
+             lease_generation = ?5, waiting_reason = NULL, last_error = NULL,
+             completed_at = NULL WHERE id = ?6",
+            params![
+                agent_id,
+                merged_json,
+                options_json,
+                at,
+                generation,
+                task.id
+            ],
+        )? == 1;
+        if changed {
+            let transitioned = TaskRecord {
+                agent_id: agent_id.into(),
+                status: "queued".into(),
+                context: merged_context,
+                options_json: options_json.map(str::to_owned),
+                last_error: None,
+                waiting_reason: None,
+                ..task.clone()
+            };
+            turns::task_event(&transaction, &transitioned, "prompt.runtime_fallback", at)?;
+            handoff::transition(&transaction, &transitioned, "waiting", None, at)?;
+            crate::sync::capture_run(&transaction, &task.id)?;
+        }
+        transaction.commit()?;
+        Ok(changed)
     }
 
     async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError> {
@@ -1853,16 +2179,31 @@ impl Store for RelationalStore {
     }
 
     async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError> {
-        let connection = self.connection()?;
+        let db = self.connection()?;
+        let connection = db.begin(true)?;
         connection.execute("INSERT INTO approvals(id, session_id, run_id, status, summary, created_at, decided_at, decided_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET status=excluded.status, decided_at=excluded.decided_at, decided_by=excluded.decided_by", params![approval.id, approval.session_id, approval.run_id, approval.status, approval.summary, approval.created_at, approval.decided_at, approval.decided_by])?;
+        issues::approval_links(&connection, &approval.id)?;
+        connection.commit()?;
         Ok(())
     }
 
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
-        let changed = self.connection()?.execute(
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let changed = transaction.execute(
             "UPDATE approvals SET status=?1, decided_at=?2, decided_by=?3 WHERE id=?4 AND status='pending'",
             params![approval.status, approval.decided_at, approval.decided_by, approval.id],
         )?;
+        if changed == 1 {
+            transaction.execute(
+                "DELETE FROM issue_approval_links WHERE approval_id=?1",
+                [&approval.id],
+            )?;
+        }
+        transaction.commit()?;
         Ok(changed == 1)
     }
 
@@ -1898,9 +2239,7 @@ impl Store for RelationalStore {
         channel_id: &str,
         platform_event_id: &str,
     ) -> Result<bool, PersistError> {
-        let connection = self.connection()?;
-        let changed = connection.execute("INSERT INTO channel_inbox(channel_id, platform_event_id, processed_at) VALUES (?1, ?2, ?3) ON CONFLICT(channel_id, platform_event_id) DO NOTHING", params![channel_id, platform_event_id, Utc::now().to_rfc3339()])?;
-        Ok(changed == 1)
+        turns::remember_event(&*self.connection()?, channel_id, platform_event_id)
     }
 
     async fn sync_identity(&self) -> Result<SyncIdentity, PersistError> {
@@ -2061,11 +2400,157 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         options_json: row.get(19)?,
         context: row.get(20)?,
         lease_generation: row.get(21)?,
+        waiting_reason: row.get(22)?,
     })
+}
+
+const READY_TASK_WHERE: &str = "status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
+    AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
+        AND t.status IN ('failed','cancelled') AND t.last_error=?2
+        AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
+    AND (ready.source<>'handoff_wake' OR (
+        NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
+        AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
+            AND b.status IN ('running','cancel_requested'))))
+    AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
+        AND (blocker.status IN ('running', 'cancel_requested') OR
+            ((blocker.status = 'retry_wait' OR (blocker.status = 'queued' AND blocker.run_after <= ?1))
+             AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
+    AND NOT EXISTS (SELECT 1 FROM tasks AS dcc_owner
+        WHERE COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
+                      json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session')) IS NOT NULL
+        AND COALESCE(json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.dcc_lock'),
+                     json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.gateway_session'))
+            = COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
+                       json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session'))
+        AND (dcc_owner.status IN ('running', 'cancel_requested') OR
+            (dcc_owner.status IN ('queued', 'retry_wait') AND (dcc_owner.created_at, dcc_owner.id) < (ready.created_at, ready.id))))
+    AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
+        AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
+        AND (owner.status IN ('running', 'cancel_requested') OR
+            (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))";
+
+const TASK_CONTEXT_RUNTIME_SQL: &str = "COALESCE(
+    json_extract(ready.context_json, '$.runtime'),
+    json_extract(json_extract(ready.context_json, '$.attrs'), '$.runtime'),
+    ''
+)";
+
+fn numbered_placeholders(start_index: usize, count: usize) -> String {
+    (0..count)
+        .map(|offset| format!("?{}", start_index + offset))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn claim_ready_task_sql(exclude_count: usize) -> String {
+    if exclude_count == 0 {
+        return format!(
+            "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE {READY_TASK_WHERE}
+             ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+        );
+    }
+    let placeholders = numbered_placeholders(3, exclude_count);
+    format!(
+        "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE {READY_TASK_WHERE}
+         AND ready.agent_id NOT IN ({placeholders})
+         AND {TASK_CONTEXT_RUNTIME_SQL} NOT IN ({placeholders})
+         ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+    )
+}
+
+fn waiting_ready_task_sql(exclude_count: usize) -> String {
+    let placeholders = numbered_placeholders(3, exclude_count);
+    format!(
+        "SELECT ready.id, ready.waiting_reason FROM tasks AS ready WHERE {READY_TASK_WHERE}
+         AND (ready.agent_id IN ({placeholders}) OR {TASK_CONTEXT_RUNTIME_SQL} IN ({placeholders}))
+         ORDER BY run_after ASC, created_at ASC, id ASC"
+    )
+}
+
+fn sync_capacity_waiting_in(
+    connection: &Connection,
+    now: &str,
+    saturated_runtimes: &[String],
+) -> Result<Vec<String>, PersistError> {
+    let exclude: Vec<&str> = saturated_runtimes
+        .iter()
+        .map(String::as_str)
+        .filter(|item| !item.is_empty())
+        .collect();
+    if exclude.is_empty() {
+        connection.execute(
+            "UPDATE tasks SET waiting_reason = NULL
+             WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1",
+            params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY],
+        )?;
+        return Ok(Vec::new());
+    }
+    let sql = waiting_ready_task_sql(exclude.len());
+    let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(now.to_owned()),
+        Box::new(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.to_owned()),
+    ];
+    for runtime in &exclude {
+        bound.push(Box::new((*runtime).to_owned()));
+    }
+    let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement
+        .query_map(refs.as_slice(), |row| {
+            Ok((row.get::<String>(0)?, row.get::<Option<String>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut waiting_ids = Vec::with_capacity(rows.len());
+    for (id, current) in rows {
+        if current.as_deref() != Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY) {
+            connection.execute(
+                "UPDATE tasks SET waiting_reason = ?1
+                 WHERE id = ?2 AND status IN ('queued', 'retry_wait')",
+                params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY, id],
+            )?;
+        }
+        waiting_ids.push(id);
+    }
+    if waiting_ids.is_empty() {
+        connection.execute(
+            "UPDATE tasks SET waiting_reason = NULL
+             WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1",
+            params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY],
+        )?;
+    } else {
+        let id_placeholders = numbered_placeholders(2, waiting_ids.len());
+        let clear_sql = format!(
+            "UPDATE tasks SET waiting_reason = NULL
+             WHERE status IN ('queued', 'retry_wait')
+               AND waiting_reason = ?1
+               AND id NOT IN ({id_placeholders})"
+        );
+        let mut clear_bound: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(
+            cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY.to_owned(),
+        )];
+        for id in &waiting_ids {
+            clear_bound.push(Box::new(id.clone()));
+        }
+        let clear_refs: Vec<&dyn rusqlite::ToSql> =
+            clear_bound.iter().map(|b| b.as_ref()).collect();
+        connection.execute(&clear_sql, clear_refs.as_slice())?;
+    }
+    Ok(waiting_ids)
 }
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
+}
+
+fn timestamp_gt(left: &str, right: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(left),
+        chrono::DateTime::parse_from_rfc3339(right),
+    ) {
+        (Ok(l), Ok(r)) => l > r,
+        _ => left > right,
+    }
 }
 
 fn write_usage(connection: &Connection, usage: &UsageRecord) -> Result<(), PersistError> {
@@ -2211,7 +2696,64 @@ mod tests {
         for task in tasks {
             assert_eq!(task.await.unwrap()["value"], json!(1));
         }
-        assert_eq!(store.reads.as_ref().unwrap().connections.len(), READ_CONNECTIONS);
+        assert_eq!(
+            store.reads.as_ref().unwrap().connections.len(),
+            READ_CONNECTIONS
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_only_inbox_and_work_queries_do_not_wait_for_the_writer() {
+        use crate::work::{WorkStore, Workspace};
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("reader-paths.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .save_workspace(&Workspace {
+                id: "studio".into(),
+                name: "Studio".into(),
+            })
+            .await
+            .unwrap();
+
+        let held_store = store.clone();
+        let (locked, locked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _writer = held_store.connection().unwrap();
+            locked.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let reader_store = store.clone();
+        let reader = tokio::spawn(async move {
+            let page = reader_store.inbox_page(InboxFilter::default()).await?;
+            let workspaces = reader_store.workspaces().await?;
+            let grants = reader_store.grants("studio").await?;
+            let items = reader_store.items("studio", "").await?;
+            let triggers = reader_store.triggers("studio").await?;
+            let sources = reader_store.event_sources("studio").await?;
+            Ok::<_, PersistError>((page, workspaces, grants, items, triggers, sources))
+        });
+        let result = tokio::time::timeout(Duration::from_secs(1), reader).await;
+
+        // Always release the writer before asserting so a failure cannot leave
+        // the worker blocked on the test's lock.
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        let (page, workspaces, grants, items, triggers, sources) = result
+            .expect("read-only store paths must not share the writer mutex")
+            .expect("reader task")
+            .expect("reader result");
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].id, "studio");
+        assert!(grants.is_empty());
+        assert!(items.is_empty());
+        assert!(triggers.is_empty());
+        assert!(sources.is_empty());
     }
 
     #[tokio::test]
@@ -2295,6 +2837,7 @@ mod tests {
                 lease_until: None,
                 lease_owner: None,
                 lease_generation: 0,
+                waiting_reason: None,
                 last_error: None,
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -2378,6 +2921,7 @@ mod tests {
             lease_until: None,
             lease_owner: None,
             lease_generation: 0,
+            waiting_reason: None,
             last_error: None,
             created_at: start.into(),
             updated_at: start.into(),
@@ -2541,6 +3085,7 @@ mod tests {
                 lease_until: None,
                 lease_owner: None,
                 lease_generation: 0,
+                waiting_reason: None,
                 last_error: None,
                 created_at: created_at.into(),
                 updated_at: at.into(),
@@ -2661,5 +3206,438 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(same_lock.id, "dcc-4");
+    }
+
+    #[tokio::test]
+    async fn claim_next_task_excluding_skips_saturated_agents_and_exposes_waiting_reason() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let start = "2026-01-01T00:00:00Z";
+        let expires = "2026-01-01T00:01:00Z";
+        for (id, agent) in [("first", "slow"), ("second", "fast"), ("third", "slow")] {
+            store
+                .enqueue_task(
+                    &TaskRecord {
+                        id: id.into(),
+                        session_id: None,
+                        agent_id: agent.into(),
+                        kind: "prompt".into(),
+                        source: "api".into(),
+                        prompt: "do work".into(),
+                        status: "queued".into(),
+                        attempts: 0,
+                        max_attempts: 1,
+                        run_after: start.into(),
+                        created_at: start.into(),
+                        updated_at: start.into(),
+                        waiting_reason: None,
+                        completed_at: None,
+                        lease_until: None,
+                        lease_owner: None,
+                        lease_generation: 0,
+                        last_error: None,
+                        thread_id: None,
+                        worker_id: None,
+                        execution_dir: None,
+                        options_json: None,
+                        context: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let first = store
+            .claim_next_task(start, expires, "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, "first");
+        store
+            .set_task_waiting_reason("third", Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY))
+            .await
+            .unwrap();
+        let second = store
+            .claim_next_task_excluding(start, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, "second");
+        assert!(store
+            .claim_next_task_excluding(start, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .is_none());
+        let waiting = store.get_task("third").await.unwrap().unwrap();
+        assert_eq!(
+            waiting.waiting_reason.as_deref(),
+            Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY)
+        );
+        let mut first_done = first.clone();
+        first_done.status = "completed".into();
+        first_done.completed_at = Some(start.into());
+        first_done.waiting_reason = None;
+        assert!(store
+            .finish_claimed_task(&first_done, None, None)
+            .await
+            .unwrap());
+        let third = store
+            .claim_next_task_excluding(start, expires, "worker", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.id, "third");
+        assert_eq!(third.waiting_reason, None);
+    }
+
+    #[tokio::test]
+    async fn claim_excluding_preserves_session_fifo_filters_context_runtime_and_clears_on_cancel() {
+        // Verify generated SQL translates cleanly for PostgreSQL with zero unnumbered `?`.
+        assert!(!db::pg_sql(&claim_ready_task_sql(2)).contains('?'));
+        assert!(!db::pg_sql(&waiting_ready_task_sql(2)).contains('?'));
+
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        for sid in ["s1", "s2"] {
+            store
+                .upsert_session(&SessionRecord {
+                    id: sid.into(),
+                    agent_id: "fast".into(),
+                    status: "open".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    closed_at: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let expires = "2099-01-01T00:02:00Z";
+        // Turn 1 in s1 targets saturated `slow` via context.runtime even though agent_id is `fast`.
+        // Turn 2 in s1 targets `fast`, so per-session FIFO must keep it behind Turn 1.
+        // Turn 3 in s2 targets `fast`, so it is independent and must dispatch immediately.
+        for (id, sid, at, ctx) in [
+            (
+                "s1-turn1-ctx-slow",
+                "s1",
+                "2026-01-01T00:00:01Z",
+                Some(json!({"runtime": "slow"})),
+            ),
+            ("s1-turn2-fast", "s1", "2026-01-01T00:00:02Z", None),
+            ("s2-turn1-fast", "s2", "2026-01-01T00:00:03Z", None),
+        ] {
+            let mut task: TaskRecord = serde_json::from_value(json!({
+                "id": id,
+                "session_id": sid,
+                "agent_id": "fast",
+                "kind": "prompt",
+                "source": "api",
+                "prompt": "work",
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": at,
+                "created_at": at,
+                "updated_at": at
+            }))
+            .unwrap();
+            task.context = ctx;
+            store.enqueue_task(&task, None).await.unwrap();
+        }
+
+        let now_ts = "2026-01-01T00:00:10Z";
+        let claimed = store
+            .claim_next_task_excluding(now_ts, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, "s2-turn1-fast");
+        assert!(store
+            .claim_next_task_excluding(now_ts, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .is_none());
+
+        let turn1 = store.get_task("s1-turn1-ctx-slow").await.unwrap().unwrap();
+        assert_eq!(turn1.status, "queued");
+        assert_eq!(turn1.attempts, 0);
+        assert_eq!(
+            turn1.waiting_reason.as_deref(),
+            Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY)
+        );
+        // Turn 2 in s1 is waiting on Turn 1 in its session, not claimed out of order.
+        let turn2 = store.get_task("s1-turn2-fast").await.unwrap().unwrap();
+        assert_eq!(turn2.status, "queued");
+        assert_eq!(turn2.attempts, 0);
+
+        // Cancelling the waiting head clears waiting_reason and unblocks Turn 2 in s1.
+        let cancelled = store
+            .cancel_task("s1-turn1-ctx-slow", "2026-01-01T00:00:11Z")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.waiting_reason, None);
+        assert_eq!(
+            store
+                .get_task("s1-turn1-ctx-slow")
+                .await
+                .unwrap()
+                .unwrap()
+                .waiting_reason,
+            None
+        );
+
+        let next = store
+            .claim_next_task_excluding("2026-01-01T00:00:12Z", expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, "s1-turn2-fast");
+    }
+
+    #[tokio::test]
+    async fn replay_task_preserves_inherited_goal_and_repairs_provenance() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("replay.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .upsert_session(&SessionRecord {
+                id: "session".into(),
+                agent_id: "agent".into(),
+                status: "open".into(),
+                created_at: "2026-12-24T00:00:00+00:00".into(),
+                updated_at: "2026-12-24T00:00:00+00:00".into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+        let at = "2026-12-24T00:00:00+00:00";
+        let task = |id: &str| TaskRecord {
+            id: id.into(),
+            session_id: Some("session".into()),
+            agent_id: "agent".into(),
+            kind: "prompt".into(),
+            source: "web".into(),
+            thread_id: Some("session".into()),
+            worker_id: None,
+            execution_dir: None,
+            prompt: "inspect".into(),
+            options_json: Some(json!({"model": "sonnet"}).to_string()),
+            context: None,
+            status: "queued".into(),
+            attempts: 0,
+            max_attempts: 1,
+            run_after: at.into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 0,
+            waiting_reason: None,
+            last_error: None,
+            created_at: at.into(),
+            updated_at: at.into(),
+            completed_at: None,
+        };
+        let root = task("run_root");
+        store
+            .admit_task(
+                &root,
+                None,
+                &Admission {
+                    goal: Some(("ship".into(), GoalLimits::default())),
+                    parent: None,
+                },
+            )
+            .await
+            .unwrap();
+        let child = task("run_child");
+        store
+            .admit_task(
+                &child,
+                Some(("key", "fingerprint")),
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Same key and fingerprint under the tree's inherited goal replays the
+        // child and writes the missing write-once binding from its stored task.
+        let (replayed, binding) = store
+            .replay_task(
+                &task("run_ignored"),
+                "key",
+                "fingerprint",
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+                Some("acp".into()),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = binding.expect("initial replay repairs missing provenance");
+        assert_eq!(replayed.id, "run_child");
+        assert_eq!(binding.harness_id.as_deref(), Some("acp"));
+        assert_eq!(binding.model.as_deref(), Some("sonnet"));
+        assert_eq!(binding.bound_at, at);
+        let (_, stored) = store
+            .settings(&provenance::provenance_key("session"))
+            .await
+            .unwrap();
+        assert_eq!(provenance::extract_binding(&stored), Some(binding.clone()));
+
+        // When a binding already exists, replay returns the stored binding unchanged.
+        let (_, existing_binding) = store
+            .replay_task(
+                &task("run_ignored"),
+                "key",
+                "fingerprint",
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+                Some("model-api".into()),
+                Some("other-default".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(existing_binding, Some(binding));
+
+        // A changed fingerprint (e.g. adding or changing a goal) is a conflict;
+        // a repeated replay of the inherited child stays idempotent.
+        assert!(matches!(
+            store
+                .replay_task(
+                    &task("run_ignored"),
+                    "key",
+                    "other-fingerprint",
+                    &Admission {
+                        goal: None,
+                        parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                    },
+                    Some("acp".into()),
+                    None,
+                )
+                .await,
+            Err(PersistError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn replay_task_uses_default_model_and_skips_pre_reset_provenance_after_fresh_start() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("replay-fresh.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .upsert_session(&SessionRecord {
+                id: "session".into(),
+                agent_id: "model-agent".into(),
+                status: "open".into(),
+                created_at: "2026-12-24T00:00:00Z".into(),
+                updated_at: "2026-12-24T00:00:00Z".into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+        let at = "2026-12-24T00:00:00Z";
+        let task = TaskRecord {
+            id: "run_default_model".into(),
+            session_id: Some("session".into()),
+            agent_id: "model-agent".into(),
+            kind: "prompt".into(),
+            source: "web".into(),
+            thread_id: Some("session".into()),
+            worker_id: None,
+            execution_dir: None,
+            prompt: "inspect".into(),
+            options_json: None,
+            context: None,
+            status: "queued".into(),
+            attempts: 0,
+            max_attempts: 1,
+            run_after: at.into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 0,
+            waiting_reason: None,
+            last_error: None,
+            created_at: at.into(),
+            updated_at: at.into(),
+            completed_at: None,
+        };
+        store
+            .enqueue_task(&task, Some(("default-key", "fp-default")))
+            .await
+            .unwrap();
+
+        // Repairing an unbound model-api receipt preserves the resolved default model.
+        let (replayed, repaired) = store
+            .replay_task(
+                &task,
+                "default-key",
+                "fp-default",
+                &Admission::default(),
+                Some("model-api".into()),
+                Some("gpt-5.4".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.id, "run_default_model");
+        let repaired = repaired.expect("model-api replay repairs default model");
+        assert_eq!(repaired.harness_id.as_deref(), Some("model-api"));
+        assert_eq!(repaired.model.as_deref(), Some("gpt-5.4"));
+
+        // Start Fresh clears provenance and appends a `session.fresh_start` event
+        // (test mixed RFC3339 `+00:00` vs `Z` formatting so ordering is chronological).
+        let (rev, _) = store
+            .settings(&provenance::provenance_key("session"))
+            .await
+            .unwrap();
+        store
+            .merge_settings(
+                &provenance::provenance_key("session"),
+                rev,
+                json!({ "binding": Value::Null }),
+            )
+            .await
+            .unwrap();
+        store
+            .append_event(&EventRecord {
+                id: "evt_fresh_1".into(),
+                session_id: "session".into(),
+                seq: 0,
+                event_type: "session.fresh_start".into(),
+                data: json!({ "reset_at": "2026-12-24T00:00:00.500+00:00" }),
+                created_at: "2026-12-24T00:00:00.500+00:00".into(),
+            })
+            .await
+            .unwrap();
+
+        let (replayed_after_reset, binding_after_reset) = store
+            .replay_task(
+                &task,
+                "default-key",
+                "fp-default",
+                &Admission::default(),
+                Some("model-api".into()),
+                Some("gpt-5.4".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed_after_reset.id, "run_default_model");
+        assert!(binding_after_reset.is_none());
+        let (_, stored_after_reset) = store
+            .settings(&provenance::provenance_key("session"))
+            .await
+            .unwrap();
+        assert!(provenance::extract_binding(&stored_after_reset).is_none());
     }
 }

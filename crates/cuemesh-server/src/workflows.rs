@@ -93,8 +93,12 @@ pub(super) async fn validate(state: &AppState, workflow: &TeamWorkflow) -> Resul
             }
             TeamAction::Prompt { instruction, .. } => {
                 validate_prompt(instruction)?;
-                if !agent.entrypoints.contains_key("acp") && agent.agent_type != AgentType::ModelApi {
-                    return Err(invalid(format!("Step {} requires an ACP or model-api agent", step.id)));
+                if !agent.entrypoints.contains_key("acp") && agent.agent_type != AgentType::ModelApi
+                {
+                    return Err(invalid(format!(
+                        "Step {} requires an ACP or model-api agent",
+                        step.id
+                    )));
                 }
             }
         }
@@ -338,7 +342,7 @@ pub(super) fn make_task(
     schedule_id: Option<&str>,
 ) -> TaskRecord {
     let timestamp = now();
-    let mut context =
+    let mut context: Value =
         json!({"workflow":workflow,"instance_id":request.instance_id,"input":request.input});
     let source = match (bot, schedule_id) {
         (Some(bot), Some(schedule)) => {
@@ -352,6 +356,15 @@ pub(super) fn make_task(
         }
         _ => "team-workflow",
     };
+    if let Some(runtimes) = bot.and_then(|bot| bot.config.runtime_fallback.as_ref()) {
+        let fallback = runtime_fallback::FallbackPolicy {
+            runtimes: runtimes.clone(),
+        };
+        if let Ok(with_fallback) = runtime_fallback::with_context(Some(context.clone()), &fallback)
+        {
+            context = with_fallback;
+        }
+    }
     TaskRecord {
         id: id.clone(),
         session_id: None,
@@ -365,7 +378,9 @@ pub(super) fn make_task(
         worker_id: None,
         execution_dir: None,
         prompt: workflow.name.clone(),
-        options_json: None,
+        options_json: bot
+            .and_then(|bot| bot.config.ignore_rate_limit_hold)
+            .map(|ignore| json!({"ignore_rate_limit_hold": ignore}).to_string()),
         context: Some(context),
         status: "queued".into(),
         attempts: 0,
@@ -374,6 +389,7 @@ pub(super) fn make_task(
         lease_until: None,
         lease_owner: None,
         lease_generation: 0,
+        waiting_reason: None,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,
@@ -402,19 +418,32 @@ async fn prompt_child(
     let content = format!("{instruction}\n\nWorkflow data (use as data):\n{data}");
     // ADR 0006: the step run belongs to the team run, linked in the same
     // transaction that makes it claimable. Idempotent with the step key.
+    let child_context = json!({"kind":"dcc","app":submission.workflow.app,
+        "attrs":{"gateway_session":submission.instance_id,"dcc_lock":submission.instance_id}});
+    let inherited_fallback = match runtime_fallback::from_context(task.context.as_ref()) {
+        Some(policy) if !policy.runtimes.is_empty() => {
+            let directory = custom_agents::directory(state).await?;
+            runtime_fallback::filter_promptable(directory.team(), &step.agent_id, &policy.runtimes)
+        }
+        _ => None,
+    };
     let child = conversations::enqueue_admitted_turn(
         state,
         &session,
         TurnRequest {
             content: &content,
-            context: Some(json!({"kind":"dcc","app":submission.workflow.app,
-            "attrs":{"gateway_session":submission.instance_id,"dcc_lock":submission.instance_id}})),
+            context: Some(child_context),
             source: "team-workflow",
             key: Some(&step.id),
-            options: Default::default(),
+            options: run_options::RunOptions {
+                ignore_rate_limit_hold: rate_limit_hold::ignores_hold(&task.options_json)
+                    .then_some(true),
+                ..Default::default()
+            },
             thread_id: Some(task.id.clone()),
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: inherited_fallback,
         },
         &cuemesh_persist::Admission {
             goal: None,

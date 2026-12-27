@@ -2,12 +2,14 @@ pub mod accounts;
 mod admission;
 mod agent_env;
 pub mod artifacts;
+pub mod audio;
 mod automation_mcp;
 mod backups;
 mod bots;
 mod codebuddy_acp;
 mod codex_app_server;
 mod collaboration;
+mod command_receipts;
 pub mod companion;
 pub use backups::restore_backup;
 mod context_budget;
@@ -22,8 +24,7 @@ mod federation;
 mod feishu;
 mod gateway;
 pub use gateway::validate_gateway_registry;
-mod memory_provider;
-mod super_agent;
+mod handoff;
 mod harness_runtime;
 mod images;
 mod inbox;
@@ -36,16 +37,24 @@ mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
 mod mcp_skills;
+mod memory_provider;
 mod model_api;
 mod multica_feed;
 mod openmausbot;
 mod personal;
+mod pi_rpc;
+mod plugin_capability;
 mod plugins;
+mod rate_limit_hold;
 pub mod relay;
 mod run_approvals;
 mod run_options;
 mod runtime_discovery;
+mod runtime_fallback;
+#[cfg(test)]
+mod runtime_fallback_tests;
 mod runtime_options;
+mod runtime_policy;
 mod runtime_registry;
 mod scheduler;
 mod session_provenance;
@@ -57,20 +66,25 @@ mod steer_tests;
 mod stream_privacy;
 mod studio;
 mod studio_mcp;
-mod handoff;
 mod subagents;
 mod subscriptions;
+mod super_agent;
 mod super_agent_mcp;
 mod superagent;
 mod surface_bridge;
 mod sync;
+mod task_workspace;
 mod thread_recall;
 mod tool_activity;
+mod tool_output_preview;
 mod turn_admission;
+mod turn_timeouts;
+mod user_schedules;
 mod web_chat;
 mod work;
 mod work_trackers;
 mod workflows;
+mod worktree_reclaim;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -104,7 +118,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Notify};
-use tokio::time::{timeout, Duration};
+use tokio::time::{interval, timeout, Duration, Instant};
 use tokio_stream::Stream;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tool_activity::ToolKind;
@@ -131,6 +145,7 @@ pub struct AppState {
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
     pub monica_adapter: Arc<dyn Adapter>,
+    audio: Arc<audio::Registry>,
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
     pub(crate) web_dir: Option<std::path::PathBuf>,
@@ -143,16 +158,19 @@ pub struct AppState {
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
     codex_warm: codex_app_server::WarmSessions,
-    wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
-    wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
+    wecom_connections: Arc<Mutex<HashMap<String, WecomConnection>>>,
+    personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
+    user_schedule_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
+    // Shared across account scopes. A queued writer prevents new claims while
+    // already claimed tasks keep their read permits through durable completion.
+    scheduler_gate: Arc<tokio::sync::RwLock<()>>,
     sync: sync::SyncRuntime,
     pub(crate) mobile_pair_tickets: Arc<Mutex<HashMap<String, web_chat::MobilePairTicket>>>,
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
-    pub(crate) live_calls: live_call::LiveCallRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
     companion: Option<companion::Observer>,
     /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
@@ -184,10 +202,20 @@ impl std::ops::Deref for AppState {
     }
 }
 
-#[derive(Clone, Debug)]
+// A reconnect replaces both the writer and its request/stream IDs together.
+struct WecomConnection {
+    sender: mpsc::UnboundedSender<Value>,
+    reply: Option<WecomReplyContext>,
+}
+
 struct WecomReplyContext {
+    session_id: String,
     request_id: String,
     stream_id: String,
+}
+
+fn wecom_connection_key(account_id: &str, channel_id: &str) -> String {
+    format!("{account_id}:{channel_id}")
 }
 
 struct AcpProcess {
@@ -246,6 +274,17 @@ fn entrypoint_cwd(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
 }
 
 impl AppState {
+    /// On timeout resume claiming work. On success keep the guard until the
+    /// listener and scheduler have shut down.
+    pub async fn drain_for_takeover(
+        &self,
+        budget: Duration,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        timeout(budget, self.scheduler_gate.clone().write_owned())
+            .await
+            .ok()
+    }
+
     /// Select an operator-owned gateway registry without mutating process-wide
     /// environment variables in an embedded host.
     pub fn with_gateway_file(mut self, path: std::path::PathBuf) -> Self {
@@ -265,8 +304,19 @@ impl AppState {
     pub fn with_personal_directory(mut self, directory: std::path::PathBuf) -> Self {
         // Only callable during the builder chain while this state owns the
         // sole reference to its scope (before it is cloned into a router).
-        Arc::get_mut(&mut self.scope).expect("personal directory must be set before sharing state")
+        Arc::get_mut(&mut self.scope)
+            .expect("personal directory must be set before sharing state")
             .personal_dir_override = Some(directory);
+        self
+    }
+
+    /// Pin this state's artifact storage to an isolated directory without
+    /// mutating the process-wide `CUEMESH_ARTIFACTS_DIR` environment variable.
+    pub fn with_artifact_directory(mut self, directory: std::path::PathBuf) -> Self {
+        let scope = Arc::get_mut(&mut self.scope)
+            .expect("artifact directory must be set before sharing state");
+        scope.artifact_dir_override = Some(directory);
+        scope.artifact_store_cache = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -302,6 +352,26 @@ impl AppState {
         self.directory = Arc::new(Directory::new(set));
         self.local_discovery = Some(runtime_discovery::LocalDiscovery::new(workspace));
         self
+    }
+
+    /// Resolve the effective working directory for an ACP runtime launch:
+    /// prefer the in-memory bound worktree cwd or persisted task worktree when
+    /// present, otherwise fall back to the entrypoint's configured cwd.
+    async fn task_cwd(
+        &self,
+        task: Option<&TaskRecord>,
+        bound_worktree_cwd: Option<&str>,
+        entrypoint: &cuemesh_manifest::Entrypoint,
+    ) -> Option<String> {
+        if let Some(cwd) = bound_worktree_cwd.filter(|cwd| !cwd.is_empty()) {
+            return Some(cwd.to_owned());
+        }
+        if let Some(task) = task {
+            if let Some(cwd) = task_workspace::load_cwd(self, task).await {
+                return Some(cwd);
+            }
+        }
+        entrypoint_cwd(entrypoint)
     }
 
     pub fn with_backup_directory(mut self, directory: std::path::PathBuf) -> Self {
@@ -457,6 +527,7 @@ impl AppState {
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
+            audio: Arc::default(),
             backup_dir: None,
             manifest_dir: None,
             web_dir: None,
@@ -471,16 +542,17 @@ impl AppState {
             ),
             codex_catalogs: codex_app_server::Catalogs::default(),
             codex_warm: codex_app_server::WarmSessions::default(),
-            wecom_senders: Arc::new(Mutex::new(HashMap::new())),
-            wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),
+            wecom_connections: Arc::new(Mutex::new(HashMap::new())),
+            personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
+            user_schedule_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
+            scheduler_gate: Default::default(),
             sync,
             mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
-            live_calls: live_call::LiveCallRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             companion: None,
             harness,
@@ -504,6 +576,18 @@ impl AppState {
         self.relay_runtime.active_public_base().await
     }
 
+    /// Resolve the configured artifact store root without consulting the cache.
+    pub fn configured_artifact_root(&self) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.artifact_dir_override {
+            return Some(dir.clone());
+        }
+        std::env::var("CUEMESH_ARTIFACTS_DIR")
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     pub fn artifact_store(
         &self,
     ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
@@ -517,6 +601,18 @@ impl AppState {
         };
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
+    }
+
+    /// Dedicated store for persisted tool outputs. It lives under the account's
+    /// artifact root in its own namespace, so generic artifact listing, reads,
+    /// supporting-file downloads and blob serving (all rooted at the parent
+    /// store) cannot enumerate or retrieve a stored tool log. Only the bounded
+    /// range-read interfaces use this accessor.
+    pub fn tool_output_store(
+        &self,
+    ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
+        let base = self.artifact_store()?;
+        artifacts::store::ArtifactStore::open(base.root().join("tool-outputs"))
     }
 
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
@@ -557,6 +653,8 @@ impl AppState {
     }
 }
 
+/// Hosts serving this router directly must first await `store.migrate()`.
+/// The asynchronous [`serve`] and [`serve_until`] entry points do this automatically.
 pub fn router(state: AppState) -> Router {
     let origins = admission::Origins::from_env();
     let admission =
@@ -687,7 +785,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
-        .route("/api/v1/contexts/search", get(context_recall::search_handler))
+        .route(
+            "/api/v1/contexts/search",
+            get(context_recall::search_handler),
+        )
         .merge(context_recall::evolution::routes())
         .merge(evolution_engine::routes())
         .merge(harness_runtime::routes())
@@ -751,6 +852,14 @@ pub fn router(state: AppState) -> Router {
             get(session_runtime::get_options).put(session_runtime::set_option),
         )
         .route(
+            "/api/v1/sessions/{id}/policy",
+            get(runtime_policy::get_policy_handler).put(runtime_policy::update_policy_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/policy/revoke",
+            post(runtime_policy::revoke_policy_handler),
+        )
+        .route(
             "/api/v1/sessions/{id}/usage",
             get(context_budget::get_session_usage_handler)
                 .patch(context_budget::patch_compaction_config_handler),
@@ -806,6 +915,7 @@ pub fn router(state: AppState) -> Router {
         .merge(federation::routes())
         .merge(artifacts::protected_routes())
         .merge(relay::protected_routes())
+        .merge(audio::routes(&state))
         .route("/api/v1/web-auth/pair", post(web_chat::create_mobile_pair))
         .route("/api/v1/web-auth/network", get(web_chat::network_status))
         .route("/api/v1/sessions/{id}/images", post(images::upload))
@@ -827,6 +937,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/api/v1/scheduler", get(scheduler::get))
+        .route(
+            "/api/v1/schedules",
+            get(user_schedules::list_schedules).post(user_schedules::create_schedule),
+        )
+        .route("/api/v1/schedules/events", get(user_schedules::events))
+        .route(
+            "/api/v1/schedules/{id}",
+            axum::routing::delete(user_schedules::delete_schedule),
+        )
+        .route(
+            "/api/v1/schedules/{id}/fire",
+            post(user_schedules::fire_schedule),
+        )
         .route("/api/v1/bots", get(bots::list))
         .route("/api/v1/bots/{id}", get(bots::get).put(bots::save))
         .route("/api/v1/bots/{id}/runs", post(bots::start))
@@ -839,9 +962,24 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/inputs", post(steer::post_input))
         .route("/api/v1/runs/{id}/events", get(run_events))
+        .route(
+            "/api/v1/runs/{id}/commands",
+            get(command_receipts::run_commands),
+        )
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        .route(
+            "/api/v1/runs/{id}/worktree",
+            post(register_task_worktree).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                collaboration::require_instance_owner,
+            )),
+        )
+        .route(
+            "/api/v1/runs/{id}/worktree-reclaim",
+            post(reclaim_task_worktree),
+        )
         .route(
             "/api/v1/runs/{run_id}/approvals/{approval_id}",
             post(run_approvals::decide),
@@ -875,6 +1013,10 @@ pub fn router(state: AppState) -> Router {
             get(live_call::list_sessions).post(live_call::create_session),
         )
         .route(
+            "/api/v1/live/dcc-sessions",
+            post(live_call::create_dcc_session),
+        )
+        .route(
             "/api/v1/live/sessions/{call_id}",
             get(live_call::get_session)
                 .patch(live_call::patch_session)
@@ -883,6 +1025,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/live/sessions/{call_id}/utterances",
             post(live_call::post_utterance),
+        )
+        .route(
+            "/api/v1/live/sessions/{call_id}/interrupt",
+            post(live_call::interrupt),
         )
         .route(
             "/api/v1/live/sessions/{call_id}/events",
@@ -1011,19 +1157,69 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_until_ready(std::future::ready(Ok(listener)), state, shutdown, |_, _| {
+        Ok(())
+    })
+    .await
+}
+
+/// Migrate before polling the listener future. Publish discovery only after
+/// binding and configuring sync, and hold its guard until shutdown.
+pub async fn serve_until_ready<F, G>(
+    bind: impl std::future::Future<Output = std::io::Result<tokio::net::TcpListener>>,
+    mut state: AppState,
+    shutdown: F,
+    publish: impl FnOnce(&AppState, SocketAddr) -> std::io::Result<G>,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut shutdown = Box::pin(shutdown);
+    if futures_util::poll!(&mut shutdown).is_ready() {
+        return Ok(());
+    }
+    // Dispatched database work may outlive its future. Finish the transaction
+    // before honoring shutdown, without advertising a service or starting jobs.
+    state
+        .store
+        .migrate()
+        .await
+        .map_err(|error| std::io::Error::other(format!("cannot migrate store: {error}")))?;
+    if futures_util::poll!(&mut shutdown).is_ready() {
+        return Ok(());
+    }
+    let listener = bind.await?;
+    let address = listener.local_addr()?;
+    if state
+        .bind
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.port() == 0)
+    {
+        state.bind = address.to_string();
+    }
     let state_for_shutdown = state.clone();
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let sync_handle = sync::start(&state)
+    sync::configure(&state)
         .await
         .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
+    if futures_util::poll!(&mut shutdown).is_ready() {
+        return Ok(());
+    }
+    let _publication = publish(&state, address)?;
+    scheduler::Health::configure(&state).await;
+    let sync_handle = sync::spawn(&state);
     let scheduler_handle = scheduler::start(&state, stopping.clone());
+    let user_schedules_handle = user_schedules::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
     personal::wecom::start_personal_wecom_connectors(&state);
     personal::wechat::start_personal_wechat_connectors(&state);
     let relay_handle = relay::connector::start_relay_connector(&state);
     let stop_for_signal = stop.clone();
+    let personal_connectors = state.personal_connectors.clone();
     let signal_handle = tokio::spawn(async move {
         shutdown.await;
+        // Revoke first. Requests still draining cannot reopen a connector.
+        personal_connectors.shutdown();
         let _ = stop_for_signal.send(true);
     });
     let mut drain = stopping.clone();
@@ -1050,10 +1246,11 @@ where
     for handle in wecom_handles {
         handle.abort();
     }
-    personal::wecom::stop_all_personal_wecom_connectors();
-    personal::wechat::stop_all_personal_wechat_connectors();
+    state_for_shutdown.personal_connectors.shutdown();
     scheduler_handle.shutdown().await;
+    user_schedules_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
+    state_for_shutdown.accounts.stop_all_live_calls().await;
     state_for_shutdown.codex_warm.close_all().await;
 
     state_for_shutdown.gateway.journal.shutdown().await?;
@@ -1067,8 +1264,12 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     // Never promote an app key to the implicit loopback owner.
-    if headers.get("authorization").is_some_and(|h|h.as_bytes().starts_with(b"Bearer cmgw_"))
-        || headers.get("x-api-key").is_some_and(|h|h.as_bytes().starts_with(b"cmgw_"))
+    if headers
+        .get("authorization")
+        .is_some_and(|h| h.as_bytes().starts_with(b"Bearer cmgw_"))
+        || headers
+            .get("x-api-key")
+            .is_some_and(|h| h.as_bytes().starts_with(b"cmgw_"))
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1230,6 +1431,8 @@ pub enum ServerError {
     Forbidden,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("The selected DCC process changed. Please choose it again.")]
+    DccTargetChanged,
     #[error("runtime timed out: {0}")]
     Timeout(String),
     #[error("not available: {0}")]
@@ -1276,7 +1479,10 @@ impl IntoResponse for ServerError {
             }
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ReconciliationRequired(_) | Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::ReconciliationRequired(_)
+            | Self::Conflict(_)
+            | Self::DccTargetChanged
+            | Self::Adapter(AdapterError::TargetChanged(_)) => StatusCode::CONFLICT,
             Self::ModelApi { code, .. } => match *code {
                 "needs_token" | "auth_failed" | "model_not_found" => StatusCode::BAD_REQUEST,
                 "rate_limited" | "upstream_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
@@ -1293,6 +1499,12 @@ impl IntoResponse for ServerError {
             }
         };
         let mut body = json!({ "error": self.to_string() });
+        if matches!(
+            &self,
+            Self::DccTargetChanged | Self::Adapter(AdapterError::TargetChanged(_))
+        ) {
+            body["code"] = json!("dcc_target_changed");
+        }
         if let Self::Persist(PersistError::HandoffReturned { handoff_id, reason }) = &self {
             body["code"] = json!("handoff_returned");
             body["handoff_id"] = json!(handoff_id);
@@ -1367,11 +1579,13 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     })
 }
 
-async fn get_daemon_status(State(state): State<AppState>) -> Json<Value> {
+async fn get_daemon_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let draining = state.scheduler_gate.try_read().is_err();
     Json(json!({
         "product": "CueMesh",
         "version": env!("CARGO_PKG_VERSION"),
-        "status": "running",
+        "status": if draining { "draining" } else { "running" },
+        "owner_authenticated": has_api_token(&state, &headers) || state.allows_anonymous_owner(),
         "pid": std::process::id(),
         "started_at": state.started_at,
         "owner_pid": state.owner_pid,
@@ -1554,6 +1768,7 @@ async fn list_runtimes(
     let discovery = local_runtime_discovery(&state, force_refresh).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
+    let effective_limits = scheduler::effective_limits(&state).await;
     let runtimes = directory
         .team()
         .agents
@@ -1578,6 +1793,7 @@ async fn list_runtimes(
                         protocol,
                         entrypoint,
                     );
+                    let max_concurrent_runs = effective_limits.get(&agent.id).copied();
                     let (transport, configured, controls) = if is_model_api {
                         let valid = directory.team().resolve_model_api(agent).is_ok();
                         (
@@ -1590,7 +1806,7 @@ async fn list_runtimes(
                             Value::Null
                         } else if codex_app_server::matches(entrypoint) {
                             json!({"model":"session_options","effort":"session_options","instructions":"developer"})
-                        } else if is_claude_cli(entrypoint) {
+                        } else if is_claude_cli(entrypoint) || pi_rpc::matches(entrypoint) {
                             json!({"model":"run_options","effort":"run_options","instructions":"system"})
                         } else if session_runtime::managed_stdio(entrypoint) {
                             json!({"model":"session_options","effort":"session_options"})
@@ -1621,6 +1837,8 @@ async fn list_runtimes(
                         "codex-app-server"
                     } else if is_claude_cli(entrypoint) {
                         "claude-cli"
+                    } else if pi_rpc::matches(entrypoint) {
+                        "pi-rpc"
                     } else {
                         "acp"
                     };
@@ -1632,6 +1850,7 @@ async fn list_runtimes(
                             "configured": configured,
                             "available": availability.available,
                             "controls": controls,
+                            "max_concurrent_runs": max_concurrent_runs,
                         }),
                     )
                 })
@@ -2514,10 +2733,16 @@ struct CreateTaskRequest {
     thread_id: Option<String>,
     prompt: String,
     context: Option<Value>,
+    #[serde(default)]
+    options: run_options::RunOptions,
+    #[serde(default, alias = "ignoreRateLimitHold")]
+    ignore_rate_limit_hold: Option<bool>,
     #[serde(default = "default_task_attempts")]
     max_attempts: i64,
     #[serde(default)]
     run_after: Option<String>,
+    #[serde(default)]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 fn default_task_attempts() -> i64 {
@@ -2553,13 +2778,17 @@ async fn create_task(
             "session agent does not match task agent".into(),
         ));
     }
+    let mut options = request.options;
+    if options.ignore_rate_limit_hold.is_none() {
+        options.ignore_rate_limit_hold = request.ignore_rate_limit_hold;
+    }
     let task = enqueue_turn(
         &state,
         &session,
         TurnRequest {
             content: &request.prompt,
             context: request.context,
-            options: Default::default(),
+            options,
             source: request
                 .source
                 .as_deref()
@@ -2569,6 +2798,7 @@ async fn create_task(
             thread_id: request.thread_id,
             max_attempts: request.max_attempts,
             run_after: request.run_after,
+            runtime_fallback: request.runtime_fallback,
         },
     )
     .await?;
@@ -2612,6 +2842,7 @@ struct DeltaSink<'a> {
     approvals: &'a run_approvals::PendingRunApprovals,
     media: Option<&'a images::publication::Turn>,
     privacy: &'a stream_privacy::Stream<'a>,
+    receipts: Option<command_receipts::ReceiptSink<'a>>,
 }
 
 impl DeltaSink<'_> {
@@ -2624,6 +2855,7 @@ impl DeltaSink<'_> {
                 "prompt.provider_failed",
                 json!({
                     "run_id": self.task.id,
+                    "attempt": self.task.attempts,
                     "provider": provider,
                     "status": "failed",
                     "error": message,
@@ -2681,7 +2913,11 @@ async fn prompt_acp_session(
             let app = context["app"]
                 .as_str()
                 .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
-            let receipt = state.dcc_mcp_adapter.inspect_instance(app, id).await?;
+            let pid = dcc_context::requested_pid(context.pointer("/attrs/pid"))?;
+            let receipt = state
+                .dcc_mcp_adapter
+                .inspect_instance_for_pid(app, id, pid)
+                .await?;
             let event = event(
                 session_id,
                 "dcc.context.resolved",
@@ -2702,6 +2938,17 @@ async fn prompt_acp_session(
     let agent_id = &task.agent_id;
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
+    let agent_backend =
+        external_sessions::detect_agent_backend(agent).unwrap_or_else(|| "acp".to_string());
+    let (resolved_external_resume, resolved_binding_gen) =
+        codex_app_server::authorize_external_resume_for_backend(
+            state.store.as_ref(),
+            session_id,
+            state.scope.account_id.as_str(),
+            &agent_backend,
+            task,
+        )
+        .await?;
     if model_api::is_model_api_agent(agent) {
         return model_api::execute_prompt(state, &directory, agent, task, session_id, user).await;
     }
@@ -2713,7 +2960,9 @@ async fn prompt_acp_session(
     let runtime = state.runtime_sessions.get(&runtime_key).await;
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
-    let upstream = if native_codex {
+    let native_pi = pi_rpc::matches(entrypoint);
+    let claude_has_native_resume = is_claude_cli(entrypoint) && resolved_external_resume.is_some();
+    let upstream = if native_codex || native_pi {
         None
     } else {
         Some(
@@ -2723,8 +2972,15 @@ async fn prompt_acp_session(
         )
     };
     let opening = runtime.first_prompt();
+    let include_history = if is_claude_cli(entrypoint) {
+        !claude_has_native_resume
+    } else if native_pi {
+        !pi_rpc::has_saved_session(state, &runtime_key).await
+    } else {
+        opening
+    };
 
-    let mut prompt = if is_claude_cli(entrypoint) || opening {
+    let mut prompt = if include_history {
         let messages = state.store.list_messages(session_id).await?;
         let raw_history = messages
             .iter()
@@ -2745,7 +3001,13 @@ async fn prompt_acp_session(
             }),
         );
         let _ = state.store.append_prompt_delta(task, &ctx_event).await;
-        if is_claude_cli(entrypoint) {
+        if native_pi {
+            let mut text = prompt_with_history(windowed_history, &task.prompt);
+            if let Some(mem_block) = personal_mem_block {
+                text = format!("{mem_block}\n\n{text}");
+            }
+            json!([{ "type": "text", "text": text }])
+        } else if is_claude_cli(entrypoint) {
             let mut blocks = claude_prompt_blocks(windowed_history, &task.prompt);
             if let Some(mem_block) = personal_mem_block {
                 if let Some(items) = blocks.as_array_mut() {
@@ -2811,10 +3073,13 @@ async fn prompt_acp_session(
                 text.push_str("\n\n");
                 text.push_str(voice_note);
             }
-            blocks.insert(blocks.len().saturating_sub(1), json!({
-                "type": "text",
-                "text": text
-            }));
+            blocks.insert(
+                blocks.len().saturating_sub(1),
+                json!({
+                    "type": "text",
+                    "text": text
+                }),
+            );
         }
     }
     if let (Some(receipt), Some(blocks)) = (receipt, prompt.as_array_mut()) {
@@ -2830,13 +3095,62 @@ async fn prompt_acp_session(
             blocks.insert(blocks.len().saturating_sub(1), reference);
         }
     }
+    let tool_output_store = state.tool_output_store().ok();
+    let receipt_base_url = format!("http://{}", state.bind);
+    let codex_policy_plan = if codex_app_server::matches(entrypoint) {
+        Some(
+            runtime_policy::resolve_codex_turn_policy(
+                state.store.as_ref(),
+                session_id,
+                &state.scope.account_id,
+                entrypoint,
+                task.options_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
+                    .as_ref(),
+                resolved_external_resume.is_some(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let receipt_node = command_receipts::execution_node_for_turn_with_sandbox(
+        entrypoint,
+        task.options_json.as_deref(),
+        codex_policy_plan
+            .as_ref()
+            .and_then(|p| p.expected_sandbox.as_deref()),
+    );
+    let receipt_sink = command_receipts::ReceiptSink {
+        store: tool_output_store.as_ref(),
+        base_url: &receipt_base_url,
+        execution_node: &receipt_node,
+    };
+    let privacy = stream_privacy::Stream::new(state);
     let sink = DeltaSink {
         store: state.store.as_ref(),
         task,
         approvals: &state.pending_run_approvals,
         media: Some(media),
-        privacy: &stream_privacy::Stream::new(state),
+        privacy: &privacy,
+        receipts: Some(receipt_sink),
     };
+    if native_pi {
+        let instructions = settings::instructions(state, agent).await?;
+        let result = pi_rpc::prompt(
+            state,
+            &runtime_key,
+            entrypoint,
+            instructions.as_deref(),
+            &prompt,
+            sink,
+            Some(user),
+        )
+        .await?;
+        runtime.prompt_succeeded();
+        return Ok(result);
+    }
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
         let agent_default_model = settings::profile_in_directory(state, &directory, agent_id)
@@ -2866,14 +3180,11 @@ async fn prompt_acp_session(
             sink,
             user,
             Some((&state.codex_warm, state.scope.account_id.as_str())),
+            codex_policy_plan,
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
     };
-    let acp_timeout_ms = std::env::var("CUEMESH_CLAUDE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300_000);
     let response = acp_request_inner(
         state,
         agent_id,
@@ -2881,10 +3192,11 @@ async fn prompt_acp_session(
             method: "session/prompt".into(),
             params: json!({ "sessionId": upstream, "prompt": prompt }),
             id: json!(format!("cuemesh-{}-{}", task.id, task.attempts)),
-            timeout_ms: Some(acp_timeout_ms),
+            timeout_ms: None,
         },
         Some(sink),
         Some(&runtime_key),
+        Some((resolved_external_resume, resolved_binding_gen)),
     )
     .await?;
     // Claude's wrapper synthesizes end_turn. Only its native result can
@@ -2906,6 +3218,74 @@ async fn prompt_acp_session(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     Ok((output, response.get("cuemeshUsage").cloned()))
+}
+
+/// Register a task-owned worktree prepared by an executing runtime.
+#[derive(Deserialize)]
+struct RegisterWorktreeRequest {
+    checkout: String,
+    worktree: String,
+    #[serde(default)]
+    delivery_kind: Option<String>,
+    #[serde(default)]
+    delivery_proof: Option<String>,
+}
+
+async fn register_task_worktree(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+    Json(request): Json<RegisterWorktreeRequest>,
+) -> Result<Json<Value>, ServerError> {
+    // A worktree can only be registered for a live task.
+    let _task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let delivery = match (
+        request.delivery_kind.as_deref(),
+        request.delivery_proof.as_deref(),
+    ) {
+        (Some(kind), Some(proof)) => {
+            let kind = worktree_reclaim::DeliveryKind::deserialize(kind.trim())
+                .ok_or_else(|| ServerError::InvalidRequest("unknown delivery kind".into()))?;
+            Some((kind, proof))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ServerError::InvalidRequest(
+                "delivery kind and proof must be provided together".into(),
+            ))
+        }
+    };
+    worktree_reclaim::record_ownership(
+        &state,
+        &id,
+        std::path::Path::new(&request.checkout),
+        std::path::Path::new(&request.worktree),
+        delivery,
+    )
+    .await?;
+    Ok(Json(json!({"status": "registered", "task_id": id})))
+}
+
+/// Re-attempt reclamation of a task-owned worktree after its delivery or
+/// durable report was verified. The outcome is also shown on the task record.
+async fn reclaim_task_worktree(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let decision = worktree_reclaim::retry_task(&state, &id).await?;
+    let outcome = match &decision {
+        worktree_reclaim::ReclaimDecision::Removed => "removed",
+        worktree_reclaim::ReclaimDecision::Deferred(_) => "deferred",
+    };
+    let reason = match &decision {
+        worktree_reclaim::ReclaimDecision::Removed => None,
+        worktree_reclaim::ReclaimDecision::Deferred(reason) => Some(reason.as_str()),
+    };
+    let _ = worktree_reclaim::record_deferral(&state, &id, outcome, reason).await;
+    Ok(Json(json!({"status": outcome, "reason": reason})))
 }
 
 async fn list_runs(
@@ -3043,20 +3423,46 @@ async fn list_approvals(
 #[derive(Deserialize)]
 struct DecideApprovalRequest {
     decision: String,
-    decided_by: String,
+    account_id: Option<String>,
+}
+
+/// Owner-only approvals may opt into an isolated account's scope explicitly.
+/// Isolated account credentials lack `owner`, so the owner must resolve the
+/// target scope after authentication; an absent `account_id` stays on the
+/// caller's already-scoped store.
+async fn owner_approval_scope(
+    state: &AppState,
+    account_id: Option<&str>,
+) -> Result<AppState, ServerError> {
+    if let Some(id) = account_id.filter(|id| !id.trim().is_empty()) {
+        if state.account_id != accounts::DEFAULT_ACCOUNT_ID {
+            return Err(ServerError::Forbidden);
+        }
+        if id != accounts::DEFAULT_ACCOUNT_ID {
+            accounts::validate_account_id(id)?;
+            if !state.accounts.active_account_ids().iter().any(|a| a == id) {
+                return Err(ServerError::NotFound(format!("account '{id}' not found")));
+            }
+        }
+        return state.for_account_id(id).await;
+    }
+    Ok(state.clone())
 }
 
 async fn decide_approval(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
+    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let target = owner_approval_scope(&state, request.account_id.as_deref()).await?;
     if request.decision != "allow" && request.decision != "deny" {
         return Err(ServerError::InvalidRequest(
             "decision must be allow or deny".to_string(),
         ));
     }
-    let mut approval = state
+    let mut approval = target
         .store
         .get_approval(&id)
         .await?
@@ -3066,10 +3472,14 @@ async fn decide_approval(
             "approval is already decided".to_string(),
         ));
     }
-    approval.status = request.decision;
+    approval.status = if request.decision == "allow" {
+        "approved".into()
+    } else {
+        "denied".into()
+    };
     approval.decided_at = Some(now());
-    approval.decided_by = Some(request.decided_by);
-    if !state.store.decide_pending_approval(&approval).await? {
+    approval.decided_by = Some(principal.subject_id.clone());
+    if !target.store.decide_pending_approval(&approval).await? {
         return Err(ServerError::Conflict("approval already decided".into()));
     }
     Ok(Json(approval))
@@ -3091,7 +3501,7 @@ async fn acp_request(
     Path(id): Path<String>,
     Json(request): Json<AcpRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    acp_request_inner(&state, &id, request, None, None).await
+    acp_request_inner(&state, &id, request, None, None, None).await
 }
 
 async fn acp_request_inner(
@@ -3100,6 +3510,7 @@ async fn acp_request_inner(
     request: AcpRequest,
     delta_sink: Option<DeltaSink<'_>>,
     scope: Option<&str>,
+    pre_resolved_resume: Option<(Option<String>, u64)>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;
     let agent = directory.agent(id)?;
@@ -3191,6 +3602,7 @@ async fn acp_request_inner(
             }
         };
         return claude_cli_request(
+            state,
             entrypoint,
             instructions.as_deref(),
             mcp_config.as_deref(),
@@ -3198,6 +3610,7 @@ async fn acp_request_inner(
             run_options.as_ref(),
             request,
             delta_sink,
+            pre_resolved_resume,
         )
         .await;
     }
@@ -3209,13 +3622,37 @@ async fn acp_request_inner(
     });
     let mut rpc = rpc;
     inject_agent_instructions(&mut rpc, instructions.as_deref());
+    let bound_task = match scope {
+        Some(session) => state.runtime_sessions.bound_task(session).await,
+        None => None,
+    };
+    let bound_cwd = match scope {
+        Some(session) => state.runtime_sessions.bound_worktree_cwd(session).await,
+        None => None,
+    };
     if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
-        if let Some(cwd) = entrypoint_cwd(entrypoint) {
+        let cwd = state
+            .task_cwd(
+                delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+                bound_cwd.as_deref(),
+                entrypoint,
+            )
+            .await;
+        if let Some(cwd) = cwd {
             rpc["params"]["cwd"] = json!(cwd);
         }
     }
+    let is_prompt = request.method == "session/prompt";
+    let remote_timeout_ms = request.timeout_ms.or_else(|| {
+        is_prompt.then(|| turn_timeouts::entrypoint_http_acp_prompt_timeout_ms(entrypoint))
+    });
+    if pi_rpc::matches(entrypoint) {
+        return Err(ServerError::InvalidRequest(
+            "pi-rpc runtimes use the native session and message APIs".into(),
+        ));
+    }
     if openmausbot::matches(entrypoint) {
-        return openmausbot::request(state, id, scope, &rpc, request.timeout_ms, delta_sink).await;
+        return openmausbot::request(state, id, scope, &rpc, remote_timeout_ms, delta_sink).await;
     }
     if let Some(endpoint) = entrypoint_endpoint(entrypoint) {
         if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
@@ -3229,7 +3666,7 @@ async fn acp_request_inner(
             })?;
         let mut call = client
             .post(endpoint)
-            .timeout(Duration::from_millis(request.timeout_ms.unwrap_or(30_000)))
+            .timeout(Duration::from_millis(remote_timeout_ms.unwrap_or(30_000)))
             .json(&rpc);
         if let Some(token_env) = entrypoint.extra.get("token_env").and_then(Value::as_str) {
             let token = std::env::var(token_env)
@@ -3267,12 +3704,23 @@ async fn acp_request_inner(
         .get("sessionId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let timeout_ms = request.timeout_ms.unwrap_or(30_000);
+    let limits = if is_prompt {
+        turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
+            .with_request_timeout(request.timeout_ms)
+    } else {
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(
+            request.timeout_ms.unwrap_or(30_000),
+        ))
+    };
 
     if request.method == "session/close" {
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
-            if let Some(process) = state.acp_sessions.lock().await.remove(&key) {
+            let process = state.acp_sessions.lock().await.remove(&key);
+            if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                caps.remove(&key);
+            }
+            if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
         }
@@ -3289,9 +3737,9 @@ async fn acp_request_inner(
     ) {
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
-            let process = state.acp_sessions.lock().await.get(&key).cloned();
-            if let Some(process) = process {
-                let mut process = process.lock().await;
+            let process_arc = state.acp_sessions.lock().await.get(&key).cloned();
+            if let Some(process_arc) = process_arc {
+                let mut process = process_arc.lock().await;
                 process.output.clear();
                 if request.method == "session/prompt" {
                     session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
@@ -3301,7 +3749,36 @@ async fn acp_request_inner(
                         sink.arm_dispatch().await?;
                     }
                 }
-                let response = acp_send_request(&mut process, rpc, timeout_ms, delta_sink).await?;
+                let response = match acp_send_request(
+                    &mut process,
+                    rpc,
+                    limits,
+                    delta_sink,
+                    is_prompt.then_some(session_id.as_str()),
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let _ = std::mem::take(&mut process.output);
+                        drop(process);
+                        if matches!(error, ServerError::Timeout(_)) {
+                            let mut sessions = state.acp_sessions.lock().await;
+                            if sessions
+                                .get(&key)
+                                .is_some_and(|current| Arc::ptr_eq(current, &process_arc))
+                            {
+                                sessions.remove(&key);
+                                if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                                    caps.remove(&key);
+                                }
+                            }
+                            drop(sessions);
+                            state.bot_sessions.close(&key).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 return Ok(Json(add_acp_output(
                     response,
                     std::mem::take(&mut process.output),
@@ -3314,16 +3791,27 @@ async fn acp_request_inner(
     }
 
     let call_lineage = extract_call_lineage(delta_sink);
+    // `session/new` arrives before a `DeltaSink` exists, so resolve the bound
+    // lane's task workspace for the spawned process at connect time as well.
+    let cwd = state
+        .task_cwd(
+            delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+            bound_cwd.as_deref(),
+            entrypoint,
+        )
+        .await;
     let process = spawn_agent_process(
         entrypoint,
         instructions.as_deref(),
         None,
         None,
         call_lineage.as_ref(),
+        cwd.as_deref(),
     )
     .await?;
     let process = Arc::new(Mutex::new(process));
     let mut process_guard = process.lock().await;
+    let mut initialize_capabilities: Option<Value> = None;
     let response = if request.method == "session/new" {
         let initialize = json!({
             "jsonrpc": "2.0",
@@ -3335,7 +3823,7 @@ async fn acp_request_inner(
                 "clientCapabilities": {}
             }
         });
-        let response = acp_send_request(&mut process_guard, initialize, timeout_ms, None).await?;
+        let response = acp_send_request(&mut process_guard, initialize, limits, None, None).await?;
         if response.get("error").is_some() {
             return Ok(Json(json!({
                 "jsonrpc": "2.0",
@@ -3343,6 +3831,7 @@ async fn acp_request_inner(
                 "error": response["error"],
             })));
         }
+        initialize_capabilities = response.pointer("/result/agentCapabilities").cloned();
         let supports_http_mcp = response
             .pointer("/result/agentCapabilities/mcpCapabilities/http")
             .and_then(Value::as_bool)
@@ -3362,7 +3851,7 @@ async fn acp_request_inner(
                 }
             }
         }
-        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+        acp_send_request(&mut process_guard, rpc, limits, None, None).await?
     } else {
         // The runtime is running now. Record the dispatch as the last durable
         // write before the prompt bytes, so a crash here is genuinely uncertain.
@@ -3371,7 +3860,7 @@ async fn acp_request_inner(
                 sink.arm_dispatch().await?;
             }
         }
-        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+        acp_send_request(&mut process_guard, rpc, limits, None, None).await?
     };
     drop(process_guard);
 
@@ -3383,18 +3872,40 @@ async fn acp_request_inner(
             .ok_or_else(|| {
                 ServerError::InvalidRequest("ACP session/new returned no sessionId".to_string())
             })?;
-        state
-            .acp_sessions
-            .lock()
-            .await
-            .insert(acp_session_key(id, session_id, scope), process);
+        let key = acp_session_key(id, session_id, scope);
+        if let Some(caps) = initialize_capabilities {
+            if let Ok(mut map) = state.acp_agent_capabilities.write() {
+                map.insert(key.clone(), caps);
+            }
+        }
+        state.acp_sessions.lock().await.insert(key, process);
     } else {
         process.lock().await.terminate().await;
     }
     Ok(Json(response))
 }
 
+fn resolve_claude_cli_cwd(task: Option<&TaskRecord>) -> Option<String> {
+    let task = task?;
+    let is_valid_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty() && std::path::Path::new(trimmed).is_dir()).then(|| trimmed.to_owned())
+    };
+    if let Some(project_dir) = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume/project_dir"))
+        .and_then(Value::as_str)
+        .and_then(is_valid_dir)
+    {
+        return Some(project_dir);
+    }
+    task.execution_dir.as_deref().and_then(is_valid_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn claude_cli_request(
+    state: &AppState,
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
     mcp_config: Option<&str>,
@@ -3402,6 +3913,7 @@ async fn claude_cli_request(
     run_options: Option<&run_options::RunOptions>,
     request: AcpRequest,
     delta_sink: Option<DeltaSink<'_>>,
+    pre_resolved_resume: Option<(Option<String>, u64)>,
 ) -> Result<Json<Value>, ServerError> {
     let request_id = if request.id.is_null() {
         json!(1)
@@ -3422,12 +3934,51 @@ async fn claude_cli_request(
         "session/prompt" => {
             let prompt = claude_cli_blocks(&request.params)?;
             let call_lineage = extract_call_lineage(delta_sink);
-            let mut process = spawn_agent_process(
+            let is_owner_account = state.scope.account_id == accounts::DEFAULT_ACCOUNT_ID;
+            let (resume_session_id, binding_gen_before) = match pre_resolved_resume {
+                Some((target, gen_val)) => (target, Some(gen_val)),
+                None => (None, None),
+            };
+            let cwd = match resolve_claude_cli_cwd(delta_sink.map(|sink| sink.task)) {
+                Some(dir) => Some(dir),
+                None => {
+                    state
+                        .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
+                        .await
+                }
+            };
+            let session_id_for_policy = delta_sink
+                .and_then(|sink| sink.task.session_id.as_deref())
+                .unwrap_or("");
+            let policy_plan = runtime_policy::resolve_claude_turn_policy(
+                state.store.as_ref(),
+                session_id_for_policy,
+                &state.scope.account_id,
+                entrypoint,
+                run_options,
+            )
+            .await?;
+            let effective_run_options = if run_options
+                .and_then(|opts| opts.permission_mode.as_deref())
+                .is_none()
+            {
+                policy_plan.expected_claude_mode.as_ref().map(|mode| {
+                    let mut opts = run_options.cloned().unwrap_or_default();
+                    opts.permission_mode = Some(mode.clone());
+                    opts
+                })
+            } else {
+                None
+            };
+            let spawn_opts = effective_run_options.as_ref().or(run_options);
+            let mut process = spawn_agent_process_with_resume(
                 entrypoint,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
-                run_options,
+                spawn_opts,
                 call_lineage.as_ref(),
+                cwd.as_deref(),
+                resume_session_id.as_deref(),
             )
             .await?;
             // The CLI is running now: stage the dispatch immediately before the
@@ -3435,19 +3986,52 @@ async fn claude_cli_request(
             if let Some(sink) = delta_sink {
                 sink.arm_dispatch().await?;
             }
+            let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
+                .with_request_timeout(request.timeout_ms);
+            let persist_native_default = run_options
+                .and_then(|opts| opts.permission_mode.as_deref())
+                .is_none()
+                && entrypoint.extra.get("permission_mode").is_none();
             let output = claude_cli_send_prompt(
                 &mut process,
                 &prompt,
-                request.timeout_ms.unwrap_or(30_000),
+                limits,
                 delta_sink,
+                resume_session_id.as_deref(),
+                &policy_plan,
+                &state.scope.account_id,
+                persist_native_default,
             )
             .await?;
+            if let (Some(sink), Some(before_gen), Some(sid)) =
+                (delta_sink, binding_gen_before, output.session_id.as_deref())
+            {
+                if resume_session_id.is_some() && is_owner_account {
+                    if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                        if let Err(err) =
+                            codex_app_server::save_external_session_binding_if_generation(
+                                sink.store,
+                                cuemesh_sid,
+                                "claude-code",
+                                sid,
+                                before_gen,
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "CueMesh failed to refresh Claude external session binding for session {cuemesh_sid}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
             Ok(Json(json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": { "stopReason": "end_turn" },
                 "cuemeshText": output.text,
                 "cuemeshUsage": output.usage,
+                "cuemeshSessionId": output.session_id,
             })))
         }
         method => Err(ServerError::InvalidRequest(format!(
@@ -3523,6 +4107,7 @@ pub(crate) fn prompt_context(context: &Value) -> Value {
     let fields: &[&str] = match context["kind"].as_str() {
         Some("dcc") => &[
             "gateway_session",
+            "requested_dcc_skill",
             "file",
             "file_state",
             "scene",
@@ -3641,10 +4226,33 @@ async fn spawn_agent_process(
     mcp_config: Option<(&str, bool)>,
     run_options: Option<&run_options::RunOptions>,
     call_lineage: Option<&(u32, Vec<String>)>,
+    cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
-    let command = entrypoint.command.as_ref().ok_or_else(|| {
-        ServerError::InvalidRequest("ACP command must not be empty".to_string())
-    })?;
+    spawn_agent_process_with_resume(
+        entrypoint,
+        instructions,
+        mcp_config,
+        run_options,
+        call_lineage,
+        cwd,
+        None,
+    )
+    .await
+}
+
+async fn spawn_agent_process_with_resume(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    instructions: Option<&str>,
+    mcp_config: Option<(&str, bool)>,
+    run_options: Option<&run_options::RunOptions>,
+    call_lineage: Option<&(u32, Vec<String>)>,
+    cwd: Option<&str>,
+    resume_session_id: Option<&str>,
+) -> Result<AcpProcess, ServerError> {
+    let command = entrypoint
+        .command
+        .as_ref()
+        .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".to_string()))?;
     let program = command
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
@@ -3684,7 +4292,9 @@ async fn spawn_agent_process(
             "stream-json",
             "--include-partial-messages",
         ]);
-        if entrypoint
+        if let Some(resume_id) = resume_session_id {
+            process.args(["--resume", resume_id]);
+        } else if entrypoint
             .extra
             .get("no_session_persistence")
             .and_then(Value::as_bool)
@@ -3696,7 +4306,7 @@ async fn spawn_agent_process(
             process.args(["--tools", ""]);
             process.args([
                 "--allowedTools",
-                "mcp__dcc__inspect_instance,mcp__dcc__list_skills,mcp__dcc__list_scene_objects",
+                "mcp__dcc__inspect_instance,mcp__dcc__list_skills,mcp__dcc__list_scene_objects,mcp__dcc__read_tool_output",
             ]);
         } else if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
             process.args(["--tools", tools]);
@@ -3710,7 +4320,8 @@ async fn spawn_agent_process(
                 .get("permission_mode")
                 .and_then(Value::as_str)
             {
-                process.args(["--permission-mode", permission_mode]);
+                let validated = runtime_policy::validate_claude_permission_mode(permission_mode)?;
+                process.args(["--permission-mode", validated]);
             }
         }
         if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
@@ -3737,7 +4348,10 @@ async fn spawn_agent_process(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some(cwd) = entrypoint_cwd(entrypoint) {
+    if let Some(cwd) = cwd
+        .map(str::to_owned)
+        .or_else(|| entrypoint_cwd(entrypoint))
+    {
         process.current_dir(cwd);
     }
     let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {
@@ -3797,6 +4411,7 @@ fn claude_cli_blocks(params: &Value) -> Result<Vec<Value>, ServerError> {
 struct ClaudePromptOutput {
     text: String,
     usage: Value,
+    session_id: Option<String>,
 }
 
 fn claude_acknowledges_input(result: &Value, id: &str) -> bool {
@@ -3833,12 +4448,554 @@ mod claude_steer_tests {
     }
 }
 
+#[cfg(test)]
+mod claude_resume_tests {
+    use super::*;
+    use cuemesh_persist::SqliteStore;
+    use tempfile::tempdir;
+
+    fn resolve_test_python() -> String {
+        for candidate in ["python3", "python"] {
+            if std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+            {
+                return candidate.to_owned();
+            }
+        }
+        panic!("python3 or python is required for mock Claude CLI tests");
+    }
+
+    fn write_mock_claude(dir: &std::path::Path) -> std::path::PathBuf {
+        let script = dir.join("mock_claude.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+capture = os.environ["MOCK_CAPTURE"]
+mode = os.environ.get("MOCK_MODE", "ok")
+line = sys.stdin.readline()
+with open(capture, "w", encoding="utf-8") as fh:
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": line}, fh)
+if mode == "ok":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-native-42",
+        "model": "claude-sonnet-4-5",
+        "cwd": os.getcwd(),
+        "permissionMode": "default"
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "result": "continued ok",
+        "session_id": "claude-native-42",
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    }), flush=True)
+elif mode == "mismatch_init":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-other-99",
+        "model": "claude-sonnet-4-5"
+    }), flush=True)
+elif mode == "mismatch_result":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-native-42",
+        "model": "claude-sonnet-4-5"
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "result": "wrong sid",
+        "session_id": "claude-other-99"
+    }), flush=True)
+elif mode == "error_list":
+    print(json.dumps({
+        "type": "result",
+        "is_error": True,
+        "startup_failure_reason": "resume_target_not_found",
+        "errors": ["No conversation found with session ID: claude-missing"]
+    }), flush=True)
+"#,
+        )
+        .unwrap();
+        script
+    }
+
+    fn build_state_with_agents(
+        dir: &std::path::Path,
+        agents: Value,
+    ) -> (AppState, Arc<SqliteStore>) {
+        let manifest = json!({
+            "apiVersion": "cuemesh.dev/v1",
+            "kind": "Team",
+            "metadata": { "name": "local" },
+            "agents": agents
+        });
+        std::fs::write(
+            dir.join("team.cuemesh.yaml"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        let state =
+            AppState::new(directory, store.clone(), "local", "127.0.0.1:7474", None).unwrap();
+        (state, store)
+    }
+
+    async fn claim_task(
+        store: &SqliteStore,
+        session_id: &str,
+        agent_id: &str,
+        id: &str,
+        prompt: &str,
+        exec_dir: Option<&std::path::Path>,
+        context: Option<Value>,
+    ) -> (TaskRecord, MessageRecord) {
+        let at = now();
+        let mut raw = json!({
+            "id": id,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "source": "web",
+            "kind": "prompt",
+            "prompt": prompt,
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+        });
+        if let Some(d) = exec_dir {
+            raw["execution_dir"] = json!(d);
+        }
+        if let Some(ctx) = context {
+            raw["context"] = ctx;
+        }
+        let task: TaskRecord = serde_json::from_value(raw).unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        let claimed = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = conversations::message_record(session_id, "user", prompt);
+        assert!(store.prepare_prompt_attempt(&claimed, &user).await.unwrap());
+        (claimed, user)
+    }
+
+    #[tokio::test]
+    async fn claude_cli_resume_uses_project_dir_emits_accepted_and_persists_binding() {
+        let dir = tempdir().unwrap();
+        let default_ws = dir.path().join("default-ws");
+        let project_dir = dir.path().join("project-a");
+        std::fs::create_dir_all(&default_ws).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let capture = dir.path().join("claude_capture.json");
+        let script = write_mock_claude(dir.path());
+        let python = resolve_test_python();
+
+        let (state, store) = build_state_with_agents(
+            dir.path(),
+            json!([{
+                "id": "claude-agent",
+                "type": "generic",
+                "entrypoints": {
+                    "acp": {
+                        "command": [python, script],
+                        "cwd": default_ws,
+                        "protocol": "claude-cli",
+                        "env": {
+                            "MOCK_CAPTURE": capture,
+                            "MOCK_MODE": "ok"
+                        }
+                    }
+                },
+                "capabilities": { "sessions": "supported", "acp": "supported" }
+            }]),
+        );
+        store.migrate().await.unwrap();
+        let session = new_session("claude-agent");
+        store.upsert_session(&session).await.unwrap();
+        // Prior message must NOT be re-injected on native Claude resume.
+        let prior = conversations::message_record(&session.id, "assistant", "prior-history-secret");
+        store.append_message(&prior).await.unwrap();
+        let (task, user) = claim_task(
+            &store,
+            &session.id,
+            "claude-agent",
+            "claude-resume-ok",
+            "follow up",
+            Some(&default_ws),
+            Some(json!({
+                "kind": "runtime",
+                "app": "claude-code",
+                "external_resume": {
+                    "source": "claude-code",
+                    "external_id": "claude-native-42",
+                    "project_dir": project_dir
+                }
+            })),
+        )
+        .await;
+        let mut media = images::publication::Turn::default();
+        let (output, _) = prompt_acp_session(&state, &task, &session.id, &user, &mut media)
+            .await
+            .unwrap();
+        assert_eq!(output.as_deref(), Some("continued ok"));
+
+        let captured: Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+        let argv: Vec<String> = serde_json::from_value(captured["argv"].clone()).unwrap();
+        let resume_pos = argv
+            .iter()
+            .position(|a| a == "--resume")
+            .expect("--resume flag");
+        assert_eq!(
+            argv.get(resume_pos + 1).map(String::as_str),
+            Some("claude-native-42")
+        );
+        assert!(
+            !argv.iter().any(|a| a == "--no-session-persistence"),
+            "native resume must omit --no-session-persistence: {argv:?}"
+        );
+        let actual_cwd = captured["cwd"].as_str().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(actual_cwd).unwrap(),
+            std::fs::canonicalize(&project_dir).unwrap(),
+            "Claude CLI must spawn in external_resume.project_dir, not default workspace"
+        );
+        let stdin_raw = captured["stdin"].as_str().unwrap();
+        assert!(
+            !stdin_raw.contains("prior-history-secret"),
+            "native resume must not re-inject prior history into stdin: {stdin_raw}"
+        );
+
+        let events = store.list_events(&session.id, 0).await.unwrap();
+        let accepted = events
+            .iter()
+            .find(|ev| ev.event_type == "prompt.options.accepted")
+            .expect("prompt.options.accepted event");
+        let payload = &accepted.data;
+        assert_eq!(payload["provider"], "claude-cli");
+        assert_eq!(payload["session_id"], "claude-native-42");
+        assert_eq!(payload["model"], "claude-sonnet-4-5");
+        assert_eq!(payload["permission_mode"], "default");
+        assert_eq!(payload["resumed"], true);
+        assert!(payload.get("cwd").is_some());
+
+        let binding =
+            codex_app_server::load_external_thread_binding_state(store.as_ref(), &session.id)
+                .await
+                .unwrap();
+        assert_eq!(binding.source.as_deref(), Some("claude-code"));
+        assert_eq!(binding.thread_id.as_deref(), Some("claude-native-42"));
+        assert_eq!(binding.generation, 1);
+
+        // Resetting a session (Start Fresh) while a stale pre-reset generation is passed
+        // must still return the confirmed output without resurrecting the cleared binding.
+        let stale_session = new_session("claude-agent");
+        store.upsert_session(&stale_session).await.unwrap();
+        let saved_gen = codex_app_server::save_external_session_binding(
+            store.as_ref(),
+            &stale_session.id,
+            "claude-code",
+            "claude-native-42",
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_gen, 1);
+        let reset_gen =
+            codex_app_server::clear_external_thread_binding(store.as_ref(), &stale_session.id)
+                .await
+                .unwrap();
+        assert_eq!(reset_gen, 2);
+        let (stale_task, _stale_user) = claim_task(
+            &store,
+            &stale_session.id,
+            "claude-agent",
+            "claude-resume-stale-gen",
+            "follow up",
+            Some(&project_dir),
+            Some(json!({
+                "kind": "runtime",
+                "app": "claude-code",
+                "external_resume": {
+                    "source": "claude-code",
+                    "external_id": "claude-native-42",
+                    "project_dir": project_dir
+                }
+            })),
+        )
+        .await;
+        let stale_dir = custom_agents::for_agent(&state, "claude-agent")
+            .await
+            .unwrap();
+        let stale_agent = stale_dir.agent("claude-agent").unwrap();
+        let stale_ep = stale_agent.entrypoints.get("acp").unwrap();
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = stream_privacy::Stream::default();
+        let stale_media = images::publication::Turn::default();
+        let stale_sink = DeltaSink {
+            store: store.as_ref(),
+            task: &stale_task,
+            approvals: &approvals,
+            media: Some(&stale_media),
+            privacy: &privacy,
+            receipts: None,
+        };
+        let resp = claude_cli_request(
+            &state,
+            stale_ep,
+            None,
+            None,
+            true,
+            None,
+            AcpRequest {
+                method: "session/prompt".into(),
+                params: json!({
+                    "sessionId": "synth",
+                    "prompt": [{"type": "text", "text": "follow up"}]
+                }),
+                id: json!("stale-1"),
+                timeout_ms: None,
+            },
+            Some(stale_sink),
+            Some((Some("claude-native-42".into()), saved_gen)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.0["cuemeshText"], "continued ok");
+        let after_stale =
+            codex_app_server::load_external_thread_binding_state(store.as_ref(), &stale_session.id)
+                .await
+                .unwrap();
+        assert_eq!(after_stale.generation, 2);
+        assert_eq!(after_stale.thread_id, None);
+        assert!(after_stale.reset_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn claude_cli_resume_rejects_mismatched_session_id_and_extracts_errors_array() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let capture = dir.path().join("claude_capture.json");
+        let script = write_mock_claude(dir.path());
+        let python = resolve_test_python();
+
+        for (mode, expected_substr) in [
+            ("mismatch_init", "unexpected session_id"),
+            ("mismatch_result", "unexpected session_id"),
+            (
+                "error_list",
+                "No conversation found with session ID: claude-missing",
+            ),
+        ] {
+            let (state, store) = build_state_with_agents(
+                dir.path(),
+                json!([{
+                    "id": "claude-agent",
+                    "type": "generic",
+                    "entrypoints": {
+                        "acp": {
+                            "command": [python, script],
+                            "cwd": ws,
+                            "protocol": "claude-cli",
+                            "env": {
+                                "MOCK_CAPTURE": capture,
+                                "MOCK_MODE": mode
+                            }
+                        }
+                    },
+                    "capabilities": { "sessions": "supported", "acp": "supported" }
+                }]),
+            );
+            store.migrate().await.unwrap();
+            let session = new_session("claude-agent");
+            store.upsert_session(&session).await.unwrap();
+            let (task, user) = claim_task(
+                &store,
+                &session.id,
+                "claude-agent",
+                &format!("claude-{mode}"),
+                "follow up",
+                Some(&ws),
+                Some(json!({
+                    "kind": "runtime",
+                    "app": "claude-code",
+                    "external_resume": {
+                        "source": "claude-code",
+                        "external_id": "claude-native-42"
+                    }
+                })),
+            )
+            .await;
+            let mut media = images::publication::Turn::default();
+            let err = prompt_acp_session(&state, &task, &session.id, &user, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_substr),
+                "mode={mode}: expected '{expected_substr}' in '{err}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_acp_session_rejects_provider_mismatch_for_model_api_pi_and_acp() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let (state, store) = build_state_with_agents(
+            dir.path(),
+            json!([
+                {
+                    "id": "api-agent",
+                    "type": "model-api",
+                    "entrypoints": {
+                        "model": {
+                            "protocol": "responses",
+                            "base_url": "http://127.0.0.1:9999",
+                            "model": "demo-model"
+                        }
+                    },
+                    "capabilities": { "sessions": "supported" }
+                },
+                {
+                    "id": "pi-agent",
+                    "type": "generic",
+                    "entrypoints": {
+                        "acp": {
+                            "command": ["unused-pi"],
+                            "cwd": ws,
+                            "protocol": "pi-rpc"
+                        }
+                    },
+                    "capabilities": { "sessions": "supported", "acp": "supported" }
+                },
+                {
+                    "id": "generic-acp-agent",
+                    "type": "generic",
+                    "entrypoints": {
+                        "acp": {
+                            "command": ["unused-acp"],
+                            "cwd": ws
+                        }
+                    },
+                    "capabilities": { "sessions": "supported", "acp": "supported" }
+                }
+            ]),
+        );
+        store.migrate().await.unwrap();
+        let mut media = images::publication::Turn::default();
+
+        for (agent_id, spoofed_source) in [
+            ("api-agent", "model-api"),
+            ("pi-agent", "pi-rpc"),
+            ("generic-acp-agent", "acp"),
+        ] {
+            // 1. Explicit external_resume from codex is rejected.
+            let s1 = new_session(agent_id);
+            store.upsert_session(&s1).await.unwrap();
+            let (t1, u1) = claim_task(
+                &store,
+                &s1.id,
+                agent_id,
+                &format!("{agent_id}-ext-mismatch"),
+                "hi",
+                Some(&ws),
+                Some(json!({
+                    "kind": "runtime",
+                    "app": "codex",
+                    "external_resume": { "source": "codex", "external_id": "thr-1" }
+                })),
+            )
+            .await;
+            let err1 = prompt_acp_session(&state, &t1, &s1.id, &u1, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err1.to_string().contains("provider mismatch"),
+                "{agent_id} explicit mismatch: {err1}"
+            );
+
+            // 2. Spoofed source matching a non-native-resume backend is also rejected.
+            let s2 = new_session(agent_id);
+            store.upsert_session(&s2).await.unwrap();
+            let (t2, u2) = claim_task(
+                &store,
+                &s2.id,
+                agent_id,
+                &format!("{agent_id}-spoof"),
+                "hi",
+                Some(&ws),
+                Some(json!({
+                    "kind": "runtime",
+                    "app": spoofed_source,
+                    "external_resume": { "source": spoofed_source, "external_id": "fake-1" }
+                })),
+            )
+            .await;
+            let err2 = prompt_acp_session(&state, &t2, &s2.id, &u2, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err2.to_string().contains("provider mismatch"),
+                "{agent_id} spoofed source: {err2}"
+            );
+
+            // 3. Persisted codex binding on the session is rejected when routed to another runtime.
+            let s3 = new_session(agent_id);
+            store.upsert_session(&s3).await.unwrap();
+            codex_app_server::save_external_session_binding(
+                store.as_ref(),
+                &s3.id,
+                "codex",
+                "thr-bound-1",
+            )
+            .await
+            .unwrap();
+            let (t3, u3) = claim_task(
+                &store,
+                &s3.id,
+                agent_id,
+                &format!("{agent_id}-bound-mismatch"),
+                "hi",
+                Some(&ws),
+                None,
+            )
+            .await;
+            let err3 = prompt_acp_session(&state, &t3, &s3.id, &u3, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err3.to_string().contains("provider mismatch"),
+                "{agent_id} persisted binding mismatch: {err3}"
+            );
+        }
+    }
+}
+
 async fn claude_cli_send_prompt(
     process: &mut AcpProcess,
     prompt: &[Value],
-    timeout_ms: u64,
+    limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
+    resume_session_id: Option<&str>,
+    policy_plan: &runtime_policy::EffectivePolicyPlan,
+    account_id: &str,
+    persist_native_default: bool,
 ) -> Result<ClaudePromptOutput, ServerError> {
+    let mut verified_claude_policy: Option<runtime_policy::NormalizedPolicy> = None;
+    let mut effective_policy_revision: Option<u64> = policy_plan.revision;
+    let mut policy_readback_committed = false;
     let request = json!({
         "type": "user",
         "message": { "role": "user", "content": prompt },
@@ -3857,298 +5014,663 @@ async fn claude_cli_send_prompt(
         })?;
     }
 
-    timeout(Duration::from_millis(timeout_ms), async {
-        let mut subturn_text = String::new();
-        let mut model = None;
-        let mut streamed = false;
-        let mut streamed_thinking = false;
-        let mut active_tool_ids: Vec<String> = Vec::new();
-        let mut inbox = steer::Inbox::new();
-        let mut awaiting: Option<String> = None;
-        loop {
-            let ready = active_tool_ids.is_empty() && awaiting.is_none();
-            let response = match inbox.read(process, delta_sink, ready).await? {
-                steer::Frame::Provider(value) => value,
-                steer::Frame::Input(input) => {
-                    let mut line = serde_json::to_vec(&json!({
-                        "type":"user","priority":"next","uuid":input.id,
-                        "message":{"role":"user","content":[{"type":"text","text":input.content}]}
-                    }))?;
-                    line.push(b'\n');
-                    process.stdin.write_all(&line).await.map_err(|_| {
-                        ServerError::BadGateway("Claude input write failed".into())
-                    })?;
-                    process.stdin.flush().await.map_err(|_| {
-                        ServerError::BadGateway("Claude input flush failed".into())
-                    })?;
-                    awaiting = Some(input.id);
+    let activity = turn_timeouts::TurnActivity::new();
+    let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let mut active_commands = command_receipts::CommandTracker::default();
+    let outcome = {
+        let produced_output = &produced_output;
+        let activity = &activity;
+        let process = &mut *process;
+        let active_commands = &mut active_commands;
+        let loop_future = async move {
+            let mut subturn_text = String::new();
+            let mut model = None;
+            let mut native_session_id: Option<String> = resume_session_id.map(str::to_owned);
+            let mut streamed = false;
+            let mut streamed_thinking = false;
+            let mut active_tool_ids: Vec<String> = Vec::new();
+            let mut inbox = steer::Inbox::new();
+            let mut awaiting: Option<String> = None;
+            loop {
+                let ready = active_tool_ids.is_empty() && awaiting.is_none();
+                let response = match inbox.read(process, delta_sink, ready).await {
+                    Ok(steer::Frame::Provider(value)) => value,
+                    Ok(steer::Frame::Input(input)) => {
+                        let mut line = serde_json::to_vec(&json!({
+                            "type":"user","priority":"next","uuid":input.id,
+                            "message":{"role":"user","content":[{"type":"text","text":input.content}]}
+                        }))?;
+                        line.push(b'\n');
+                        if process.stdin.write_all(&line).await.is_err() {
+                            active_commands
+                                .flush_disconnected(delta_sink, "claude-cli")
+                                .await;
+                            return Err(ServerError::BadGateway(
+                                "Claude input write failed".into(),
+                            ));
+                        }
+                        if process.stdin.flush().await.is_err() {
+                            active_commands
+                                .flush_disconnected(delta_sink, "claude-cli")
+                                .await;
+                            return Err(ServerError::BadGateway(
+                                "Claude input flush failed".into(),
+                            ));
+                        }
+                        awaiting = Some(input.id);
+                        continue;
+                    }
+                    Err(error) => {
+                        active_commands
+                            .flush_disconnected(delta_sink, "claude-cli")
+                            .await;
+                        return Err(error);
+                    }
+                };
+
+                // Any frame proves the runtime is alive.
+                activity.notify();
+
+                // Child messages never own the parent response or its media.
+                if !response["parent_tool_use_id"].is_null() {
                     continue;
                 }
-            };
 
-            // Child messages never own the parent response or its media.
-            if !response["parent_tool_use_id"].is_null() {
-                continue;
-            }
-
-            // 1. Real-time native extended thinking deltas (`thinking_delta`)
-            if let Some(thinking_delta) = claude_thinking_delta(&response) {
-                streamed_thinking = true;
-                emit_thought_delta(delta_sink, thinking_delta, "thinking").await?;
-            }
-
-            // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
-            //    so the main reply bubble stays clean until the final post-tool answer!
-            if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
-                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                    media.discard();
+                // 1. Real-time native extended thinking deltas (`thinking_delta`)
+                if let Some(thinking_delta) = claude_thinking_delta(&response) {
+                    if !thinking_delta.is_empty() {
+                        produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    streamed_thinking = true;
+                    emit_thought_delta(delta_sink, thinking_delta, "thinking").await?;
                 }
-                emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
-                subturn_text.clear();
-                streamed = false;
-                if !active_tool_ids.iter().any(|id| id == tool_id) {
-                    active_tool_ids.push(tool_id.to_owned());
-                }
-                emit_tool_event(
-                    delta_sink,
-                    "prompt.tool.started",
-                    tool_id,
-                    tool_name,
-                    &format_tool_label(tool_name, None),
-                    "running",
-                    ToolKind::claude(tool_name, None),
-                )
-                .await?;
-            }
 
-            // 3. Real-time assistant text deltas
-            if let Some(delta) = claude_text_delta(&response) {
-                streamed = true;
-                subturn_text.push_str(delta);
-                emit_prompt_delta(delta_sink, delta).await?;
-            }
-
-            let kind = response.get("type").and_then(Value::as_str);
-            if kind == Some("assistant") {
-                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                    media.claude(&response);
-                }
-                if !response["error"].is_null() || !response["message"]["error"].is_null()
-                    || response["is_error"] == true
-                    || response["message"].get("role").is_some_and(|role| role != "assistant")
-                {
+                // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
+                //    so the main reply bubble stays clean until the final post-tool answer!
+                if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
+                    produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                        media.discard();
+                    }
                     emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
                     subturn_text.clear();
                     streamed = false;
-                    continue;
-                }
-                if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str) {
-                    model = Some(actual.to_owned());
-                }
-                // Extract complete tool_use input summaries or unstreamed thinking blocks if present
-                if let Some(items) = response
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                {
-                    let has_tool_use = items
-                        .iter()
-                        .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
-                    if has_tool_use {
-                        emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
-                        subturn_text.clear();
-                        streamed = false;
-                    } else if !streamed {
-                        let start = subturn_text.len();
-                        for item in items.iter().filter(|item| item["type"] == "text") {
-                            if let Some(text) = item["text"].as_str() {
-                                subturn_text.push_str(text);
-                            }
-                        }
-                        emit_prompt_delta(delta_sink, &subturn_text[start..]).await?;
+                    if !active_tool_ids.iter().any(|id| id == tool_id) {
+                        active_tool_ids.push(tool_id.to_owned());
+                        activity.open_tool();
                     }
-                    for it in items {
-                        match it.get("type").and_then(Value::as_str) {
-                            Some("tool_use") => {
-                                let tid = it.get("id").and_then(Value::as_str).unwrap_or("tool");
-                                let tname =
-                                    it.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                let summary = summarize_tool_input(it.get("input"));
-                                let label = format_tool_label(tname, summary.as_deref());
-                                let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
-                                    "prompt.tool.updated"
-                                } else {
-                                    active_tool_ids.push(tid.to_owned());
-                                    "prompt.tool.started"
-                                };
-                                emit_tool_event(
-                                    delta_sink,
-                                    event_kind,
-                                    tid,
-                                    tname,
-                                    &label,
-                                    "running",
-                                    ToolKind::claude(tname, it.get("input")),
-                                )
-                                .await?;
-                            }
-                            Some("thinking") if !streamed_thinking => {
-                                if let Some(th) = it.get("thinking").and_then(Value::as_str) {
-                                    emit_thought_delta(delta_sink, th, "thinking").await?;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
-            if kind == Some("user") {
-                if let Some(items) = response
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                {
-                    for it in items {
-                        if it.get("type").and_then(Value::as_str) == Some("tool_result") {
-                            let tid = it
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
-                            active_tool_ids.retain(|id| id != tid);
-                            let is_err =
-                                it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            emit_tool_event(
-                                delta_sink,
-                                "prompt.tool.completed",
-                                tid,
-                                "",
-                                "",
-                                if is_err { "failed" } else { "done" },
-                                None,
+                    if command_receipts::is_command_tool_name(tool_name) {
+                        active_commands.start(tool_id, tool_name);
+                        if let Some(sink) = delta_sink {
+                            let receipt = command_receipts::running_receipt(
+                                sink,
+                                tool_id,
+                                "claude-cli",
+                                command_receipts::CommandState::Running,
+                                Some(0),
+                            );
+                            command_receipts::emit_command_event(
+                                Some(sink),
+                                "prompt.tool.started",
+                                tool_id,
+                                tool_name,
+                                &format_tool_label(tool_name, None),
+                                &receipt,
                             )
                             .await?;
                         }
+                    } else {
+                        emit_tool_event(
+                            delta_sink,
+                            "prompt.tool.started",
+                            tool_id,
+                            tool_name,
+                            &format_tool_label(tool_name, None),
+                            "running",
+                            ToolKind::claude(tool_name, None),
+                        )
+                        .await?;
                     }
                 }
-            }
 
-            // 4b. Rate limit & native compaction boundary events from Claude stream-json
-            if kind == Some("rate_limit_event") {
-                let limits = context_budget::parse_claude_rate_limits(&response);
-                if !limits.is_empty() {
-                    if let Some(sink) = delta_sink {
-                        context_budget::record_native_rate_limits(&sink.task.agent_id, limits);
+                // 3. Real-time assistant text deltas
+                if let Some(delta) = claude_text_delta(&response) {
+                    if !delta.is_empty() {
+                        produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    streamed = true;
+                    subturn_text.push_str(delta);
+                    emit_prompt_delta(delta_sink, delta).await?;
+                }
+
+                let kind = response.get("type").and_then(Value::as_str);
+                if kind == Some("assistant") {
+                    if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                        media.claude(&response);
+                    }
+                    if !response["error"].is_null()
+                        || !response["message"]["error"].is_null()
+                        || response["is_error"] == true
+                        || response["message"]
+                            .get("role")
+                            .is_some_and(|role| role != "assistant")
+                    {
+                        emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                        subturn_text.clear();
+                        streamed = false;
+                        continue;
+                    }
+                    if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str)
+                    {
+                        model = Some(actual.to_owned());
+                    }
+                    // Extract complete tool_use input summaries or unstreamed thinking blocks if present
+                    if let Some(items) = response
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                    {
+                        if items.iter().any(|it| it["type"] == "image") {
+                            produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let has_tool_use = items
+                            .iter()
+                            .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
+                        if has_tool_use {
+                            emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                            subturn_text.clear();
+                            streamed = false;
+                        } else if !streamed {
+                            let start = subturn_text.len();
+                            for item in items.iter().filter(|item| item["type"] == "text") {
+                                if let Some(text) = item["text"].as_str() {
+                                    subturn_text.push_str(text);
+                                }
+                            }
+                            if subturn_text.len() > start {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            emit_prompt_delta(delta_sink, &subturn_text[start..]).await?;
+                        }
+                        for it in items {
+                            match it.get("type").and_then(Value::as_str) {
+                                Some("tool_use") => {
+                                    produced_output
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    let tid =
+                                        it.get("id").and_then(Value::as_str).unwrap_or("tool");
+                                    let tname =
+                                        it.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let summary = summarize_tool_input(it.get("input"));
+                                    let label = format_tool_label(tname, summary.as_deref());
+                                    let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
+                                        "prompt.tool.updated"
+                                    } else {
+                                        active_tool_ids.push(tid.to_owned());
+                                        activity.open_tool();
+                                        "prompt.tool.started"
+                                    };
+                                    if command_receipts::is_command_tool_name(tname) {
+                                        active_commands.start(tid, tname);
+                                        if let Some(sink) = delta_sink {
+                                            let receipt = command_receipts::running_receipt(
+                                                sink,
+                                                tid,
+                                                "claude-cli",
+                                                command_receipts::CommandState::Running,
+                                                active_commands.elapsed_ms(tid),
+                                            );
+                                            command_receipts::emit_command_event(
+                                                Some(sink),
+                                                event_kind,
+                                                tid,
+                                                tname,
+                                                &label,
+                                                &receipt,
+                                            )
+                                            .await?;
+                                        }
+                                    } else {
+                                        emit_tool_event(
+                                            delta_sink,
+                                            event_kind,
+                                            tid,
+                                            tname,
+                                            &label,
+                                            "running",
+                                            ToolKind::claude(tname, it.get("input")),
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                Some("thinking") if !streamed_thinking => {
+                                    if let Some(th) = it.get("thinking").and_then(Value::as_str) {
+                                        if !th.is_empty() {
+                                            produced_output
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        emit_thought_delta(delta_sink, th, "thinking").await?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
-            }
-            if kind == Some("system") {
-                let subtype = response.get("subtype").and_then(Value::as_str).unwrap_or("");
-                if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
+
+                // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
+                if kind == Some("user") {
+                    if let Some(items) = response
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                    {
+                        for it in items {
+                            if it.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let tid = it
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                let before = active_tool_ids.len();
+                                active_tool_ids.retain(|id| id != tid);
+                                if active_tool_ids.len() < before {
+                                    activity.close_tool();
+                                }
+                                let is_err =
+                                    it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                if let Some((elapsed_ms, tname)) = active_commands.finish(tid) {
+                                    if let Some(sink) = delta_sink {
+                                        let extracted = command_receipts::extract_payload(
+                                            it,
+                                            response.get("tool_use_result"),
+                                        );
+                                        let mut receipt = command_receipts::running_receipt(
+                                            sink,
+                                            tid,
+                                            "claude-cli",
+                                            command_receipts::CommandState::Exited,
+                                            Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
+                                        );
+                                        command_receipts::apply_outcome(
+                                            &mut receipt,
+                                            &extracted,
+                                            extracted.status_hint.as_deref(),
+                                            is_err,
+                                        );
+                                        command_receipts::attach_output(
+                                            &mut receipt,
+                                            sink,
+                                            &extracted.combined,
+                                        );
+                                        command_receipts::emit_command_event(
+                                            Some(sink),
+                                            "prompt.tool.completed",
+                                            tid,
+                                            &tname,
+                                            "",
+                                            &receipt,
+                                        )
+                                        .await?;
+                                    }
+                                } else {
+                                    emit_tool_event(
+                                        delta_sink,
+                                        "prompt.tool.completed",
+                                        tid,
+                                        "",
+                                        "",
+                                        if is_err { "failed" } else { "done" },
+                                        None,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4b. Rate limit & native compaction boundary events from Claude stream-json
+                if kind == Some("rate_limit_event") {
+                    let limits = context_budget::parse_claude_rate_limits(&response);
+                    if !limits.is_empty() {
+                        if let Some(sink) = delta_sink {
+                            context_budget::record_native_rate_limits(&sink.task.agent_id, limits);
+                        }
+                    }
+                }
+                if kind == Some("system") {
+                    let subtype = response
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if subtype == "init" {
+                        if let Some(sid) = response
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(expected_sid) = resume_session_id {
+                                if sid != expected_sid {
+                                    return Err(ServerError::InvalidRequest(format!(
+                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
+                                    )));
+                                }
+                            }
+                            native_session_id = Some(sid.to_owned());
+                        }
+                        if let Some(actual_model) = response
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            model = Some(actual_model.to_owned());
+                        }
+                        let verified_policy = match runtime_policy::verify_claude_readback(
+                            response.get("permissionMode"),
+                            response.get("model"),
+                            policy_plan.expected_claude_mode.as_deref(),
+                            policy_plan.explicit_claude_mode,
+                        ) {
+                            Ok(policy) => policy,
+                            Err((sync_state, reason)) => {
+                                process.terminate().await;
+                                if let Some(sink) = delta_sink {
+                                    let cuemesh_sid = sink.task.session_id.as_deref().unwrap_or("");
+                                    let _ = runtime_policy::record_policy_failure(
+                                        sink.store,
+                                        cuemesh_sid,
+                                        account_id,
+                                        runtime_policy::PolicyProvider::ClaudeCli,
+                                        policy_plan.revision,
+                                        Some(&sink.task.id),
+                                        sync_state,
+                                        &reason,
+                                        None,
+                                    )
+                                    .await;
+                                    if !cuemesh_sid.is_empty() {
+                                        let ev = event(
+                                            cuemesh_sid,
+                                            "prompt.policy.rejected",
+                                            json!({
+                                                "run_id": sink.task.id,
+                                                "attempt": sink.task.attempts,
+                                                "provider": "claude-cli",
+                                                "sync_state": sync_state.as_str(),
+                                                "policy_revision": policy_plan.revision,
+                                                "expected_permission_mode": &policy_plan.expected_claude_mode,
+                                                "actual_permission_mode": response.get("permissionMode").cloned().unwrap_or(Value::Null),
+                                                "reason": &reason,
+                                            }),
+                                        );
+                                        let _ =
+                                            sink.store.append_prompt_delta(sink.task, &ev).await;
+                                    }
+                                }
+                                return Err(ServerError::InvalidRequest(reason));
+                            }
+                        };
+                        if let Some(sink) = delta_sink {
+                            if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                                let has_authoritative_policy =
+                                    verified_policy.has_claude_permission_readback();
+                                let synced = if has_authoritative_policy {
+                                    runtime_policy::record_native_readback(
+                                        sink.store,
+                                        cuemesh_sid,
+                                        account_id,
+                                        runtime_policy::PolicyProvider::ClaudeCli,
+                                        effective_policy_revision,
+                                        Some(&sink.task.id),
+                                        verified_policy.clone(),
+                                        false,
+                                        persist_native_default,
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                };
+                                if let Some(rec) = synced {
+                                    effective_policy_revision = Some(rec.revision);
+                                    policy_readback_committed = has_authoritative_policy;
+                                }
+                                let mut accepted = json!({
+                                    "run_id": sink.task.id,
+                                    "attempt": sink.task.attempts,
+                                    "provider": "claude-cli",
+                                    "session_id": &native_session_id,
+                                    "model": response.get("model").cloned().unwrap_or(Value::Null),
+                                    "resumed": resume_session_id.is_some(),
+                                    "sync_state": if policy_readback_committed { "effective" } else { "unverified" },
+                                });
+                                if let Some(rev) = effective_policy_revision {
+                                    accepted["policy_revision"] = json!(rev);
+                                }
+                                if let Some(init_cwd) = response.get("cwd") {
+                                    accepted["cwd"] = init_cwd.clone();
+                                }
+                                if let Some(ref mode) = verified_policy.permission_mode {
+                                    accepted["permission_mode"] = json!(mode);
+                                } else if let Some(perm) = response.get("permissionMode") {
+                                    accepted["permission_mode"] = perm.clone();
+                                }
+                                let ev = event(cuemesh_sid, "prompt.options.accepted", accepted);
+                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                            }
+                        }
+                        verified_claude_policy = Some(verified_policy);
+                    } else if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
+                        if let Some(sink) = delta_sink {
+                            if let Some(sid) = sink.task.session_id.as_deref() {
+                                let ev = event(
+                                    sid,
+                                    "session.compacted",
+                                    json!({
+                                        "mode": "native-claude",
+                                        "subtype": subtype,
+                                        "compactedAt": now(),
+                                        "metadata": response.get("compact_metadata").or_else(|| response.get("compactMetadata")),
+                                    }),
+                                );
+                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                            }
+                        }
+                    }
+                }
+
+                if kind != Some("result") {
+                    continue;
+                }
+                if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
+                    let matched = claude_acknowledges_input(&response, id);
+                    if !matched && response["is_error"] != true {
+                        // The result does not confirm the buffered step. Withdraw
+                        // the previous reply before streaming its replacement.
+                        if let Some(media) = sink.media {
+                            media.discard();
+                        }
+                        emit_reply_promote_to_thought(Some(sink), &subturn_text).await?;
+                        subturn_text.clear();
+                        streamed = false;
+                        streamed_thinking = false;
+                        continue;
+                    }
+                    sink.store.resolve_input(sink.task, id, matched).await?;
+                }
+                if delta_sink.is_some() {
+                    let _ = process.stdin.shutdown().await;
+                }
+                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                    media.finish_claude(&response);
+                }
+                if response
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let message = response
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            response
+                                .get("errors")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("Claude CLI returned an error");
                     if let Some(sink) = delta_sink {
-                        if let Some(sid) = sink.task.session_id.as_deref() {
+                        return Err(sink.provider_failure("claude-cli", message).await);
+                    }
+                    return Err(ServerError::InvalidRequest(message.to_string()));
+                }
+                let text = response
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(subturn_text);
+                let usage = response.get("usage");
+                let tokens = |name| {
+                    usage
+                        .and_then(|usage| usage.get(name))
+                        .and_then(Value::as_i64)
+                        .filter(|count| *count >= 0)
+                };
+                let cache_read = tokens("cache_read_input_tokens");
+                let cache_created = tokens("cache_creation_input_tokens");
+                let input_tokens = tokens("input_tokens").map(|count| {
+                    count
+                        .saturating_add(cache_read.unwrap_or_default())
+                        .saturating_add(cache_created.unwrap_or_default())
+                });
+                let context_window = response
+                    .get("modelUsage")
+                    .and_then(Value::as_object)
+                    .and_then(|models| {
+                        models
+                            .values()
+                            .find_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                    });
+                let cost_micros = response
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                    .map(|cost| (cost * 1_000_000.0).round() as i64);
+                if let Some(result_sid) = response
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(expected_sid) = resume_session_id {
+                        if result_sid != expected_sid {
+                            return Err(ServerError::InvalidRequest(format!(
+                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
+                            )));
+                        }
+                    }
+                    native_session_id = Some(result_sid.to_owned());
+                }
+                if verified_claude_policy.is_none() && policy_plan.explicit_claude_mode {
+                    let expected = policy_plan
+                        .expected_claude_mode
+                        .as_deref()
+                        .unwrap_or("unknown");
+                    let reason = format!(
+                        "Claude CLI completed without system/init permissionMode readback (expected '{expected}')"
+                    );
+                    process.terminate().await;
+                    if let Some(sink) = delta_sink {
+                        let cuemesh_sid = sink.task.session_id.as_deref().unwrap_or("");
+                        let _ = runtime_policy::record_policy_failure(
+                            sink.store,
+                            cuemesh_sid,
+                            account_id,
+                            runtime_policy::PolicyProvider::ClaudeCli,
+                            policy_plan.revision,
+                            Some(&sink.task.id),
+                            runtime_policy::PolicySyncState::Drift,
+                            &reason,
+                            None,
+                        )
+                        .await;
+                        if !cuemesh_sid.is_empty() {
                             let ev = event(
-                                sid,
-                                "session.compacted",
+                                cuemesh_sid,
+                                "prompt.policy.rejected",
                                 json!({
-                                    "mode": "native-claude",
-                                    "subtype": subtype,
-                                    "compactedAt": now(),
-                                    "metadata": response.get("compact_metadata").or_else(|| response.get("compactMetadata")),
+                                    "run_id": sink.task.id,
+                                    "attempt": sink.task.attempts,
+                                    "provider": "claude-cli",
+                                    "sync_state": "drift",
+                                    "policy_revision": policy_plan.revision,
+                                    "expected_permission_mode": &policy_plan.expected_claude_mode,
+                                    "actual_permission_mode": Value::Null,
+                                    "reason": &reason,
                                 }),
                             );
                             let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
                         }
                     }
+                    return Err(ServerError::InvalidRequest(reason));
                 }
-            }
-
-            if kind != Some("result") {
-                continue;
-            }
-            if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
-                let matched = claude_acknowledges_input(&response, id);
-                if !matched && response["is_error"] != true {
-                    // The result does not confirm the buffered step. Withdraw
-                    // the previous reply before streaming its replacement.
-                    if let Some(media) = sink.media {
-                        media.discard();
+                if let (Some(sink), Some(verified_policy)) =
+                    (delta_sink, verified_claude_policy.take())
+                {
+                    if policy_readback_committed {
+                        if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                            let _ = runtime_policy::record_native_readback(
+                                sink.store,
+                                cuemesh_sid,
+                                account_id,
+                                runtime_policy::PolicyProvider::ClaudeCli,
+                                effective_policy_revision,
+                                Some(&sink.task.id),
+                                verified_policy,
+                                true,
+                                persist_native_default,
+                            )
+                            .await;
+                        }
                     }
-                    emit_reply_promote_to_thought(Some(sink), &subturn_text).await?;
-                    subturn_text.clear();
-                    streamed = false;
-                    streamed_thinking = false;
-                    continue;
                 }
-                sink.store.resolve_input(sink.task, id, matched).await?;
-            }
-            if delta_sink.is_some() {
-                let _ = process.stdin.shutdown().await;
-            }
-            if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                media.finish_claude(&response);
-            }
-            if response
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let message = response
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Claude CLI returned an error");
-                if let Some(sink) = delta_sink {
-                    return Err(sink.provider_failure("claude-cli", message).await);
-                }
-                return Err(ServerError::InvalidRequest(message.to_string()));
-            }
-            let text = response
-                .get("result")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(subturn_text);
-            let usage = response.get("usage");
-            let tokens = |name| {
-                usage
-                    .and_then(|usage| usage.get(name))
-                    .and_then(Value::as_i64)
-                    .filter(|count| *count >= 0)
-            };
-            let cache_read = tokens("cache_read_input_tokens");
-            let cache_created = tokens("cache_creation_input_tokens");
-            let input_tokens = tokens("input_tokens").map(|count| {
-                count
-                    .saturating_add(cache_read.unwrap_or_default())
-                    .saturating_add(cache_created.unwrap_or_default())
-            });
-            let context_window = response
-                .get("modelUsage")
-                .and_then(Value::as_object)
-                .and_then(|models| {
-                    models
-                        .values()
-                        .find_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                return Ok(ClaudePromptOutput {
+                    text,
+                    usage: json!({
+                        "input_tokens": input_tokens,
+                        "cached_input_tokens": cache_read,
+                        "output_tokens": tokens("output_tokens"),
+                        "context_window": context_window,
+                        "cost_micros": cost_micros,
+                        "model": model
+                    }),
+                    session_id: native_session_id,
                 });
-            let cost_micros = response
-                .get("total_cost_usd")
-                .and_then(Value::as_f64)
-                .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                .map(|cost| (cost * 1_000_000.0).round() as i64);
-            return Ok(ClaudePromptOutput {
-                text,
-                usage: json!({
-                    "input_tokens": input_tokens,
-                    "cached_input_tokens": cache_read,
-                    "output_tokens": tokens("output_tokens"),
-                    "context_window": context_window,
-                    "cost_micros": cost_micros,
-                    "model": model
-                }),
-            });
+            }
+        };
+        tokio::select! {
+            result = loop_future => Ok(result),
+            fired = turn_timeouts::turn_watchdog(activity.clone(), limits) => Err(fired),
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("Claude CLI request timed out".to_string()))?
+    };
+    match outcome {
+        Ok(result) => result,
+        Err(fired) => {
+            let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed);
+            process.terminate().await;
+            active_commands
+                .flush_timed_out(delta_sink, "claude-cli")
+                .await;
+            let _ =
+                turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "claude-cli")
+                    .await;
+            Err(fired.error("Claude CLI"))
+        }
+    }
 }
 
 fn claude_text_delta(response: &Value) -> Option<&str> {
@@ -4475,8 +5997,9 @@ fn merge_legacy_session_options(process: &mut AcpProcess, result: &Value) {
 async fn acp_send_request(
     process: &mut AcpProcess,
     request: Value,
-    timeout_ms: u64,
+    limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
+    cancel_session: Option<&str>,
 ) -> Result<Value, ServerError> {
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
     if matches!(
@@ -4494,115 +6017,400 @@ async fn acp_send_request(
         ServerError::InvalidRequest(format!("ACP request flush failed: {error}"))
     })?;
 
-    timeout(Duration::from_millis(timeout_ms), async {
-        loop {
-            let mut response_line = String::new();
-            let read = process
-                .stdout
-                .read_line(&mut response_line)
-                .await
-                .map_err(|error| {
-                    ServerError::InvalidRequest(format!("ACP response read failed: {error}"))
+    let activity = turn_timeouts::TurnActivity::new();
+    let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let mut active_commands = command_receipts::CommandTracker::default();
+    let outcome = {
+        let request_id = &request_id;
+        let produced_output = &produced_output;
+        let activity = &activity;
+        let process = &mut *process;
+        let active_commands = &mut active_commands;
+        let loop_future = async move {
+            let mut active_tool_ids = std::collections::HashSet::new();
+            loop {
+                let mut response_line = String::new();
+                let read = match process.stdout.read_line(&mut response_line).await {
+                    Ok(read) => read,
+                    Err(error) => {
+                        active_commands.flush_disconnected(delta_sink, "acp").await;
+                        return Err(ServerError::InvalidRequest(format!(
+                            "ACP response read failed: {error}"
+                        )));
+                    }
+                };
+                if read == 0 {
+                    active_commands.flush_disconnected(delta_sink, "acp").await;
+                    return Err(ServerError::InvalidRequest(
+                        "ACP process closed stdout before responding".to_string(),
+                    ));
+                }
+                let trimmed = response_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let response = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+                    ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
                 })?;
-            if read == 0 {
-                return Err(ServerError::InvalidRequest(
-                    "ACP process closed stdout before responding".to_string(),
-                ));
-            }
-            let trimmed = response_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = serde_json::from_str::<Value>(trimmed).map_err(|error| {
-                ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
-            })?;
-            if response.get("method").is_some() {
-                let for_session = request["params"]["sessionId"].is_string()
-                    && request["params"]["sessionId"] == response["params"]["sessionId"];
-                if for_session && response["method"] == "session/update" {
-                    let update = &response["params"]["update"];
-                    if update["sessionUpdate"] == "config_option_update" {
-                        if let Some(options) = update["configOptions"].as_array() {
-                            process.config_options.clone_from(options);
-                            if request["method"] == "session/set_config_option" {
-                                process.option_notification = Some(options.clone());
+                if response.get("method").is_some() {
+                    let for_session = request["params"]["sessionId"].is_string()
+                        && request["params"]["sessionId"] == response["params"]["sessionId"];
+                    if for_session {
+                        activity.notify();
+                    }
+                    if for_session && response["method"] == "session/update" {
+                        let update = &response["params"]["update"];
+                        if update["sessionUpdate"] == "config_option_update" {
+                            if let Some(options) = update["configOptions"].as_array() {
+                                process.config_options.clone_from(options);
+                                if request["method"] == "session/set_config_option" {
+                                    process.option_notification = Some(options.clone());
+                                }
                             }
-                        }
-                    } else if update["sessionUpdate"] == "current_mode_update" {
-                        if let Some(mode_id) = update["currentModeId"]
-                            .as_str()
-                            .or_else(|| update["modeId"].as_str())
-                        {
-                            if let Some(mode_opt) = process
-                                .config_options
-                                .iter_mut()
-                                .find(|o| o["id"] == "mode" || o["category"] == "mode")
+                        } else if update["sessionUpdate"] == "current_mode_update" {
+                            if let Some(mode_id) = update["currentModeId"]
+                                .as_str()
+                                .or_else(|| update["modeId"].as_str())
                             {
-                                mode_opt["currentValue"] = Value::String(mode_id.to_string());
+                                if let Some(mode_opt) = process
+                                    .config_options
+                                    .iter_mut()
+                                    .find(|o| o["id"] == "mode" || o["category"] == "mode")
+                                {
+                                    mode_opt["currentValue"] = Value::String(mode_id.to_string());
+                                }
+                                if request["method"] == "session/set_mode" {
+                                    process.option_notification =
+                                        Some(process.config_options.clone());
+                                }
                             }
-                            if request["method"] == "session/set_mode" {
-                                process.option_notification = Some(process.config_options.clone());
+                        } else if update["sessionUpdate"] == "usage_update" {
+                            if let Some(sink) = delta_sink {
+                                if let Some(sid) = sink.task.session_id.as_deref() {
+                                    let ev = event(
+                                        sid,
+                                        "session.usage.raw",
+                                        json!({
+                                            "run_id": sink.task.id,
+                                            "contextUsed": update["used"].as_u64(),
+                                            "contextWindow": update["size"].as_u64(),
+                                            "inputTokens": update["inputTokens"].as_u64(),
+                                            "cachedInputTokens": update["cachedInputTokens"].as_u64(),
+                                            "outputTokens": update["outputTokens"].as_u64(),
+                                            "reasoningTokens": update["reasoningTokens"].as_u64(),
+                                        }),
+                                    );
+                                    let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                                }
                             }
                         }
-                    } else if update["sessionUpdate"] == "usage_update" {
-                        if let Some(sink) = delta_sink {
-                            if let Some(sid) = sink.task.session_id.as_deref() {
-                                let ev = event(
-                                    sid,
-                                    "session.usage.raw",
-                                    json!({
-                                        "run_id": sink.task.id,
-                                        "contextUsed": update["used"].as_u64(),
-                                        "contextWindow": update["size"].as_u64(),
-                                        "inputTokens": update["inputTokens"].as_u64(),
-                                        "cachedInputTokens": update["cachedInputTokens"].as_u64(),
-                                        "outputTokens": update["outputTokens"].as_u64(),
-                                        "reasoningTokens": update["reasoningTokens"].as_u64(),
-                                    }),
-                                );
-                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        if request["method"] == "session/prompt" && response.get("id").is_none() {
+                            if acp_update_open_tools(update, &mut active_tool_ids, activity) {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                                acp_emit_command_receipt(update, delta_sink, active_commands)
+                                    .await?;
                             }
+                            if matches!(
+                                update["sessionUpdate"].as_str(),
+                                Some("agent_thought_chunk" | "agent_thought" | "thought")
+                            ) {
+                                let mut thought = String::new();
+                                collect_acp_text(update, &mut thought);
+                                if !thought.is_empty() {
+                                    produced_output
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            if matches!(
+                                update["sessionUpdate"].as_str(),
+                                Some("agent_message" | "agent_message_chunk")
+                            ) && update["content"]["type"] == "image"
+                            {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                                media.acp(update);
+                            }
+                            if update["sessionUpdate"] == "agent_message" {
+                                emit_reply_promote_to_thought(delta_sink, &process.output).await?;
+                                process.output.clear();
+                            }
+                            let delta = extract_acp_text(&response);
+                            if !delta.is_empty() {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            process.output.push_str(&delta);
+                            emit_prompt_delta(delta_sink, &delta).await?;
                         }
                     }
-                    if request["method"] == "session/prompt" && response.get("id").is_none() {
-                        if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                            media.acp(update);
-                        }
-                        if update["sessionUpdate"] == "agent_message" {
-                            emit_reply_promote_to_thought(delta_sink, &process.output).await?;
-                            process.output.clear();
-                        }
-                        let delta = extract_acp_text(&response);
-                        process.output.push_str(&delta);
-                        emit_prompt_delta(delta_sink, &delta).await?;
+                    if response.get("id").is_some() {
+                        acp_reply_to_agent(
+                            process,
+                            &response,
+                            for_session && request["method"] == "session/prompt",
+                            delta_sink,
+                            activity,
+                        )
+                        .await?;
                     }
+                    continue;
                 }
-                if response.get("id").is_some() {
-                    acp_reply_to_agent(
-                        process,
-                        &response,
-                        for_session && request["method"] == "session/prompt",
-                        delta_sink,
-                    )
-                    .await?;
+                if response.get("id") == Some(request_id) {
+                    activity.notify();
+                    if let Some(options) = response["result"]["configOptions"].as_array() {
+                        process.config_options.clone_from(options);
+                        process.legacy_model_option = false;
+                        process.legacy_mode_option = false;
+                    }
+                    if request["method"] == "session/new" && response.get("error").is_none() {
+                        merge_legacy_session_options(process, &response["result"]);
+                    }
+                    return Ok(response);
                 }
-                continue;
             }
-            if response.get("id") == Some(&request_id) {
-                if let Some(options) = response["result"]["configOptions"].as_array() {
-                    process.config_options.clone_from(options);
-                    process.legacy_model_option = false;
-                    process.legacy_mode_option = false;
-                }
-                if request["method"] == "session/new" && response.get("error").is_none() {
-                    merge_legacy_session_options(process, &response["result"]);
-                }
-                return Ok(response);
-            }
+        };
+        tokio::select! {
+            result = loop_future => Ok(result),
+            fired = turn_timeouts::turn_watchdog(activity.clone(), limits) => Err(fired),
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("ACP request timed out".to_string()))?
+    };
+    match outcome {
+        Ok(result) => result,
+        Err(fired) => {
+            let any_output = cancel_session.map(|_| {
+                produced_output.load(std::sync::atomic::Ordering::Relaxed)
+                    || !process.output.trim().is_empty()
+            });
+            if let Some(upstream) = cancel_session {
+                // First ask the runtime to cancel its turn via an ACP notification
+                // within a bounded 200ms grace window, then terminate only this
+                // run's process tree before persisting timeout telemetry.
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": upstream},
+                });
+                if let Ok(mut line) = serde_json::to_vec(&cancel) {
+                    line.push(b'\n');
+                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                        if process.stdin.write_all(&line).await.is_err() {
+                            return;
+                        }
+                        if process.stdin.flush().await.is_err() {
+                            return;
+                        }
+                        let mut reply = String::new();
+                        loop {
+                            reply.clear();
+                            match process.stdout.read_line(&mut reply).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if serde_json::from_str::<Value>(reply.trim())
+                                        .ok()
+                                        .is_some_and(|v| {
+                                            v.get("id") == Some(&request_id)
+                                                && v.get("method").is_none()
+                                        })
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
+            process.terminate().await;
+            active_commands.flush_timed_out(delta_sink, "acp").await;
+            if let Some(any_output) = any_output {
+                let _ =
+                    turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
+            }
+            Err(fired.error("ACP"))
+        }
+    }
+}
+
+fn acp_update_open_tools(
+    update: &Value,
+    active_tool_ids: &mut std::collections::HashSet<String>,
+    activity: &turn_timeouts::TurnActivity,
+) -> bool {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str);
+    if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+        return false;
+    }
+    let tool_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("acp_tool");
+    let status = update.get("status").and_then(Value::as_str);
+    let is_terminal = matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "canceled" | "error" | "done" | "rejected")
+    );
+    if is_terminal {
+        if active_tool_ids.remove(tool_id) {
+            activity.close_tool();
+        }
+    } else if kind == Some("tool_call")
+        || matches!(
+            status,
+            Some("pending" | "in_progress" | "running" | "started")
+        )
+    {
+        if active_tool_ids.insert(tool_id.to_owned()) {
+            activity.open_tool();
+        }
+    }
+    true
+}
+
+fn acp_is_command_update(update: &Value, tracker: &command_receipts::CommandTracker) -> bool {
+    let tool_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    if tool_id.is_some_and(|id| tracker.is_tracked(id)) {
+        return true;
+    }
+    if update.get("kind").and_then(Value::as_str) == Some("execute") {
+        return true;
+    }
+    if update.get("terminalId").is_some() || update.get("terminal_id").is_some() {
+        return true;
+    }
+    if update
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("terminal"))
+        })
+    {
+        return true;
+    }
+    update
+        .get("rawOutput")
+        .and_then(command_receipts::extract_exit_code)
+        .is_some()
+}
+
+async fn acp_emit_command_receipt(
+    update: &Value,
+    delta_sink: Option<DeltaSink<'_>>,
+    tracker: &mut command_receipts::CommandTracker,
+) -> Result<(), ServerError> {
+    let Some(sink) = delta_sink else {
+        return Ok(());
+    };
+    if !acp_is_command_update(update, tracker) {
+        return Ok(());
+    }
+    let kind = update.get("sessionUpdate").and_then(Value::as_str);
+    let tool_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("acp_tool");
+    let title = update
+        .get("title")
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("execute");
+    let status = update.get("status").and_then(Value::as_str);
+    let is_terminal = matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "canceled" | "error" | "done" | "rejected")
+    );
+    if is_terminal {
+        let (elapsed_ms, last_output) = match tracker.finish_with_output(tool_id) {
+            Some((ms, _, output)) => (Some(ms), output),
+            None => (None, None),
+        };
+        let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
+        let is_err = matches!(status, Some("failed" | "error"));
+        let mut receipt = command_receipts::running_receipt(
+            sink,
+            tool_id,
+            "acp",
+            command_receipts::CommandState::Exited,
+            extracted.duration_ms.or(elapsed_ms),
+        );
+        command_receipts::apply_outcome(
+            &mut receipt,
+            &extracted,
+            extracted.status_hint.as_deref().or(status),
+            is_err,
+        );
+        let output = if extracted.combined.is_empty() {
+            last_output.as_deref().unwrap_or("")
+        } else {
+            extracted.combined.as_str()
+        };
+        command_receipts::attach_output(&mut receipt, sink, output);
+        let event_type = if receipt.is_failed_event() {
+            "prompt.tool.failed"
+        } else {
+            "prompt.tool.completed"
+        };
+        command_receipts::emit_command_event(
+            Some(sink),
+            event_type,
+            tool_id,
+            "execute",
+            title,
+            &receipt,
+        )
+        .await?;
+    } else {
+        let was_tracked = tracker.is_tracked(tool_id);
+        tracker.start(tool_id, "execute");
+        let state = if status == Some("pending") {
+            command_receipts::CommandState::Queued
+        } else {
+            command_receipts::CommandState::Running
+        };
+        let mut receipt = command_receipts::running_receipt(
+            sink,
+            tool_id,
+            "acp",
+            state,
+            tracker.elapsed_ms(tool_id),
+        );
+        let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
+        if !extracted.combined.is_empty() {
+            tracker.record_output(
+                tool_id,
+                &tool_output_preview::sanitize_tool_text(&extracted.combined),
+            );
+        }
+        command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
+        let event_type = if kind == Some("tool_call") && !was_tracked {
+            "prompt.tool.started"
+        } else {
+            "prompt.tool.updated"
+        };
+        command_receipts::emit_command_event(
+            Some(sink),
+            event_type,
+            tool_id,
+            "execute",
+            title,
+            &receipt,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn add_acp_output(mut response: Value, output: String) -> Value {
@@ -4675,6 +6483,7 @@ async fn acp_reply_to_agent(
     request: &Value,
     matching_prompt: bool,
     delta_sink: Option<DeltaSink<'_>>,
+    activity: &turn_timeouts::TurnActivity,
 ) -> Result<(), ServerError> {
     let method = request
         .get("method")
@@ -4683,7 +6492,8 @@ async fn acp_reply_to_agent(
     let response = if method == "session/request_permission" {
         let explicit = if matching_prompt {
             if let Some(sink) = delta_sink {
-                run_approvals::request_acp_permission(sink, &request["params"]).await?
+                run_approvals::request_acp_permission(sink, &request["params"], Some(activity))
+                    .await?
             } else {
                 None
             }
@@ -5278,31 +7088,28 @@ struct OutboundChannelMessage {
 }
 
 async fn send_channel_message(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(request): Json<OutboundChannelMessage>,
 ) -> Result<Json<Value>, ServerError> {
     let channel = find_channel(&state, &id)?;
     if channel_uses_wecom_websocket(channel) {
-        let sender = state
-            .wecom_senders
-            .lock()
-            .await
-            .get(&id)
-            .cloned()
+        let session_id = request.session_id.as_deref().ok_or_else(|| {
+            ServerError::InvalidRequest("WeCom replies require session_id".into())
+        })?;
+        let connections = state.wecom_connections.lock().await;
+        let connection = connections
+            .get(&wecom_connection_key(&state.account_id, &id))
             .ok_or_else(|| ServerError::InvalidRequest(format!("channel {id} is not connected")))?;
-        let context = state
-            .wecom_reply_contexts
-            .lock()
-            .await
-            .get(&id)
-            .cloned()
+        let context = connection
+            .reply
+            .as_ref()
+            .filter(|context| context.session_id == session_id)
             .ok_or_else(|| {
-                ServerError::InvalidRequest(format!(
-                    "channel {id} has no active inbound conversation"
-                ))
+                ServerError::Conflict("No active WeCom reply for this session".into())
             })?;
-        sender
+        connection
+            .sender
             .send(wecom_response_frame(
                 &context.request_id,
                 &context.stream_id,
@@ -5440,11 +7247,13 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
         }
         retry_delay = Duration::from_secs(1);
         let (sender, mut outbound) = mpsc::unbounded_channel::<Value>();
-        state
-            .wecom_senders
-            .lock()
-            .await
-            .insert(channel.id.clone(), sender.clone());
+        state.wecom_connections.lock().await.insert(
+            wecom_connection_key(&state.account_id, &channel.id),
+            WecomConnection {
+                sender: sender.clone(),
+                reply: None,
+            },
+        );
         let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
         heartbeat.tick().await;
 
@@ -5478,8 +7287,11 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                 }
             }
         }
-        state.wecom_senders.lock().await.remove(&channel.id);
-        state.wecom_reply_contexts.lock().await.remove(&channel.id);
+        state
+            .wecom_connections
+            .lock()
+            .await
+            .remove(&wecom_connection_key(&state.account_id, &channel.id));
         tokio::time::sleep(retry_delay).await;
     }
 }
@@ -5557,13 +7369,19 @@ async fn handle_wecom_frame(
         let _ = append_user_message(state, &session, &text).await;
     }
     let stream_id = Uuid::new_v4().simple().to_string();
-    state.wecom_reply_contexts.lock().await.insert(
-        channel.id.clone(),
-        WecomReplyContext {
+    if let Some(connection) = state
+        .wecom_connections
+        .lock()
+        .await
+        .get_mut(&wecom_connection_key(&state.account_id, &channel.id))
+        .filter(|connection| connection.sender.same_channel(sender))
+    {
+        connection.reply = Some(WecomReplyContext {
+            session_id: session.id.clone(),
             request_id: request_id.to_string(),
             stream_id: stream_id.clone(),
-        },
-    );
+        });
+    }
     let acknowledgement = channel
         .route
         .get("ack_text")
@@ -5674,7 +7492,7 @@ struct BridgeEvent {
 }
 
 async fn ingest_bridge_event(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(event): Json<BridgeEvent>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
@@ -5706,7 +7524,7 @@ async fn ingest_bridge_event(
 }
 
 async fn ingest_wecom(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ServerError> {
@@ -6139,8 +7957,8 @@ async fn append_user_message(
         .await?)
 }
 
-async fn list_channels(State(state): State<AppState>) -> Json<Value> {
-    let connected_wecom = state.wecom_senders.lock().await;
+async fn list_channels(accounts::ScopedState(state): accounts::ScopedState) -> Json<Value> {
+    let connected_wecom = state.wecom_connections.lock().await;
     let channels = state
         .directory
         .team()
@@ -6172,7 +7990,10 @@ async fn list_channels(State(state): State<AppState>) -> Json<Value> {
                 "status": {
                     "configured": configured,
                     "transport": if websocket { "websocket" } else { "http" },
-                    "connected": websocket && connected_wecom.contains_key(&channel.id)
+                    "connected": websocket
+                        && connected_wecom
+                            .get(&wecom_connection_key(&state.account_id, &channel.id))
+                            .is_some()
                 }
             })
         })
@@ -6275,11 +8096,21 @@ fn estimate_tokens(text: &str) -> i64 {
 }
 
 async fn ensure_session(state: &AppState, id: &str) -> Result<SessionRecord, ServerError> {
-    state
+    let session = state
         .store
         .get_session(id)
         .await?
-        .ok_or_else(|| ServerError::NotFound(id.to_string()))
+        .ok_or_else(|| ServerError::NotFound(id.to_string()))?;
+    let (_, meta_map) = load_session_threads_meta(state).await?;
+    if meta_map
+        .get(id)
+        .and_then(|meta| meta.get("deleted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(ServerError::NotFound(id.to_string()));
+    }
+    Ok(session)
 }
 
 fn redact_secrets(value: &str) -> String {
@@ -6320,6 +8151,9 @@ pub fn validate_bind(mode: &str, bind: &str, token: Option<&str>) -> Result<Sock
 }
 
 #[cfg(test)]
+mod node_contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
@@ -6327,9 +8161,150 @@ mod tests {
     use cuemesh_core::Directory;
     use cuemesh_manifest::ManifestSet;
     use cuemesh_persist::SqliteStore;
+    use std::collections::BTreeMap;
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn embedded_startup_migrates_before_sync_and_rejects_a_newer_schema() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
+        )
+        .unwrap();
+        let path = dir.path().join("embedded.db");
+        let store = Arc::new(SqliteStore::open(&path).unwrap());
+        let state = || {
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            AppState::new(directory, store.clone(), "local", "127.0.0.1:0", None)
+                .unwrap()
+                .with_manifest_directory(dir.path().to_owned())
+        };
+        let listener = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        // Shutdown already requested: don't dispatch any migration.
+        serve_until(listener().await.unwrap(), state(), async {})
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let version = || {
+            raw.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap()
+        };
+        assert_eq!(version(), 0);
+
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_until(
+            listener().await.unwrap(),
+            state(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while version() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert!(store.list_tasks().await.unwrap().is_empty());
+
+        let supported = version();
+        raw.execute_batch("PRAGMA user_version=2147483647").unwrap();
+        let error = serve_until_ready(
+            async { panic!("bound before migration") },
+            state(),
+            std::future::pending(),
+            |_, _| -> std::io::Result<()> { panic!("published an unready service") },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("newer CueMesh"));
+
+        // Successful migration is insufficient if sync cannot start.
+        raw.pragma_update(None, "user_version", supported).unwrap();
+        raw.execute_batch("DELETE FROM sync_identity").unwrap();
+        let error = serve_until_ready(
+            listener(),
+            state(),
+            std::future::pending(),
+            |_, _| -> std::io::Result<()> { panic!("published an unready service") },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot configure sync"));
+    }
+
+    #[tokio::test]
+    async fn wecom_manifest_connector_stays_default_owned_with_existing_account() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+channels:
+  - id: wecom
+    type: wecom
+    route:
+      transport: websocket
+      bot_id_env: CUEMESH_TEST_WECOM_BOT_ID
+      secret_env: CUEMESH_TEST_WECOM_SECRET
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap();
+        state.accounts.set_base_dir(dir.path().join("accounts"));
+        state
+            .accounts
+            .create_account("guest", None, BTreeMap::new(), false)
+            .unwrap();
+
+        let handles = start_wecom_connectors(&state);
+        assert_eq!(
+            handles.len(),
+            1,
+            "only the default-owned connector may start"
+        );
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        state.wecom_connections.lock().await.insert(
+            wecom_connection_key(accounts::DEFAULT_ACCOUNT_ID, "wecom"),
+            WecomConnection {
+                sender,
+                reply: None,
+            },
+        );
+        let guest_state = state.for_account_id("guest").await.unwrap();
+        let guest_channels = list_channels(accounts::ScopedState(guest_state.clone()))
+            .await
+            .0;
+        assert_eq!(guest_channels["channels"][0]["status"]["connected"], false);
+        let error = send_channel_message(
+            accounts::ScopedState(guest_state),
+            Path("wecom".to_string()),
+            Json(OutboundChannelMessage {
+                text: "cross-account reply".to_string(),
+                session_id: Some("session".to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ServerError::InvalidRequest(message) if message.contains("not connected"))
+        );
+    }
 
     /// Agents with a local command or endpoint must report availability on the
     /// agents list, consistent with the runtimes list, without repurposing
@@ -6365,9 +8340,7 @@ agents:
         let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
         let store = Arc::new(SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
-        let app = router(
-            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
-        );
+        let app = router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
 
         async fn get_json(app: &axum::Router, uri: &str) -> Value {
             let response = app
@@ -6425,8 +8398,14 @@ agents:
             .iter()
             .find(|r| r["agent_id"] == "endpoint-agent")
             .unwrap();
-        assert_eq!(runtime_missing["entrypoints"]["acp"]["available"], missing["available"]);
-        assert_eq!(runtime_endpoint["entrypoints"]["mcp"]["available"], endpoint["available"]);
+        assert_eq!(
+            runtime_missing["entrypoints"]["acp"]["available"],
+            missing["available"]
+        );
+        assert_eq!(
+            runtime_endpoint["entrypoints"]["mcp"]["available"],
+            endpoint["available"]
+        );
     }
 
     /// A relative command is spawned with `entrypoint.cwd`, so availability
@@ -6462,9 +8441,7 @@ agents:
         let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
         let store = Arc::new(SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
-        let app = router(
-            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
-        );
+        let app = router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
         let response = app
             .oneshot(
                 Request::builder()
@@ -7475,7 +9452,10 @@ agents:
         assert_eq!(process.config_options[0]["currentValue"], "native-model");
         assert_eq!(process.config_options[1]["id"], "mode");
         assert_eq!(process.config_options[1]["currentValue"], "code");
-        assert_eq!(process.config_options[1]["options"][0]["description"], "Edit code");
+        assert_eq!(
+            process.config_options[1]["options"][0]["description"],
+            "Edit code"
+        );
         process.terminate().await;
     }
 }

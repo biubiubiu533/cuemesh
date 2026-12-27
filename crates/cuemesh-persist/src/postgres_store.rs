@@ -23,6 +23,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("steer.sql"),
     include_str!("handoff_returns.sql"),
     include_str!("handoff_sender.sql"),
+    include_str!("issues.sql"),
+    include_str!("postgres/009_task_waiting_reason.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -206,14 +208,22 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS cuemesh_schema_migrations (version BIGINT PRIMARY KEY)",
     )?;
-    let present: i64 = transaction.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM cuemesh_schema_migrations",
+    let (first, present, count): (i64, i64, i64) = transaction.query_row(
+        "SELECT COALESCE(MIN(version), 1), COALESCE(MAX(version), 0), COUNT(*)
+         FROM cuemesh_schema_migrations",
         params![],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if present > MIGRATIONS.len() as i64 {
         return Err(PersistError::Conflict(
             "PostgreSQL schema requires a newer CueMesh version",
+        ));
+    }
+    // The primary key makes 1..=present the only valid nonempty prefix.
+    // Replaying an unknown subset of ALTERs could corrupt an edited history.
+    if first != 1 || count != present {
+        return Err(PersistError::Conflict(
+            "PostgreSQL migration history is not contiguous",
         ));
     }
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(present as usize) {
@@ -229,6 +239,7 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
             [(index + 1) as i64],
         )?;
     }
+    issues::migrate_in(&transaction)?;
     transaction.commit()?;
     Ok(())
 }
@@ -284,6 +295,33 @@ impl Store for PostgresStore {
         Some(self.events.clone())
     }
 
+    async fn issue_snapshot(
+        &self,
+        selection: issues::IssueSelection,
+    ) -> Result<issues::IssueSnapshot, PersistError> {
+        dispatch!(self, Store::issue_snapshot, selection)
+    }
+    async fn commit_issues(
+        &self,
+        revision: i64,
+        next_seq: u64,
+        changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
+    ) -> Result<(), PersistError> {
+        dispatch!(self, Store::commit_issues, revision, next_seq, changes)
+    }
+    async fn issue_page(
+        &self,
+        filter: issues::IssueFilter,
+    ) -> Result<issues::IssuePage, PersistError> {
+        dispatch!(self, Store::issue_page, filter)
+    }
+    async fn issue_detail(&self, id: &str) -> Result<issues::IssueDetail, PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, Store::issue_detail, &id)
+    }
+    async fn issue_counts(&self) -> Result<issues::IssueCounts, PersistError> {
+        dispatch!(self, Store::issue_counts)
+    }
     async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError> {
         dispatch!(self, Store::subscriptions)
     }
@@ -628,6 +666,60 @@ impl Store for PostgresStore {
         dispatch!(self, Store::upsert_task, &task)
     }
 
+    async fn patch_task_context(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), PersistError> {
+        let id = id.to_owned();
+        let key = key.to_owned();
+        let value = value.clone();
+        dispatch!(self, Store::patch_task_context, &id, &key, &value)
+    }
+
+    async fn defer_queued_task(
+        &self,
+        id: &str,
+        at: &str,
+        until: &str,
+        context_key: &str,
+        hold: &Value,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let at = at.to_owned();
+        let until = until.to_owned();
+        let context_key = context_key.to_owned();
+        let hold = hold.clone();
+        dispatch!(
+            self,
+            Store::defer_queued_task,
+            &id,
+            &at,
+            &until,
+            &context_key,
+            &hold
+        )
+    }
+
+    async fn release_queued_task_hold(
+        &self,
+        id: &str,
+        at: &str,
+        context_key: &str,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let at = at.to_owned();
+        let context_key = context_key.to_owned();
+        dispatch!(
+            self,
+            Store::release_queued_task_hold,
+            &id,
+            &at,
+            &context_key
+        )
+    }
+
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError> {
         let request = request.clone();
         dispatch!(self, Store::check_handoff, &request)
@@ -712,6 +804,40 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn channel_event_exists(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<bool, PersistError> {
+        let channel_id = channel_id.to_owned();
+        let event_id = event_id.to_owned();
+        dispatch!(self, Store::channel_event_exists, &channel_id, &event_id)
+    }
+
+    async fn enqueue_channel_task(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        task: &TaskRecord,
+        idempotency: (&str, &str),
+        binding: &provenance::SessionProvenance,
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        let channel_id = channel_id.to_owned();
+        let event_id = event_id.to_owned();
+        let task = task.to_owned();
+        let binding = binding.clone();
+        let (key, fingerprint) = (idempotency.0.to_owned(), idempotency.1.to_owned());
+        dispatch!(
+            self,
+            Store::enqueue_channel_task,
+            &channel_id,
+            &event_id,
+            &task,
+            (key.as_str(), fingerprint.as_str()),
+            &binding
+        )
+    }
+
     async fn admit_task(
         &self,
         task: &TaskRecord,
@@ -730,6 +856,31 @@ impl Store for PostgresStore {
                 .as_ref()
                 .map(|(field0, field1)| (field0.as_str(), field1.as_str())),
             &admission
+        )
+    }
+
+    async fn replay_task(
+        &self,
+        task: &TaskRecord,
+        key: &str,
+        fingerprint: &str,
+        admission: &Admission,
+        harness_id: Option<String>,
+        default_model: Option<String>,
+    ) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
+        let task = task.to_owned();
+        let key = key.to_owned();
+        let fingerprint = fingerprint.to_owned();
+        let admission = admission.to_owned();
+        dispatch!(
+            self,
+            Store::replay_task,
+            &task,
+            key.as_str(),
+            fingerprint.as_str(),
+            &admission,
+            harness_id,
+            default_model
         )
     }
 
@@ -851,6 +1002,11 @@ impl Store for PostgresStore {
         dispatch!(self, Store::get_task, &id)
     }
 
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
+        let id = id.to_owned();
+        futures_executor::block_on(async { dispatch!(self, Store::get_task, &id) })
+    }
+
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
         let usage = usage.to_owned();
         dispatch!(self, Store::append_usage, &usage)
@@ -882,6 +1038,56 @@ impl Store for PostgresStore {
             &lease_until,
             &lease_owner
         )
+    }
+
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_runtimes: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        let now = now.to_owned();
+        let lease_until = lease_until.to_owned();
+        let lease_owner = lease_owner.to_owned();
+        let exclude_runtimes = exclude_runtimes.to_vec();
+        dispatch!(
+            self,
+            Store::claim_next_task_excluding,
+            &now,
+            &lease_until,
+            &lease_owner,
+            &exclude_runtimes
+        )
+    }
+
+    async fn sync_waiting_for_runtime_capacity(
+        &self,
+        now: &str,
+        saturated_runtimes: &[String],
+    ) -> Result<Vec<String>, PersistError> {
+        let now = now.to_owned();
+        let saturated_runtimes = saturated_runtimes.to_vec();
+        dispatch!(
+            self,
+            Store::sync_waiting_for_runtime_capacity,
+            &now,
+            &saturated_runtimes
+        )
+    }
+
+    async fn waiting_for_runtime_capacity_ids(&self) -> Result<Vec<String>, PersistError> {
+        dispatch!(self, Store::waiting_for_runtime_capacity_ids)
+    }
+
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let reason = reason.map(str::to_owned);
+        dispatch!(self, Store::set_task_waiting_reason, &id, reason.as_deref())
     }
 
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError> {
@@ -947,6 +1153,30 @@ impl Store for PostgresStore {
             &task,
             output.as_ref(),
             usage.as_ref()
+        )
+    }
+
+    async fn requeue_claimed_task(
+        &self,
+        task: &TaskRecord,
+        agent_id: &str,
+        context: &Value,
+        options_json: Option<&str>,
+        at: &str,
+    ) -> Result<bool, PersistError> {
+        let task = task.to_owned();
+        let context = context.clone();
+        let agent_id = agent_id.to_owned();
+        let options_json = options_json.map(str::to_owned);
+        let at = at.to_owned();
+        dispatch!(
+            self,
+            Store::requeue_claimed_task,
+            &task,
+            &agent_id,
+            &context,
+            options_json.as_deref(),
+            &at
         )
     }
 
@@ -1039,7 +1269,10 @@ impl Store for PostgresStore {
         dispatch!(self, Store::list_approvals)
     }
 
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError> {
         let approval = approval.to_owned();
         dispatch!(self, Store::decide_pending_approval, &approval)
     }

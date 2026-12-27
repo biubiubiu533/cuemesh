@@ -44,6 +44,8 @@ pub struct AgentView {
     /// independent of runtime availability: an MCP-only agent may be available
     /// yet still not be promptable.
     pub can_chat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runs: Option<usize>,
     pub capabilities: Capabilities,
     pub manifests: Vec<ManifestView>,
 }
@@ -204,6 +206,7 @@ impl Directory {
             available_pending: None,
             can_chat: agent.agent_type == AgentType::ModelApi
                 || agent.entrypoints.contains_key("acp"),
+            max_concurrent_runs: agent.max_concurrent_runs,
             capabilities: agent.capabilities.clone(),
             manifests: self
                 .set
@@ -429,6 +432,8 @@ pub enum AdapterError {
     Unsupported(String),
     #[error("adapter authorization required: {0}")]
     AuthorizationRequired(String),
+    #[error("adapter target changed: {0}")]
+    TargetChanged(String),
     #[error("adapter is not implemented: {0}")]
     NotImplemented(String),
     #[error("adapter request failed: {0}")]
@@ -538,6 +543,9 @@ pub struct TaskRecord {
     /// Monotonic identity of a claim within the store.
     #[serde(skip)]
     pub lease_generation: i64,
+    /// Machine-readable reason a queued run cannot be dispatched yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -548,6 +556,9 @@ pub struct TaskRecord {
 /// This persisted value is also the durable fence against further work in that session.
 pub const RECONCILIATION_REQUIRED_ERROR: &str =
     "needs_reconciliation: external prompt outcome unconfirmed; inspect before continuing";
+
+/// Waiting reason for a queued run whose runtime or agent concurrency cap is full.
+pub const WAITING_FOR_RUNTIME_CAPACITY: &str = "waiting_for_runtime_capacity";
 
 impl TaskRecord {
     pub fn needs_reconciliation(&self) -> bool {

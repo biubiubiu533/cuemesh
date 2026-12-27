@@ -25,6 +25,10 @@ CueMesh keeps runtime protocols behind server adapters. The first extraction
 is deliberately limited to managed session options; it is not a dynamic
 plugin loader or a new worker protocol.
 
+For batch dictation and speech synthesis, an embedding host can register
+[optional audio providers](audio-providers.md). These requests have their
+own deadlines and do not start a session or a Live Call.
+
 ## Current contract
 
 `GET/PUT /api/v1/sessions/{id}/acp-options` keeps the same wire format.
@@ -34,6 +38,7 @@ An internal registry selects an adapter from the manifest entrypoint.
 
 | Adapter | Model and option contract |
 | --- | --- |
+| Native Pi RPC (`pi --mode rpc`) | Use the agent run-options API (`model` and `effort`); it does not expose managed ACP session options (`GET/PUT /api/v1/sessions/{id}/acp-options`). Own the CueMesh session directory and resume the stored pi session across restarts, correlate JSONL commands and responses by string `id`, complete turns on `agent_settled`, apply `set_model` / `set_thinking_level` and confirm the effective values from `get_state`, surface `extension_ui_request` as pending approvals, and treat stderr as diagnostics only. |
 | Native Codex app-server | Reuse the process-scoped validated model catalog; validate and persist a session selection. Confirm the actual selection when the next turn starts. |
 | Managed stdio ACP across mainstream CLIs: WorkBuddy Code (`codebuddy --acp`), Grok Bot (`grok-bot --acp` or `grok agent stdio`), DeepSeek Harness (`dsh --profile acp`), Cursor (`cursor-agent acp` / `agent acp`), OpenCode (`opencode acp`), Gemini CLI (`gemini --acp`), GitHub Copilot (`copilot --acp --stdio`), Qwen Code (`qwen --acp`), Kimi CLI (`kimi acp`), Goose (`goose acp`), Kiro CLI (`kiro-cli acp`), Hermes Agent (`hermes acp`), OpenClaw (`openclaw acp`), Cline (`cline --acp`), Qoder (`qoder --acp`), Auggie (`auggie --acp`), Mistral Vibe (`vibe-acp`), Pi ACP (`pi-acp`), and the optional Codex / Claude ACP adapters | Read advertised session options, wait for `session/set_config_option` acknowledgement, and persist the confirmed values for replay. |
 | OpenMausBot Bot API | The ACP facade accepts text sessions. The bot owns its model, tools and approvals. |
@@ -70,7 +75,7 @@ capability pluggable. Extract these independently with fixtures proving host
 ownership, readiness distinct from a cached catalog, per-model options and
 execution. Preserve first-run priority (Claude Code, Codex, WorkBuddy Code, Grok Bot, Cursor,
 OpenCode, followed by Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Goose,
-Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, Pi ACP, DeepSeek Harness and OpenMausBot), explicit choices and existing sessions. Local discovery bounds
+Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, Pi (native RPC), Pi ACP, DeepSeek Harness and OpenMausBot), explicit choices and existing sessions. Local discovery bounds
 concurrent probes to 4, caches snapshots for 300s with fast `PATH` diffing
 for newly installed or removed binaries, and supports `GET /api/v1/runtimes?refresh=true`.
 A remote runner must advertise its own host;

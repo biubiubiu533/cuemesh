@@ -18,6 +18,8 @@ pub(super) struct SubagentRecipient {
     pub(super) instructions: String,
     #[serde(default)]
     pub(super) skill_ids: Vec<String>,
+    #[serde(default)]
+    pub(super) runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 fn deserialize_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -33,6 +35,7 @@ pub(super) struct SubagentAssignmentOptions {
     pub(super) open_in_pane: Option<bool>,
     pub(super) issue_id: Option<String>,
     pub(super) auto_create_issue: Option<bool>,
+    pub(super) runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -50,8 +53,7 @@ pub(super) struct AssignSubagentInput {
     options: Option<SubagentAssignmentOptions>,
     #[serde(default)]
     dcc_source_run_id: Option<String>,
-    /// ADR 0006: the parent-session run that delegates this work. Cancelling it
-    /// cancels the child.
+    /// ADR 0006: the delegating run. Personal dispatcher work outlives its turn.
     #[serde(default)]
     parent_run_id: Option<String>,
 }
@@ -70,6 +72,9 @@ struct StoredChildRecord {
     proposal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assign_key: Option<String>,
+    /// The initial run for keyed assignments. Follow-ups only change run_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned_run_id: Option<String>,
     agent_id: String,
     session_id: String,
     run_id: String,
@@ -86,6 +91,8 @@ struct StoredChildRecord {
     effective_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dcc_read_scope: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -113,6 +120,8 @@ struct StoredChildMetadata {
     effective_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dcc_read_scope: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -349,6 +358,33 @@ struct SpawnChildParams<'a> {
     allow_any_promptable: bool,
 }
 
+fn managed_parent_link(
+    session: &str,
+    parent_run: Option<&str>,
+    source: Option<&TaskRecord>,
+) -> Option<(String, String)> {
+    let id = parent_run?;
+    // Match the stored lanes selected by dispatcher_snapshot, never a caller's
+    // source label or a DCC context borrowed from a different run.
+    let dispatcher = source.is_some_and(|task| {
+        task.id == id
+            && task.session_id.as_deref() == Some(session)
+            && personal::personal_session_id(&task.agent_id) == session
+            && task
+                .thread_id
+                .as_deref()
+                .and_then(|thread| thread.strip_prefix(session))
+                .and_then(|suffix| suffix.strip_prefix(":lane:"))
+                .is_some_and(personal::lanes::is_dispatcher_lane_name)
+    });
+    let policy = if dispatcher {
+        cuemesh_persist::ABANDON
+    } else {
+        cuemesh_persist::REQUEST_CANCEL
+    };
+    Some((id.to_owned(), policy.to_owned()))
+}
+
 async fn spawn_managed_child(
     state: &AppState,
     directory: &Directory,
@@ -366,18 +402,19 @@ async fn spawn_managed_child(
         source_run,
         allow_any_promptable,
     } = params;
-    if let Some(run) = source_run {
-        if state
-            .store
-            .get_task(run)
-            .await?
-            .is_some_and(|task| task.source == handoff::WAKE_SOURCE)
-        {
-            return Err(ServerError::InvalidRequest(
-                "a handoff report cannot delegate work".into(),
-            ));
-        }
+    let source = match source_run {
+        Some(run) => state.store.get_task(run).await?,
+        None => None,
+    };
+    if source
+        .as_ref()
+        .is_some_and(|task| task.source == handoff::WAKE_SOURCE)
+    {
+        return Err(ServerError::InvalidRequest(
+            "a handoff report cannot delegate work".into(),
+        ));
     }
+    let parent = managed_parent_link(parent_session_id, parent_run, source.as_ref());
     if !recipient.agent_id.trim().is_empty() {
         conversations::identifier(&recipient.agent_id, "recipient.agent_id")?;
     }
@@ -436,6 +473,7 @@ async fn spawn_managed_child(
         tier: None,
         permission_mode: None,
         skill_ids: (!recipient.skill_ids.is_empty()).then(|| recipient.skill_ids.clone()),
+        ignore_rate_limit_hold: None,
     };
     if target.agent_type == AgentType::ModelApi {
         let resolved = directory
@@ -455,6 +493,21 @@ async fn spawn_managed_child(
     // never changes cancellation, approval or execution permissions.
     let observation = companion::prepare(state, parent_session_id, parent_run).await;
     let child_session = open_session_for_agent(state, &recipient.agent_id).await?;
+    let effective_fallback = options
+        .and_then(|o| o.runtime_fallback.clone())
+        .or_else(|| recipient.runtime_fallback.clone())
+        .or_else(|| {
+            source
+                .as_ref()
+                .and_then(|run| runtime_fallback::from_context(run.context.as_ref()))
+                .and_then(|policy| {
+                    runtime_fallback::filter_promptable(
+                        directory.team(),
+                        &recipient.agent_id,
+                        &policy.runtimes,
+                    )
+                })
+        });
     let meta = StoredChildMetadata {
         parent_session_id: parent_session_id.to_owned(),
         proposal_id: proposal_id.to_owned(),
@@ -466,6 +519,7 @@ async fn spawn_managed_child(
         instructions: recipient.instructions.clone(),
         effective_skill_ids: recipient.skill_ids.clone(),
         dcc_read_scope: dcc_read_scope.clone(),
+        runtime_fallback: effective_fallback.clone(),
     };
     let meta_value = serde_json::to_value(&meta)?;
     save_settings_with_retry(state, &child_settings_key(&child_session.id), |_| {
@@ -485,10 +539,7 @@ async fn spawn_managed_child(
 
     // ADR 0006: linked to the parent run in the transaction that makes it
     // claimable, so it is never briefly an unbounded root.
-    let admission = cuemesh_persist::Admission {
-        goal: None,
-        parent: parent_run.map(|run| (run.to_owned(), cuemesh_persist::REQUEST_CANCEL.to_owned())),
-    };
+    let admission = cuemesh_persist::Admission { goal: None, parent };
     let prepared = conversations::prepare_turn(
         state,
         &child_session,
@@ -501,12 +552,15 @@ async fn spawn_managed_child(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: effective_fallback,
         },
         &admission,
     )
     .await?;
+    let normalized_child_fallback = runtime_fallback::from_context(prepared.task.context.as_ref());
     let record = StoredChildRecord {
         proposal_id: proposal_id.to_owned(),
+        assigned_run_id: assign_key.as_ref().map(|_| prepared.task.id.clone()),
         assign_key,
         agent_id: recipient.agent_id.clone(),
         session_id: child_session.id.clone(),
@@ -518,6 +572,7 @@ async fn spawn_managed_child(
         strict_model,
         effective_skill_ids: recipient.skill_ids.clone(),
         dcc_read_scope,
+        runtime_fallback: normalized_child_fallback,
     };
     let key = parent_settings_key(parent_session_id);
     let (revision, raw) = state.store.settings(&key).await?;
@@ -682,11 +737,7 @@ async fn read_accepted_model_receipt(
     session_id: &str,
     run_id: &str,
 ) -> (Option<String>, Option<String>) {
-    let Ok(events) = state
-        .store
-        .event_page(session_id, Some(run_id), -1)
-        .await
-    else {
+    let Ok(events) = state.store.event_page(session_id, Some(run_id), -1).await else {
         return (None, None);
     };
     for ev in events.iter().rev() {
@@ -727,18 +778,106 @@ async fn read_accepted_model_receipt(
     (None, None)
 }
 
-async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Value, ServerError> {
-    let status = state.store.get_task(&child.run_id).await?.map(|task| {
-        if task.status == "cancel_requested" {
-            "running".to_owned()
-        } else {
-            task.status
+/// The child index follows the latest conversation turn. A replay of an
+/// assignment key must continue to identify the originally assigned run.
+async fn replay_assignment(
+    state: &AppState,
+    parent: &str,
+    key: &str,
+    child: &StoredChildRecord,
+) -> Result<Value, ServerError> {
+    let conflict =
+        || ServerError::Conflict("Cannot verify the original subagent assignment".into());
+    let matches_child = |task: &TaskRecord| {
+        if task.session_id.as_deref() != Some(&child.session_id) {
+            return false;
         }
-    });
+        if task.agent_id == child.agent_id {
+            return true;
+        }
+        // After a runtime fallback, tasks.agent_id points at the backup runtime
+        // while the child index and handoff ledger retain the original runtime.
+        task.context.as_ref().is_some_and(|ctx| {
+            ctx.get("original_runtime").and_then(Value::as_str) == Some(&child.agent_id)
+                && ctx.get("fallback_runtime").and_then(Value::as_str) == Some(&task.agent_id)
+        })
+    };
+    let id = child.assigned_run_id.as_ref().unwrap_or(&child.run_id);
+    let mut task = state
+        .store
+        .get_task(id)
+        .await?
+        .filter(matches_child)
+        .ok_or_else(conflict)?;
+    // Only legacy indexes overwritten by a follow-up require a ledger lookup.
+    if child.assigned_run_id.is_none() && task.source == "subagent_followup" {
+        let assignment_key = format!("assign:{key}");
+        let receipt = state
+            .store
+            .handoffs(&child.session_id)
+            .await?
+            .into_iter()
+            .find(|row| {
+                row.source_session_id.as_deref() == Some(parent)
+                    && row.idempotency_key == assignment_key
+                    && row.target_session_id == child.session_id
+                    && row.target_agent_id == child.agent_id
+            })
+            .ok_or_else(conflict)?;
+        task = state
+            .store
+            .get_task(&receipt.target_run_id)
+            .await?
+            .filter(matches_child)
+            .ok_or_else(conflict)?;
+    }
+    if task.source != "subagent" {
+        return Err(conflict());
+    }
+    let mut original = child.clone();
+    let mut approvals = state
+        .pending_run_approvals
+        .for_session(&child.session_id)
+        .await;
+    if task.id != child.run_id {
+        let meta = load_child_metadata(state, &child.session_id)
+            .await?
+            .filter(|m| m.parent_session_id == parent && m.proposal_id == child.proposal_id)
+            .ok_or_else(conflict)?;
+        original.run_id = task.id;
+        original.requested_model = meta.requested_model;
+        original.requested_effort = meta.requested_effort;
+        approvals.retain(|approval| approval.run_id == original.run_id);
+    }
+    child_view(state, &original, Some(task.status), approvals).await
+}
+
+async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Value, ServerError> {
+    let status = state
+        .store
+        .get_task(&child.run_id)
+        .await?
+        .map(|task| task.status);
     let approvals = state
         .pending_run_approvals
         .for_session(&child.session_id)
         .await;
+    child_view(state, child, status, approvals).await
+}
+
+async fn child_view(
+    state: &AppState,
+    child: &StoredChildRecord,
+    status: Option<String>,
+    approvals: Vec<run_approvals::PendingApprovalSummary>,
+) -> Result<Value, ServerError> {
+    let status = status.map(|value| {
+        if value == "cancel_requested" {
+            "running".to_owned()
+        } else {
+            value
+        }
+    });
     let (actual_model, actual_effort) =
         read_accepted_model_receipt(state, &child.session_id, &child.run_id).await;
     let model_verified = match (child.requested_model.as_deref(), actual_model.as_deref()) {
@@ -927,7 +1066,7 @@ pub(super) async fn assign(
         .find(|item| item.assign_key.as_deref() == Some(input.key.as_str()))
     {
         return Ok(Json(json!({
-            "children": [hydrate_child(&state, existing).await?],
+            "children": [replay_assignment(&state, &id, &input.key, existing).await?],
         })));
     }
 
@@ -1025,6 +1164,8 @@ pub(crate) struct SpawnNamedSubagentRequest {
     pub issue_id: Option<String>,
     #[serde(default)]
     pub auto_create_issue: bool,
+    #[serde(default)]
+    pub runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 /// Programmatic entry point shared by `cuemesh_subagent` MCP tool and Codex-style
@@ -1081,16 +1222,11 @@ pub(crate) async fn spawn_named_subagent(
             // resolve any previously created implicit parent BEFORE opening a
             // fresh session so retries remain strictly idempotent.
             let reused_parent = if let Some(ref ikey) = implicit_key_setting {
-                state
-                    .store
-                    .settings(ikey)
-                    .await
-                    .ok()
-                    .and_then(|(_, v)| {
-                        v.get("parent_session_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
+                state.store.settings(ikey).await.ok().and_then(|(_, v)| {
+                    v.get("parent_session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
             } else {
                 None
             };
@@ -1117,7 +1253,7 @@ pub(crate) async fn spawn_named_subagent(
         return Ok(json!({
             "parent_session_id": parent_session_id,
             "reused": true,
-            "subagent": hydrate_child(state, existing).await?,
+            "subagent": replay_assignment(state, &parent_session_id, &assign_key, existing).await?,
         }));
     }
 
@@ -1139,6 +1275,7 @@ pub(crate) async fn spawn_named_subagent(
         role: req.role,
         instructions: req.instructions.unwrap_or_default(),
         skill_ids: req.skill_ids,
+        runtime_fallback: req.runtime_fallback.clone(),
     };
     let options = SubagentAssignmentOptions {
         model: req.model,
@@ -1147,6 +1284,7 @@ pub(crate) async fn spawn_named_subagent(
         open_in_pane: Some(req.open_in_pane),
         issue_id: req.issue_id.clone(),
         auto_create_issue: Some(req.auto_create_issue),
+        runtime_fallback: req.runtime_fallback,
     };
     let proposal_id = format!("prop_assign_{}", Uuid::new_v4().simple());
     let seed = format!("assign:{assign_key}");
@@ -1288,8 +1426,20 @@ pub(crate) async fn send_subagent_followup(
         effort: effective_effort.clone(),
         tier: None,
         permission_mode: None,
-        skill_ids: (!meta.effective_skill_ids.is_empty())
-            .then(|| meta.effective_skill_ids.clone()),
+        skill_ids: (!meta.effective_skill_ids.is_empty()).then(|| meta.effective_skill_ids.clone()),
+        ignore_rate_limit_hold: None,
+    };
+
+    let effective_fallback = match meta.runtime_fallback.as_ref() {
+        Some(policy) => {
+            let directory = custom_agents::directory(state).await?;
+            runtime_fallback::filter_promptable(
+                directory.team(),
+                &child_session.agent_id,
+                &policy.runtimes,
+            )
+        }
+        None => None,
     };
 
     let prepared = conversations::prepare_turn(
@@ -1304,6 +1454,7 @@ pub(crate) async fn send_subagent_followup(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: effective_fallback,
         },
         &cuemesh_persist::Admission {
             goal: None,

@@ -38,6 +38,7 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
             "capabilities": [
                 "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
                 "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
+                "read_tool_output",
                 "cuemesh_discover", "cuemesh_delegate", "cuemesh_subagent", "cuemesh_tracker",
                 "cuemesh_status", "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution",
                 "cuemesh_feed", "cuemesh_dcc", "cuemesh_surface"
@@ -78,11 +79,7 @@ pub async fn handle_mcp_post(
             }
         }
         if replies.is_empty() {
-            return (
-                StatusCode::ACCEPTED,
-                [("mcp-session-id", session_header)],
-            )
-                .into_response();
+            return (StatusCode::ACCEPTED, [("mcp-session-id", session_header)]).into_response();
         }
         return (
             StatusCode::OK,
@@ -105,11 +102,7 @@ pub async fn handle_mcp_post(
             Json(reply),
         )
             .into_response(),
-        None => (
-            StatusCode::ACCEPTED,
-            [("mcp-session-id", session_header)],
-        )
-            .into_response(),
+        None => (StatusCode::ACCEPTED, [("mcp-session-id", session_header)]).into_response(),
     }
 }
 
@@ -186,7 +179,8 @@ async fn dispatch_rpc_item(
                 extra_tools.push("`cuemesh_dcc` for progressive live DCC discovery/search/invocation & workflows");
             }
             if include_surface {
-                extra_tools.push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
+                extra_tools
+                    .push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
             }
             let extra_suffix = if extra_tools.is_empty() {
                 String::new()
@@ -233,7 +227,8 @@ async fn dispatch_rpc_item(
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
-        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await {
+        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await
+        {
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
@@ -246,9 +241,10 @@ async fn dispatch_rpc_item(
                 ));
             };
             if !mcp_tool_enabled(state, name) {
-                return Some(json_rpc_ok_value(id, tool_error_payload(
-                    "tool disabled by the active harness profile",
-                )));
+                return Some(json_rpc_ok_value(
+                    id,
+                    tool_error_payload("tool disabled by the active harness profile"),
+                ));
             }
             let args = params
                 .get("arguments")
@@ -328,7 +324,7 @@ pub(crate) async fn dispatch_tool(
         "cuemesh_cancel" => call_super_cancel(state, &args)
             .await
             .map_err(|e| e.to_string()),
-        "cuemesh_approve" => call_super_approve(state, &args)
+        "cuemesh_approve" => call_super_approve(state, principal, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_evolution" => call_super_evolution(state, &args)
@@ -530,6 +526,41 @@ pub(crate) async fn dispatch_tool(
                 .map_err(format_store_err)?;
             serde_json::to_value(manifest).map_err(|e| e.to_string())
         }
+        "read_tool_output" => {
+            let target = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "read_tool_output requires id".to_string())?;
+            let session_id = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "read_tool_output requires session_id".to_string())?;
+            let read_token = args
+                .get("read_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "read_tool_output requires read_token".to_string())?;
+            if crate::ensure_session(state, session_id).await.is_err() {
+                return Err("session is not accessible".to_string());
+            }
+            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let end = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or_else(|| start.saturating_add(399));
+            let store = state.tool_output_store().map_err(|e| e.to_string())?;
+            let params = crate::tool_output_preview::ToolOutputRange {
+                id: &super::store::extract_id_from_address(target),
+                session_id,
+                read_token,
+                file: args.get("file").and_then(Value::as_str),
+                start_line: start,
+                end_line: end,
+                char_offset: args.get("char_offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+            };
+            crate::tool_output_preview::read_tool_output_range(&store, &params)
+                .map_err(|e| e.to_string())
+        }
         "list_artifacts" => {
             let project_id = args.get("project_id").and_then(Value::as_str);
             let limit = args
@@ -717,7 +748,10 @@ async fn call_super_delegate(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    let caller = args.get("caller").and_then(Value::as_str).map(str::to_owned);
+    let caller = args
+        .get("caller")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let call_depth = args.get("call_depth").and_then(Value::as_u64).unwrap_or(0) as u32;
     let call_chain: Vec<String> = args
         .get("call_chain")
@@ -736,20 +770,34 @@ async fn call_super_delegate(
     let req = superagent::SuperRunRequest {
         goal,
         mode,
-        agent_id: args.get("agent_id").and_then(Value::as_str).map(str::to_owned),
+        agent_id: args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         capabilities,
         skill_ids,
         context_refs,
         dcc_target,
         workers,
-        session_id: args.get("session_id").and_then(Value::as_str).map(str::to_owned),
+        session_id: args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         use_evolution: args.get("use_evolution").and_then(Value::as_bool),
         record_evidence: args.get("record_evidence").and_then(Value::as_bool),
-        intent_tag: args.get("intent_tag").and_then(Value::as_str).map(str::to_owned),
+        intent_tag: args
+            .get("intent_tag")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         budget,
         wait: args.get("wait").and_then(Value::as_bool).unwrap_or(true),
         call_lineage: None,
         source: Some("mcp".into()),
+        runtime_fallback: args
+            .get("runtime_fallback")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
     };
     let idem = args.get("idempotency_key").and_then(Value::as_str);
     let (_, receipt) = superagent::delegate_internal(state, req, lineage, idem, principal).await?;
@@ -757,10 +805,7 @@ async fn call_super_delegate(
 }
 
 async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, ServerError> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("list");
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "spawn" => {
             let task = args
@@ -785,7 +830,10 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
             // identify the next owner so missing ownership is audited.
             let agent_id = match args.get("agent_id") {
                 None if args.get("parent_session_id").is_none()
-                    && args.get("parent_run_id").is_none() => "auto",
+                    && args.get("parent_run_id").is_none() =>
+                {
+                    "auto"
+                }
                 other => other.and_then(Value::as_str).unwrap_or_default(),
             }
             .to_owned();
@@ -810,7 +858,10 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                     .map(str::to_owned),
                 skill_ids,
                 model: args.get("model").and_then(Value::as_str).map(str::to_owned),
-                effort: args.get("effort").and_then(Value::as_str).map(str::to_owned),
+                effort: args
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 strict_model: args
                     .get("strict_model")
                     .and_then(Value::as_bool)
@@ -836,6 +887,11 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                     .get("auto_create_issue")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                runtime_fallback: args
+                    .get("runtime_fallback")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?,
             };
             crate::subagents::spawn_named_subagent(state, req).await
         }
@@ -884,7 +940,9 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                 child_session_id,
                 message,
                 args.get("model").and_then(Value::as_str).map(str::to_owned),
-                args.get("effort").and_then(Value::as_str).map(str::to_owned),
+                args.get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             )
             .await
         }
@@ -1134,13 +1192,31 @@ async fn call_super_cancel(state: &AppState, args: &Value) -> Result<Value, Serv
     Ok(conversations::prompt_run(&cancelled))
 }
 
-async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+pub(crate) fn require_human_approval_actor(
+    principal: Option<&cuemesh_core::platform::Principal>,
+) -> Result<String, ServerError> {
+    let principal = principal.ok_or(ServerError::Forbidden)?;
+    if !principal.has_role("owner") {
+        return Err(ServerError::Forbidden);
+    }
+    Ok(principal.subject_id.clone())
+}
+
+async fn call_super_approve(
+    state: &AppState,
+    principal: Option<&cuemesh_core::platform::Principal>,
+    args: &Value,
+) -> Result<Value, ServerError> {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "list" => {
+            require_human_approval_actor(principal)?;
+            let target =
+                crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
+                    .await?;
             let run_filter = args.get("run_id").and_then(Value::as_str);
             let session_filter = args.get("session_id").and_then(Value::as_str);
-            let durable: Vec<cuemesh_core::ApprovalRecord> = state
+            let durable: Vec<cuemesh_core::ApprovalRecord> = target
                 .store
                 .list_approvals()
                 .await?
@@ -1148,7 +1224,7 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
                 .filter(|item| run_filter.is_none_or(|run| item.run_id.as_deref() == Some(run)))
                 .collect();
             let pending_run = if let Some(sid) = session_filter {
-                state.pending_run_approvals.for_session(sid).await
+                target.pending_run_approvals.for_session(sid).await
             } else {
                 Vec::new()
             };
@@ -1158,6 +1234,10 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
             }))
         }
         "decide" => {
+            let actor = require_human_approval_actor(principal)?;
+            let target =
+                crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
+                    .await?;
             let approval_id = args
                 .get("approval_id")
                 .and_then(Value::as_str)
@@ -1174,23 +1254,32 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
             }
             if let Some(run_id) = args.get("run_id").and_then(Value::as_str) {
                 let option_id = args.get("option_id").and_then(Value::as_str);
-                if let Some(chosen_option) = state
+                if let Some(chosen_option) = target
                     .pending_run_approvals
-                    .resolve_pending_with_decision(run_id, approval_id, option_id, decision)
+                    .resolve_pending_with_decision(
+                        &target,
+                        run_id,
+                        approval_id,
+                        option_id,
+                        decision,
+                        "mcp",
+                        &actor,
+                    )
                     .await?
                 {
                     return Ok(json!({
                         "resolved": true,
                         "run_id": run_id,
                         "approval_id": approval_id,
-                        "option_id": chosen_option
+                        "option_id": chosen_option,
+                        "decided_by": actor,
                     }));
                 }
             }
             let decision = decision.ok_or_else(|| {
                 ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
             })?;
-            let mut approval = state
+            let mut approval = target
                 .store
                 .get_approval(approval_id)
                 .await?
@@ -1206,13 +1295,9 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
             } else {
                 "denied".into()
             };
-            approval.decided_by = args
-                .get("decided_by")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| Some("mcp-client".into()));
+            approval.decided_by = Some(actor);
             approval.decided_at = Some(crate::now());
-            if !state.store.decide_pending_approval(&approval).await? {
+            if !target.store.decide_pending_approval(&approval).await? {
                 return Err(ServerError::Conflict("approval already decided".into()));
             }
             Ok(json!({ "approval": approval }))
@@ -1282,10 +1367,7 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
         .get("include_runs")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let sort_mode = args
-        .get("sort")
-        .and_then(Value::as_str)
-        .unwrap_or("latest");
+    let sort_mode = args.get("sort").and_then(Value::as_str).unwrap_or("latest");
     let agent_id = args
         .get("agent_id")
         .and_then(Value::as_str)
@@ -1675,9 +1757,7 @@ async fn call_super_dcc(
     headers: &HeaderMap,
     args: &Value,
 ) -> Result<Value, ServerError> {
-    if !state.harness.kernel.is_enabled("dcc-capabilities")
-        || !mcp_group_enabled(state, "dcc")
-    {
+    if !state.harness.kernel.is_enabled("dcc-capabilities") || !mcp_group_enabled(state, "dcc") {
         return Err(ServerError::InvalidRequest(
             "cuemesh_dcc is disabled in the active harness profile (use --profile superagent or desktop)".into(),
         ));
@@ -1984,7 +2064,10 @@ async fn call_super_surface(
             "cuemesh_surface is disabled in the active harness profile".into(),
         ));
     }
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("state");
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("state");
     match action {
         "state" => {
             let snap = state.surface_bridge.snapshot().await;
@@ -2205,7 +2288,11 @@ fn mcp_tool_enabled(state: &AppState, name: &str) -> bool {
 fn mcp_tool_descriptors_for(state: &AppState) -> Vec<Value> {
     mcp_tool_descriptors()
         .into_iter()
-        .filter(|tool| tool["name"].as_str().is_some_and(|name| mcp_tool_enabled(state, name)))
+        .filter(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| mcp_tool_enabled(state, name))
+        })
         .collect()
 }
 
@@ -2242,6 +2329,24 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "id": { "type": "string" },
                     "version": { "type": "integer" },
                     "include_html": { "type": "boolean" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "read_tool_output",
+            "description": "Read a bounded line/character range of a large DCC tool output that was truncated into an artifact. Resolve by the artifact id carried in the tool result / trace event, never a file path. The session id and read token bound at publish time are both required; a different session or a caller without the reference is denied.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "session_id", "read_token"],
+                "properties": {
+                    "id": { "type": "string", "description": "Artifact id from the tool-output reference." },
+                    "session_id": { "type": "string", "description": "Session that produced the tool output." },
+                    "read_token": { "type": "string", "description": "Capability token from the tool-output reference." },
+                    "file": { "type": "string", "description": "Optional artifact file name; defaults to tool-output.txt." },
+                    "start_line": { "type": "integer", "description": "Zero-based inclusive start line (default 0)." },
+                    "end_line": { "type": "integer", "description": "Inclusive end line (server-capped page size)." },
+                    "char_offset": { "type": "integer", "description": "Character offset within start_line to continue a page truncated by the character budget." }
                 }
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
@@ -2429,9 +2534,15 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                                 "role": { "type": "string" },
                                 "instruction": { "type": "string" },
                                 "agent_id": { "type": "string" },
-                                "capabilities": { "type": "array", "items": { "type": "string" } }
+                                "capabilities": { "type": "array", "items": { "type": "string" } },
+                                "runtime_fallback": { "type": "array", "items": { "type": "string" } }
                             }
                         }
+                    },
+                    "runtime_fallback": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional ordered fallback runtime/agent IDs tried when the selected runtime cannot start safely."
                     },
                     "session_id": { "type": "string" },
                     "use_evolution": { "type": "boolean" },
@@ -2491,7 +2602,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "approval_id": { "type": "string" },
                     "option_id": { "type": "string" },
                     "decision": { "type": "string", "enum": ["allow", "deny"] },
-                    "decided_by": { "type": "string" }
+                    "account_id": { "type": "string", "description": "Isolated account scope to resolve after owner authentication." }
                 },
                 "additionalProperties": false
             }
@@ -2588,6 +2699,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "parent_run_id": { "type": "string", "description": "Optional parent run ID for ADR 0006 cascade cancellation." },
                     "issue_id": { "type": "string", "description": "Optional CueMesh Issue ID or key (e.g. 'CM-101') to bind to this subagent." },
                     "auto_create_issue": { "type": "boolean", "default": false, "description": "Auto-create a CueMesh Issue bound to this subagent when no issue_id is supplied." },
+                    "runtime_fallback": { "type": "array", "items": { "type": "string" }, "description": "Optional ordered fallback runtime/agent IDs tried when the selected runtime cannot start safely." },
                     "idempotency_key": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -2624,7 +2736,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "cuemesh_surface",
-            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
+            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed, set_hotspot_like).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2639,7 +2751,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
                     "ui_action": {
                         "type": "string",
-                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
+                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"],
                         "description": "Allowlisted Desktop UI command for action='dispatch'."
                     },
                     "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report or {session_id, label, model, pane} for open_session_tab)." }
@@ -2673,7 +2785,12 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
                     "tool": { "type": "string" },
                     "arguments": { "type": "object" },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "execution_node": { "type": "string", "description": "Pinned execution target (local, ssh:<host>, sandbox:<instance>); must match the selected node." },
+                    "runtime_version": { "type": "string", "description": "Required versioned remote runtime." },
+                    "workspace": { "type": "string", "description": "Task-owned remote workspace path." },
+                    "dcc_instance_id": { "type": "string", "description": "Exact DCC gateway/instance bound to the run." },
+                    "mcp_endpoint": { "type": "string", "description": "Scoped loopback MCP endpoint retaining authentication." }
                 }
             }
         }),
@@ -2696,7 +2813,12 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                                 "goal": { "type": "string" },
                                 "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
                                 "tool": { "type": "string" },
-                                "arguments": { "type": "object" }
+                                "arguments": { "type": "object" },
+                                "execution_node": { "type": "string" },
+                                "runtime_version": { "type": "string" },
+                                "workspace": { "type": "string" },
+                                "dcc_instance_id": { "type": "string" },
+                                "mcp_endpoint": { "type": "string" }
                             }
                         }
                     }

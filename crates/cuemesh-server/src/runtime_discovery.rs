@@ -1,4 +1,4 @@
-use super::{acp_send_request, openmausbot, spawn_agent_process};
+use super::{acp_send_request, openmausbot, spawn_agent_process, turn_timeouts};
 use cuemesh_manifest::{AgentManifest, AgentType, Capabilities, Capability, Entrypoint};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ const MAX_CONCURRENT_PROBES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Availability {
+pub(super) enum Availability {
     Available,
     Checking,
     NeedsLogin,
@@ -38,7 +38,7 @@ struct RuntimeDefinition {
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 22] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
@@ -230,8 +230,18 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
         protocol: None,
     },
     RuntimeDefinition {
-        id: "pi-acp",
+        id: "pi",
         name: "Pi",
+        program: "pi",
+        aliases: &[],
+        provider: "pi",
+        agent_type: AgentType::Generic,
+        args: &["--mode", "rpc"],
+        protocol: Some("pi-rpc"),
+    },
+    RuntimeDefinition {
+        id: "pi-acp",
+        name: "Pi ACP",
         program: "pi-acp",
         aliases: &[],
         provider: "pi",
@@ -428,6 +438,27 @@ impl LocalDiscovery {
 
     pub(super) fn available(&self, id: &str) -> Option<bool> {
         self.availability(id).map(|value| value.available)
+    }
+
+    pub(super) fn unavailability_hint(
+        &self,
+        id: &str,
+    ) -> Option<super::runtime_fallback::UnavailabilityReason> {
+        let runtime = self.runtimes.iter().find(|runtime| runtime.id == id)?;
+        let effective = if runtime.availability == Availability::Checking {
+            runtime.last_availability.unwrap_or(Availability::Checking)
+        } else {
+            runtime.availability
+        };
+        match effective {
+            Availability::NeedsLogin => {
+                Some(super::runtime_fallback::UnavailabilityReason::LoginRequired)
+            }
+            Availability::Missing | Availability::Unavailable => {
+                Some(super::runtime_fallback::UnavailabilityReason::Offline)
+            }
+            _ => None,
+        }
     }
 
     /// Availability plus a pending marker for one discovered runtime.
@@ -628,6 +659,7 @@ async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability 
     match definition.id {
         "claude-code" => probe_claude(definition.program).await,
         "codex" => probe_codex(definition.program).await,
+        "pi" => super::pi_rpc::probe(&definition.entrypoint(workspace)).await,
         "openmausbot" => bot_availability(openmausbot::probe().await),
         // DSH mounts a complete plugin profile before it reads initialize.
         "dsh" => probe_acp(definition.entrypoint(workspace), workspace, 30_000).await,
@@ -672,15 +704,14 @@ async fn probe_codex(program: &str) -> Availability {
     }
 }
 
-fn is_acp_auth_error(response: &Value) -> bool {
+pub(super) fn is_acp_auth_error(response: &Value) -> bool {
     response.get("error").is_some_and(|error| {
-        error["code"].as_i64() == Some(-32000)
-            || error["data"]["category"].as_str() == Some("auth")
+        error["code"].as_i64() == Some(-32000) || error["data"]["category"].as_str() == Some("auth")
     })
 }
 
 async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> Availability {
-    let Ok(mut process) = spawn_agent_process(&entry, None, None, None, None).await else {
+    let Ok(mut process) = spawn_agent_process(&entry, None, None, None, None, None).await else {
         return Availability::Unavailable;
     };
     let Ok(initialized) = acp_send_request(
@@ -691,7 +722,8 @@ async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> A
                 "clientInfo":{"name":"cuemesh", "version":env!("CARGO_PKG_VERSION")}
             }
         }),
-        initialize_ms,
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(initialize_ms)),
+        None,
         None,
     )
     .await
@@ -712,7 +744,8 @@ async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> A
         json!({
             "jsonrpc":"2.0", "id":2, "method":"session/new", "params":{"cwd":workspace, "mcpServers":[]}
         }),
-        15_000,
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(15_000)),
+        None,
         None,
     )
     .await
@@ -817,6 +850,14 @@ fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
             "@tencent-ai/codebuddy-code/bin/codebuddy"
         }
         "dsh" => "@deepseek-ai/dsh/lib/bin.js",
+        "pi" => [
+            "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "@earendil-works/pi-coding-agent/dist/cli.js",
+            "@mariozechner/pi-coding-agent/dist/bundle/cli.js",
+            "@mariozechner/pi-coding-agent/dist/cli.js",
+        ]
+        .into_iter()
+        .find(|candidate| modules.join(candidate).is_file())?,
         "gemini" => "@google/gemini-cli/bundle/gemini.js",
         "copilot" => "@github/copilot/npm-loader.js",
         "qwen" => [
@@ -875,8 +916,8 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("qoder", "Qoder", "qoder"),
         ("auggie", "Auggie", "auggie"),
         ("mistral-vibe", "Mistral Vibe", "vibe-acp"),
-        ("pi-acp", "Pi ACP", "pi-acp"),
         ("pi", "Pi", "pi"),
+        ("pi-acp", "Pi ACP", "pi-acp"),
         ("magpie", "Magpie Gateway", "magpie"),
     ]
     .into_iter()
@@ -1168,25 +1209,17 @@ mod tests {
             ),
             (
                 fill(&[
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Available,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Available,
+                ]),
+                Ready("pi"),
+            ),
+            (
+                fill(&[
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Available,
                 ]),
                 Ready("pi-acp"),
             ),
@@ -1194,10 +1227,7 @@ mod tests {
                 fill(&[Missing, NeedsLogin, Unavailable, Missing, NeedsVerification]),
                 Recommendation::None,
             ),
-            (
-                fill(&[Checking, Available, Available, Available]),
-                Pending,
-            ),
+            (fill(&[Checking, Available, Available, Available]), Pending),
             (
                 fill(&[Available, Checking, Checking, Checking]),
                 Ready("claude-code"),
@@ -1264,6 +1294,7 @@ mod tests {
                 "qoder",
                 "auggie",
                 "mistral-vibe",
+                "pi",
                 "pi-acp",
                 "dsh",
                 "openmausbot",
@@ -1274,11 +1305,7 @@ mod tests {
             assert!(is_automatic(entry));
         }
         assert_eq!(
-            agents
-                .iter()
-                .find(|a| a.id == "cursor")
-                .unwrap()
-                .agent_type,
+            agents.iter().find(|a| a.id == "cursor").unwrap().agent_type,
             AgentType::Cursor
         );
         assert_eq!(
@@ -1289,6 +1316,31 @@ mod tests {
                 .agent_type,
             AgentType::OpenCode
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_npm_pi_entrypoints_across_current_and_legacy_packages() {
+        for rel in [
+            "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "@earendil-works/pi-coding-agent/dist/cli.js",
+            "@mariozechner/pi-coding-agent/dist/cli.js",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("pi.cmd");
+            std::fs::write(&shim, "@echo off\r\n").unwrap();
+            let fake_node = dir.path().join("node.exe");
+            std::fs::write(&fake_node, b"MZ").unwrap();
+            let cli = dir.path().join("node_modules").join(rel);
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "// pi cli").unwrap();
+
+            let cmd = npm_runtime_command("pi", &shim).expect("pi npm entrypoint should resolve");
+            let std_cmd = cmd.as_std();
+            assert_eq!(Path::new(std_cmd.get_program()), fake_node);
+            let args: Vec<_> = std_cmd.get_args().map(Path::new).collect();
+            assert_eq!(args, vec![cli.as_path()]);
+        }
     }
 
     #[test]

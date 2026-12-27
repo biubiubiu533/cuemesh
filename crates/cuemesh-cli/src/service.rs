@@ -7,7 +7,7 @@ use clap::{Args, ValueEnum};
 use cuemesh_core::Directory;
 use cuemesh_lifecycle::InstanceLock;
 use cuemesh_manifest::{ComposeError, ManifestSet, TeamManifest, TeamMetadata};
-use cuemesh_server::{serve_until, validate_bind, AppState};
+use cuemesh_server::{serve_until_ready, validate_bind, AppState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -145,7 +145,7 @@ impl ServiceArgs {
     }
 }
 
-pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
+pub async fn serve(args: ServiceArgs) -> Result<std::process::ExitCode, Failure> {
     let home = Home::current();
     let (address, database) = args.validate()?;
     let owner = shutdown::follow(args.owner_pid)?;
@@ -161,12 +161,9 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     let directory = load_manifests(args.mode, &args.dir, &default_manifests())?;
     let resolved_profile =
         resolve_profile_for_args(&home, &directory.team.plugins, &args.profile, &args.patches)?;
+    let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
+    let takeover_request = home.takeover_request();
     let store = database.open().await?;
-    store.migrate().await.map_err(Failure::runtime)?;
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|error| Failure::runtime(format!("cannot listen on {address}: {error}")))?;
-    let address = listener.local_addr()?;
     let automatic = directory.files.is_empty();
     let mut state = AppState::new(
         Directory::new(directory),
@@ -193,23 +190,52 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
         std::fs::create_dir_all(&workspace)?;
         state = state.with_local_runtime_defaults(workspace);
     }
-    let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
-    let publication = endpoint::publish(
-        &home.endpoint(),
-        &state.instance_id,
-        address,
-        args.mode.name(),
-        args.token().is_some(),
-        owner_pid,
-    )?;
-    println!("CueMesh listening on http://{address}");
-    serve_until(listener, state, async move {
-        shutdown::requested(&mut stopping).await;
-    })
-    .await?;
+    let worker = state.clone();
+    // The channel retains the write permit across listener shutdown. A normal
+    // stop closes the channel without an eviction receipt.
+    let (evict, mut eviction) = tokio::sync::oneshot::channel();
+    let result = serve_until_ready(
+        async {
+            TcpListener::bind(address).await.map_err(|error| {
+                std::io::Error::new(error.kind(), format!("cannot listen on {address}: {error}"))
+            })
+        },
+        state,
+        async move {
+            tokio::select! {
+                () = shutdown::requested(&mut stopping) => {}
+                permit = crate::takeover::drain(takeover_request, &worker, owner_pid) => {
+                    // The normal signal path arms its own deadline. Arm this
+                    // one only after the active runs have finished.
+                    cuemesh_lifecycle::exit_after(SHUTDOWN_DEADLINE, sidecarkit::EXIT_EVICTED);
+                    let _ = evict.send(permit);
+                }
+            }
+        },
+        |state, address| {
+            let publication = endpoint::publish(
+                &home.endpoint(),
+                &state.instance_id,
+                address,
+                args.mode.name(),
+                args.token().is_some(),
+                owner_pid,
+            )?;
+            println!("CueMesh listening on http://{address}");
+            Ok(publication)
+        },
+    )
+    .await;
     cuemesh_lifecycle::kill_all();
-    drop(publication);
-    Ok(())
+    Ok(if eviction.try_recv().is_ok() {
+        if result.is_err() {
+            eprintln!("CueMesh cleanup failed after drain, retiring this worker");
+        }
+        std::process::ExitCode::from(sidecarkit::EXIT_EVICTED as u8)
+    } else {
+        result?;
+        std::process::ExitCode::SUCCESS
+    })
 }
 
 pub fn resolve_profile_for_args(

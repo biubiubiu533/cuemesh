@@ -1,10 +1,13 @@
+mod dcc_skills;
 pub mod openmausbot;
+pub use dcc_skills::MAX_DCC_SKILL_NAME_LEN;
 
 use async_trait::async_trait;
 use cuemesh_core::{McpServerView, ResourceList, SkillView, ToolView};
 use cuemesh_manifest::{AgentManifest, AgentType};
 use serde_json::{json, Value};
 use std::env;
+use std::net::IpAddr;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -562,9 +565,7 @@ impl DccMcpAdapter {
         let slug = if capability.split('.').count() >= 3 {
             capability.to_string()
         } else {
-            let search = self
-                .search_capabilities(capability, dcc_type, 10)
-                .await?;
+            let search = self.search_capabilities(capability, dcc_type, 10).await?;
             search
                 .get("hits")
                 .and_then(Value::as_array)
@@ -811,6 +812,18 @@ impl DccMcpAdapter {
         endpoint
     }
 
+    /// Check a local selection without calling a tool or loading a skill.
+    pub async fn verify_local_instance(
+        &self,
+        app: &str,
+        id: &str,
+        pid: u32,
+    ) -> Result<(), AdapterError> {
+        let instances = self.live_instances().await?;
+        let (instance, _) = scoped_dcc_instance(&instances, app, id)?;
+        verify_host_pid(instance, Some(pid))
+    }
+
     pub async fn live_instances(&self) -> Result<Vec<Value>, AdapterError> {
         self.live_instances_at(&self.base_url).await
     }
@@ -856,8 +869,20 @@ impl DccMcpAdapter {
     }
 
     pub async fn inspect_instance(&self, app: &str, id: &str) -> Result<Value, AdapterError> {
+        self.inspect_instance_for_pid(app, id, None).await
+    }
+
+    /// Check a captured local host before diagnostics and before accepting their
+    /// result. An unbound gateway client can still inspect an instance by ID.
+    pub async fn inspect_instance_for_pid(
+        &self,
+        app: &str,
+        id: &str,
+        pid: Option<u32>,
+    ) -> Result<Value, AdapterError> {
         let instances = self.live_instances().await?;
         let (instance, short) = scoped_dcc_instance(&instances, app, id)?;
+        verify_host_pid(instance, pid)?;
         let mut tool = format!("{app}.{short}.dcc_diagnostics__get_instance_info");
         let mut result = self
             .call_gateway_tool(&self.base_url, &tool, &json!({}))
@@ -876,9 +901,12 @@ impl DccMcpAdapter {
         };
         if let Some(action) = fallback {
             tool = format!("{app}.{short}.{action}");
-            result = self.call_scoped_scene_tool(app, id, &tool).await?;
+            result = self
+                .call_scoped_scene_tool(app, id, short, &tool, pid)
+                .await?;
         }
         verify_dcc_receipt(&result, id)?;
+        self.recheck_host(app, id, short, pid).await?;
         let scene_context = scene_session_context(&result);
         Ok(json!({
             "app": app,
@@ -903,7 +931,9 @@ impl DccMcpAdapter {
         };
         let (_, short) = scoped_dcc_instance(instances, app, id)?;
         let tool = format!("{app}.{short}.{action}");
-        let result = self.call_scoped_scene_tool(app, id, &tool).await?;
+        let result = self
+            .call_scoped_scene_tool(app, id, short, &tool, None)
+            .await?;
         verify_dcc_receipt(&result, id)?;
         Ok(Some(scene_session_context(&result)))
     }
@@ -941,63 +971,44 @@ impl DccMcpAdapter {
         Ok(json!({"status": context["status"], "canvas": context["canvas"]}))
     }
 
-    pub async fn instance_skills(&self, id: &str) -> Result<Vec<Value>, AdapterError> {
-        let instances = self.live_instances().await?;
-        let app = live_instance_app(&instances, id)?;
-        let (_, short) = scoped_dcc_instance(&instances, app, id)?;
-        let prefix = format!("{app}.{short}.");
-        let catalog = self
-            .gateway_json(&self.base_url, reqwest::Method::GET, "/v1/skills", None)
-            .await?;
-        let actions = catalog["skills"]
-            .as_array()
-            .ok_or_else(|| AdapterError::Failed("DCC-MCP response has no skill list".into()))?;
-        let mut skills = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-        for action in actions.iter().filter(|item| {
-            item["slug"]
-                .as_str()
-                .is_some_and(|slug| slug.starts_with(&prefix))
-        }) {
-            if let Some(name) = action["skill"].as_str() {
-                let counts = skills.entry(name).or_default();
-                counts.0 += 1;
-                counts.1 += usize::from(action["loaded"] == true);
-            }
+    async fn recheck_host(
+        &self,
+        app: &str,
+        id: &str,
+        short: &str,
+        pid: Option<u32>,
+    ) -> Result<(), AdapterError> {
+        if pid.is_none() {
+            return Ok(());
         }
-        Ok(skills.into_iter().map(|(name, (tool_count, loaded))| {
-            json!({"name":name,"loaded":loaded == tool_count,"tool_count":tool_count})
-        }).collect())
-    }
-
-    pub async fn activate_instance_skill(&self, id: &str, name: &str) -> Result<(), AdapterError> {
-        if !self
-            .instance_skills(id)
-            .await?
-            .iter()
-            .any(|skill| skill["name"] == name)
-        {
-            return Err(AdapterError::Unsupported(
-                "Skill is unavailable on the selected DCC instance".into(),
+        let instances = self.live_instances().await?;
+        let (instance, current) = scoped_dcc_instance(&instances, app, id)?;
+        if current != short {
+            return Err(AdapterError::Failed(
+                "DCC-MCP routing prefix changed".into(),
             ));
         }
-        let instances = self.live_instances().await?;
-        let app = live_instance_app(&instances, id)?;
-        self.load_gateway_skill(&self.base_url, id, app, name).await
+        verify_host_pid(instance, pid)
     }
 
     async fn call_scoped_scene_tool(
         &self,
         app: &str,
         id: &str,
+        short: &str,
         tool: &str,
+        pid: Option<u32>,
     ) -> Result<Value, AdapterError> {
+        self.recheck_host(app, id, short, pid).await?;
         match self
             .call_gateway_tool(&self.base_url, tool, &json!({}))
             .await
         {
             Err(error) if error.to_string().contains("skill-not-loaded") => {
+                self.recheck_host(app, id, short, pid).await?;
                 self.load_gateway_skill(&self.base_url, id, app, &format!("{app}-scene"))
                     .await?;
+                self.recheck_host(app, id, short, pid).await?;
                 self.call_gateway_tool(&self.base_url, tool, &json!({}))
                     .await
             }
@@ -1311,17 +1322,52 @@ fn live_instance_app<'a>(instances: &'a [Value], id: &str) -> Result<&'a str, Ad
         .ok_or_else(|| AdapterError::Failed("The selected DCC instance is unavailable".into()))
 }
 
+/// Local gateway process identity shared by target discovery and dispatch.
+/// A sidecar PID is a fallback only when no host identity was reported.
+pub fn local_host_pid(instance: &Value) -> Option<u64> {
+    let host = instance["host"].as_str()?;
+    if host != "localhost" && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        return None;
+    }
+    let mut declared = [&instance["host_pid"], &instance["lifecycle"]["host_pid"]]
+        .into_iter()
+        .filter(|v| !v.is_null());
+    let pid = declared.next().unwrap_or(&instance["pid"]).as_u64()?;
+    if !(1..=u64::from(u32::MAX)).contains(&pid)
+        || declared.any(|value| value.as_u64() != Some(pid))
+    {
+        return None;
+    }
+    Some(pid)
+}
+
+fn verify_host_pid(instance: &Value, pid: Option<u32>) -> Result<(), AdapterError> {
+    if let Some(expected) = pid {
+        if local_host_pid(instance) != Some(expected.into()) {
+            return Err(AdapterError::Failed(
+                "The selected DCC process is no longer available".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn scoped_dcc_instance<'a>(
     instances: &'a [Value],
     app: &str,
     id: &str,
 ) -> Result<(&'a Value, &'a str), AdapterError> {
-    let instance = instances
+    let mut registered = instances
         .iter()
-        .find(|item| item["instance_id"] == id && item["dcc_type"] == app)
-        .ok_or_else(|| {
-            AdapterError::Failed("The DCC instance captured for this turn is unavailable".into())
-        })?;
+        .filter(|item| item["instance_id"] == id && item["dcc_type"] == app);
+    let instance = registered.next().ok_or_else(|| {
+        AdapterError::Failed("The DCC instance captured for this turn is unavailable".into())
+    })?;
+    if registered.next().is_some() {
+        return Err(AdapterError::Failed(
+            "DCC-MCP instance ID is ambiguous".into(),
+        ));
+    }
     let short = instance["instance_short"]
         .as_str()
         .ok_or_else(|| AdapterError::Failed("DCC-MCP instance has no routing prefix".into()))?;
@@ -1406,10 +1452,40 @@ fn skill_name_from_tool_slug(tool_slug: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        failed_gateway_receipt, normalize_base_url, scene_session_context,
-        skill_name_from_tool_slug, verify_dcc_receipt,
+        failed_gateway_receipt, local_host_pid, normalize_base_url, scene_session_context,
+        scoped_dcc_instance, skill_name_from_tool_slug, verify_dcc_receipt, verify_host_pid,
     };
     use serde_json::json;
+
+    #[test]
+    fn a_local_dcc_pin_requires_an_unambiguous_host_process() {
+        let local = json!({"host":"127.0.0.1","pid":900,"host_pid":99});
+        assert_eq!(local_host_pid(&local), Some(99));
+        assert!(verify_host_pid(&local, Some(99)).is_ok());
+        assert!(verify_host_pid(&local, Some(900)).is_err());
+        assert!(
+            verify_host_pid(&json!({"host":"::1","lifecycle":{"host_pid":99}}), Some(99)).is_ok()
+        );
+        for other in [
+            json!({"host":"remote.invalid","host_pid":99}),
+            json!({"host":"localhost","host_pid":99,"lifecycle":{"host_pid":100}}),
+            json!({"host":"localhost","pid":99,"host_pid":"bad"}),
+            json!({"host":"localhost","pid":99,"host_pid":0}),
+            json!({"host":"localhost"}),
+        ] {
+            assert!(verify_host_pid(&other, Some(99)).is_err());
+            assert!(verify_host_pid(&other, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_dcc_instance_ids_with_different_route_prefixes() {
+        let rows = [
+            json!({"dcc_type":"blender","instance_id":"a","instance_short":"one"}),
+            json!({"dcc_type":"blender","instance_id":"a","instance_short":"two"}),
+        ];
+        assert!(scoped_dcc_instance(&rows, "blender", "a").is_err());
+    }
 
     #[test]
     fn rejects_failed_sidecar_and_wrapped_diagnostic_receipts() {

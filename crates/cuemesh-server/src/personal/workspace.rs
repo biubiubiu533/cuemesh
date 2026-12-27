@@ -1,6 +1,7 @@
 use super::types::*;
 use crate::{now, redact_secrets, AppState, ServerError, Sha256};
 use chrono::Utc;
+use chrono_tz::{Tz, TZ_VARIANTS};
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::collections::HashMap;
@@ -40,6 +41,12 @@ pub fn personal_session_id(agent_id: &str) -> String {
 }
 
 pub fn personal_base_dir(state: &AppState) -> PathBuf {
+    personal_base_dir_for_state(state)
+}
+
+/// Resolve the personal base directory from a state, honoring its scoped
+/// override before process-wide environment variables.
+pub(crate) fn personal_base_dir_for_state(state: &AppState) -> PathBuf {
     if let Some(override_dir) = &state.personal_dir_override {
         return override_dir.clone();
     }
@@ -65,17 +72,24 @@ pub fn personal_base_dir(state: &AppState) -> PathBuf {
 }
 
 pub fn workspace_root(state: &AppState, agent_id: &str) -> PathBuf {
-    let base = personal_base_dir(state);
+    personal_base_dir_for_state(state).join(workspace_folder(agent_id))
+}
+
+/// Scope-aware workspace root used by host-level relay configuration.
+pub(crate) fn workspace_root_for_state(state: &AppState, agent_id: &str) -> PathBuf {
+    personal_base_dir_for_state(state).join(workspace_folder(agent_id))
+}
+
+fn workspace_folder(agent_id: &str) -> String {
     let safe_id: String = agent_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let folder = if safe_id.is_empty() {
+    if safe_id.is_empty() {
         "default".to_string()
     } else {
         safe_id
-    };
-    base.join(folder)
+    }
 }
 
 pub fn append_trace_event(
@@ -193,13 +207,26 @@ pub(crate) fn atomic_write_raw(path: &FsPath, content: &str) -> Result<(), Serve
         fs::create_dir_all(parent)
             .map_err(|e| ServerError::InvalidRequest(format!("mkdir failed: {e}")))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, content.as_bytes())
+    // NamedTempFile removes partial writes and failed replacements on drop.
+    // It starts with private permissions on Unix, before receiving any data.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(FsPath::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| ServerError::InvalidRequest(format!("create temporary file failed: {e}")))?;
+    match fs::metadata(path) {
+        Ok(metadata) => tmp
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|e| ServerError::InvalidRequest(format!("set permissions failed: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ServerError::InvalidRequest(format!("metadata failed: {e}"))),
+    }
+    tmp.write_all(content.as_bytes())
         .map_err(|e| ServerError::InvalidRequest(format!("write failed: {e}")))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        ServerError::InvalidRequest(format!("atomic rename failed: {e}"))
-    })?;
+    tmp.persist(path)
+        .map_err(|e| ServerError::InvalidRequest(format!("atomic rename failed: {e}")))?;
     Ok(())
 }
 
@@ -1093,6 +1120,15 @@ pub(crate) fn save_autonomy_tasks(
     atomic_write(&p, &body)
 }
 
+/// Keep sensor updates, check-in receipts and quiet-reply counters from
+/// overwriting one another. Only hold this across synchronous file updates.
+pub(super) fn proactive_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: StdMutex<()> = StdMutex::new(());
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn load_sensor_state(root: &FsPath) -> WorldSensorState {
     let p = root.join("heartbeat_state.json");
     fs::read_to_string(p)
@@ -1122,6 +1158,27 @@ pub fn is_silent_heartbeat_reply(text: &str) -> bool {
 pub(crate) fn schedules_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Validate an optional IANA timezone for a personal schedule and return its
+/// canonical name. Blank means "keep the host's local time".
+pub(crate) fn parse_schedule_timezone(value: Option<&str>) -> Result<Option<String>, ServerError> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let tz: Tz = raw
+        .parse()
+        .or_else(|_| {
+            // `chrono-tz` parses canonical names case-sensitively; accept a
+            // case-insensitive IANA name and normalize it.
+            TZ_VARIANTS
+                .iter()
+                .copied()
+                .find(|variant| variant.name().eq_ignore_ascii_case(raw))
+                .ok_or(())
+        })
+        .map_err(|_| ServerError::InvalidRequest(format!("Unknown IANA timezone '{raw}'")))?;
+    Ok(Some(tz.name().to_string()))
 }
 
 pub(crate) fn load_schedules(root: &FsPath) -> Vec<PersonalScheduleItem> {

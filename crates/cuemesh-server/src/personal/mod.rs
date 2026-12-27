@@ -14,11 +14,14 @@
 //! - `ecosystem`: Unified version & background auto-upgrade service (`dcc-mcp`, `dcc-cua`, `agent-buddy`, `cuemesh`) + flexible user `dcc-mcp` coexistence
 
 pub mod autonomy_api;
+pub(crate) mod connectors;
 pub mod context;
 pub mod ecosystem;
 pub mod github;
+mod installation_store;
 pub mod lanes;
 pub mod memory_api;
+mod reply;
 pub mod scheduler;
 pub mod script_watcher;
 pub mod types;
@@ -40,7 +43,7 @@ pub use workspace::{
 };
 pub(crate) use workspace::{
     atomic_write, ensure_workspace_dirs, file_mtime_iso, load_autonomy_tasks, load_episodes,
-    load_sensor_state, save_autonomy_tasks, save_episodes,
+    load_sensor_state, save_autonomy_tasks, save_episodes, workspace_root_for_state,
 };
 
 use crate::AppState;

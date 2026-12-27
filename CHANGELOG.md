@@ -1,5 +1,154 @@
 # Changelog
 
+## [0.17.0](https://github.com/dcc-mcp/cuemesh/compare/v0.16.0...v0.17.0) (2026-12-25)
+
+
+### Features
+
+* **runtime:** support pi coding agent over native RPC ([bb23287](https://github.com/dcc-mcp/cuemesh/commit/bb232876b6b577c37bc0c6eafce733af3472e8fe))
+
+
+### Bug Fixes
+
+* **runtime:** address pi RPC admission, fencing, framing, and approval review findings ([dae67f9](https://github.com/dcc-mcp/cuemesh/commit/dae67f91f40f2fd896ac32b03f9d35a38589141e))
+
+## [0.16.0](https://github.com/dcc-mcp/cuemesh/compare/v0.15.0...v0.16.0) (2026-12-25)
+
+
+### Features
+
+* **runtime:** use activity-aware idle and absolute timeouts for ACP and Claude CLI turns ([3a2d617](https://github.com/dcc-mcp/cuemesh/commit/3a2d6172c9eff78f7425cd0e7de779f1bf7b9a58))
+* **runtime:** use activity-aware idle and absolute timeouts for ACP and Claude CLI turns ([33f86a1](https://github.com/dcc-mcp/cuemesh/commit/33f86a1f891f8e1e11105d9a19610fbac05b0a1f))
+* **scheduler:** add optional per-runtime concurrency limits ([1dcc6bc](https://github.com/dcc-mcp/cuemesh/commit/1dcc6bce1e01eafca29e7104b1d9feadf20e044f))
+* **scheduler:** add optional per-runtime concurrency limits ([de106aa](https://github.com/dcc-mcp/cuemesh/commit/de106aaace88268166e2f7f7806c2933831a3ebe)), closes [#185](https://github.com/dcc-mcp/cuemesh/issues/185)
+* **scheduler:** hold queued runs while runtime quota is exhausted ([2279681](https://github.com/dcc-mcp/cuemesh/commit/2279681e24eaadee8110e1e8c73bde3303f7395a))
+* **scheduler:** hold queued runs while runtime quota is exhausted ([daa6eee](https://github.com/dcc-mcp/cuemesh/commit/daa6eee5deb626f7c6d599b1c3fb78ea1f6aa209))
+
+
+### Bug Fixes
+
+* **ci:** install rustfmt and normalize PostgreSQL scratch cleanup ([722829f](https://github.com/dcc-mcp/cuemesh/commit/722829f97255467f0a559389670988d596511ba8))
+* **ci:** keep PostgreSQL build progress visible and lighter ([1a26326](https://github.com/dcc-mcp/cuemesh/commit/1a26326b148abe9bae67fad23b9adad723bde710))
+* **runtime:** avoid ACP session table lock inversion on timeout and close ([2e7f286](https://github.com/dcc-mcp/cuemesh/commit/2e7f286cbf57684fa1a99905f1cf3904b7dc62fa))
+* **runtime:** repair ACP and Claude CLI turn timeout lifecycle and formatting ([a5321bb](https://github.com/dcc-mcp/cuemesh/commit/a5321bbd2eaab6f57530e457316ba3997a64c0e8))
+* **scheduler:** evaluate rate-limit holds before claim and guard updates ([18bf48d](https://github.com/dcc-mcp/cuemesh/commit/18bf48daea16681c42b12d38b80fe147cddde27e))
+* **scheduler:** resolve runtime capacity claim, isolation, Postgres, and reload bugs ([82e4065](https://github.com/dcc-mcp/cuemesh/commit/82e40653b80344c1261c06a0ad9dcb247f461b84))
+* **server:** bound ACP cancel write and terminate process before recording timeout ([74669b6](https://github.com/dcc-mcp/cuemesh/commit/74669b63cb2e08534e7d8f7e2854063936909419))
+* **test:** select one cargo executable in PostgreSQL harness ([f299d12](https://github.com/dcc-mcp/cuemesh/commit/f299d129fef4503b435275cf9df066edf7f38c07))
+
+## [0.15.0](https://github.com/dcc-mcp/cuemesh/compare/v0.14.1...v0.15.0) (2026-12-24)
+
+
+### Features
+
+* **runtime:** reclaim delivered task-owned Git worktrees ([0dc36f2](https://github.com/dcc-mcp/cuemesh/commit/0dc36f244c653fd728148e4366bdf0ff03c4b164))
+* **runtime:** reclaim delivered task-owned Git worktrees ([9ce78ca](https://github.com/dcc-mcp/cuemesh/commit/9ce78ca00c43f357d201869418d6a2ed1f5456eb))
+* **scheduler:** allow explicit IANA timezone on agent prompt schedules ([#167](https://github.com/dcc-mcp/cuemesh/issues/167)) ([4175957](https://github.com/dcc-mcp/cuemesh/commit/4175957c362446abfa3b2b04eb0d92e1cd01d9c6))
+
+
+### Bug Fixes
+
+* add version-aware daemon takeover ([be1ebee](https://github.com/dcc-mcp/cuemesh/commit/be1ebeeee0310adf9c3a44bb36fc7d38ec21eab1))
+* add version-aware daemon takeover ([7e01b9f](https://github.com/dcc-mcp/cuemesh/commit/7e01b9fe5513a2a884d65f9da6aafcbb8fd365b3))
+* bound daemon cleanup and compare resolved launch paths ([5df4f39](https://github.com/dcc-mcp/cuemesh/commit/5df4f3953d99378cd2fef2dc3a50889fa1bc8305))
+* **e2e:** rewrite prerelease versions in copied lockfile ([25b989e](https://github.com/dcc-mcp/cuemesh/commit/25b989e98a6950b513d2162a00e5fdfacece680d))
+* **live-call:** classify unsupported Codex before numeric auth checks ([fd3a3ee](https://github.com/dcc-mcp/cuemesh/commit/fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf))
+* **live-call:** reject stale Codex CLI and enable realtime thread feature ([431abf7](https://github.com/dcc-mcp/cuemesh/commit/431abf722e50865c61b1c893d1b139a5ac7e8693))
+* **runtime:** close fail-open worktree reclaim and delivery proof gaps ([5c024ec](https://github.com/dcc-mcp/cuemesh/commit/5c024ec5f7979147458ffbbb497982b2d3379294))
+* **runtime:** fail closed on worktree ownership and artifact containment ([9d4b777](https://github.com/dcc-mcp/cuemesh/commit/9d4b777d0d8a936f992957cc0b7f6a32826854b4))
+* **runtime:** harden worktree registration, ownership checks and report scanning ([46b30de](https://github.com/dcc-mcp/cuemesh/commit/46b30de68e4c8f205c2dfe85fe76fc58d4c5f1d4))
+* verify daemon ownership and drain active runs before takeover ([8e9d538](https://github.com/dcc-mcp/cuemesh/commit/8e9d538642fe13b4b25a5da8a8882b56ded29461))
+
+## [0.14.1](https://github.com/dcc-mcp/cuemesh/compare/v0.14.0...v0.14.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **plugins:** derive effective capability from live surfaces ([6f9947c](https://github.com/dcc-mcp/cuemesh/commit/6f9947cf4e26b8ed594e0bb155804fc59b7d2552))
+
+## [0.14.0](https://github.com/dcc-mcp/cuemesh/compare/v0.13.0...v0.14.0) (2026-12-20)
+
+
+### Features
+
+* add opt-in batch speech providers and audio routes ([a828925](https://github.com/dcc-mcp/cuemesh/commit/a8289251463112ec504b0495f5fb2849ef98fde9))
+* add opt-in batch speech providers and audio routes ([fb08913](https://github.com/dcc-mcp/cuemesh/commit/fb0891383a5c83b58cffb9c3b56c20d38c354186))
+* add pinned service reads to the Python SDK ([987c0b6](https://github.com/dcc-mcp/cuemesh/commit/987c0b663d514d947b3f8ab9ed15ba3444aef4e5))
+* bind dictated DCC requests and corrections to verified runs ([c69b615](https://github.com/dcc-mcp/cuemesh/commit/c69b615c5b159a494de1fa6a40c5258b963fde1e))
+* bind live calls and pending approvals to the selected DCC process ([4e284fc](https://github.com/dcc-mcp/cuemesh/commit/4e284fce2f77eff8776b63f6b9389d7521668763))
+* bind live calls and pending approvals to the selected DCC process ([4fa7716](https://github.com/dcc-mcp/cuemesh/commit/4fa7716712069febf83831ddef333d86c8c577aa))
+* pin and verify artifact reports in the Python SDK ([6337b9d](https://github.com/dcc-mcp/cuemesh/commit/6337b9d194bb259e769484417366f4978726d403))
+* pin and verify artifact reports in the Python SDK ([a215f70](https://github.com/dcc-mcp/cuemesh/commit/a215f7036014724d5c6b196dec2eb3d4fbf2ea9a))
+
+
+### Bug Fixes
+
+* admit channel prompts with their session binding and skip redeliveries ([a733c30](https://github.com/dcc-mcp/cuemesh/commit/a733c3051ec9def4654348319cacad62beaba4b3))
+* align voice approval options and keep gateway checks outside call locks ([e38d00d](https://github.com/dcc-mcp/cuemesh/commit/e38d00d644dc0dac88b5c5b2c735cf18355f25a4))
+* close isolated live calls on revoke ([03b3ed4](https://github.com/dcc-mcp/cuemesh/commit/03b3ed461e523815b974f7901ef3044964ea8fd3))
+* commit channel inbox markers with their queued tasks ([0373eb2](https://github.com/dcc-mcp/cuemesh/commit/0373eb2df1140fab7f619716c921e147f3e232c9))
+* defer and revalidate personal DCC reminders ([a274561](https://github.com/dcc-mcp/cuemesh/commit/a274561e8758818ec4ab9c3024dcac89ae211f65))
+* defer and revalidate personal DCC reminders ([7d8c8d3](https://github.com/dcc-mcp/cuemesh/commit/7d8c8d334ad6a0294133c934e3f31fd0cc76a7b3))
+* isolate live calls and add interrupt contract ([d2fde07](https://github.com/dcc-mcp/cuemesh/commit/d2fde078a4f5b29d4eefc6b793f05ee84f043f15))
+* isolate live calls and add interrupt contract ([3c08ae1](https://github.com/dcc-mcp/cuemesh/commit/3c08ae17671097b4e8f4885e8d1866a220bda158))
+* isolate WeChat queues and WeCom replies by account ([eef5ea6](https://github.com/dcc-mcp/cuemesh/commit/eef5ea69101f2e2d1d888b814d58ccb418afd559))
+* isolate WeChat queues and WeCom replies by account ([93ea27d](https://github.com/dcc-mcp/cuemesh/commit/93ea27d5df3925b6774158b1fa850cba3c9d3dc7))
+* isolate WeCom connections by account ([97504ca](https://github.com/dcc-mcp/cuemesh/commit/97504ca1a61bb82477dacc17699b5a4286b54609))
+* **issues:** preserve external search terms ([55732ae](https://github.com/dcc-mcp/cuemesh/commit/55732aec4c0c2c7970095c7a72bbd1c157f2fbc8))
+* **issues:** preserve retention ordering ([34b7d3f](https://github.com/dcc-mcp/cuemesh/commit/34b7d3f53a159de358c8afafbfb3b6a75dee67a9))
+* keep channel admission alive across reconnects ([e593625](https://github.com/dcc-mcp/cuemesh/commit/e593625c8dc30db349cdb09bc91b170517c15d4f))
+* keep managed workers running when a personal dispatcher stops ([c982dbb](https://github.com/dcc-mcp/cuemesh/commit/c982dbb818ddab6f2a2c21dcb9e4434dfea54b30))
+* keep managed workers running when a personal dispatcher stops ([dc36ca1](https://github.com/dcc-mcp/cuemesh/commit/dc36ca14e0c6f052b724bf45db81463950509337))
+* keep manifest WeCom connectors account-owned ([c015674](https://github.com/dcc-mcp/cuemesh/commit/c015674df0650f0489abb4204e3e1beb80021eb4))
+* keep voice decisions bound to the correct option and call ([ee313b9](https://github.com/dcc-mcp/cuemesh/commit/ee313b926f190a68b097a2a879e7a7dd7194266f))
+* make service database upgrades atomic and version-aware ([89c1630](https://github.com/dcc-mcp/cuemesh/commit/89c16303c50781805a555b9474d826b126bf4c9e))
+* make service database upgrades atomic and version-aware ([0a3f775](https://github.com/dcc-mcp/cuemesh/commit/0a3f775236eb411f931e8d53e8db60b411da7530))
+* preserve live replies during interrupt races ([0080f9b](https://github.com/dcc-mcp/cuemesh/commit/0080f9bfc58df5317b123ea1d06ebb0c6df5bb3d))
+* preserve pairing state and installations across concurrent failures ([3c482cb](https://github.com/dcc-mcp/cuemesh/commit/3c482cb66b98655599dee593e97b5f4b7f528e89))
+* preserve SQLite feature migrations after schema upgrades ([1d71f49](https://github.com/dcc-mcp/cuemesh/commit/1d71f49b93b27420187b501db2f89c8f9911759b))
+* prevent automatic check-ins from changing personal memory ([b036dba](https://github.com/dcc-mcp/cuemesh/commit/b036dba05eb5031eaaaff3aa0025b1fd18ceb6f0))
+* publish service readiness after database checks ([eae785a](https://github.com/dcc-mcp/cuemesh/commit/eae785a00a46a443bbbddb28dfeaefcf09bb3fcc))
+* reject stale and conflicting WeChat and WeCom pairing receipts ([eb839f6](https://github.com/dcc-mcp/cuemesh/commit/eb839f691858f8fd5477075875943d4d1da98d9e))
+* reject stale and conflicting WeChat and WeCom pairing receipts ([009fdd3](https://github.com/dcc-mcp/cuemesh/commit/009fdd32fef741e90f09db3907f0e71ed8c70272))
+* reserve dispatcher lane names for coordination runs ([573a78d](https://github.com/dcc-mcp/cuemesh/commit/573a78d8d1817e53fb5746e5f6ab2ceb4f0c699f))
+* retain and verify the selected DCC process for queued turns ([9bcce48](https://github.com/dcc-mcp/cuemesh/commit/9bcce48dccdab99abd93e042e4f9e312ead8f74f))
+* retain and verify the selected DCC process for queued turns ([#145](https://github.com/dcc-mcp/cuemesh/issues/145)) ([f205a86](https://github.com/dcc-mcp/cuemesh/commit/f205a8655946cb3e12c9443d3a45faf7bda934a8))
+* return the original subagent run on assignment replay ([b542706](https://github.com/dcc-mcp/cuemesh/commit/b542706b1f0add4a2a8e917ca358732f3efebcd6))
+* return the original subagent run on assignment replay ([da4816d](https://github.com/dcc-mcp/cuemesh/commit/da4816d48a637e36757973b1f0a0e9746ea20142))
+* revoke pending WeChat and WeCom replies when connections close ([d061f4e](https://github.com/dcc-mcp/cuemesh/commit/d061f4e1ba03aa19e0bf1496d92e583afda46668))
+* revoke pending WeChat and WeCom replies when connections close ([d061f4e](https://github.com/dcc-mcp/cuemesh/commit/d061f4e1ba03aa19e0bf1496d92e583afda46668))
+* revoke pending WeChat and WeCom replies when connections close ([8e22d41](https://github.com/dcc-mcp/cuemesh/commit/8e22d41800f2acd6f2f296a9a8813b552d32bc13))
+* scope WeCom connections by owning account ([a06b666](https://github.com/dcc-mcp/cuemesh/commit/a06b6660f7289aecef87a7011077168a7f4c6f7d))
+* stop denied WeChat deliveries and validate reply receipts ([ba19578](https://github.com/dcc-mcp/cuemesh/commit/ba1957871bac801d5b02d8568a2e1b230601b9bc))
+* stop denied WeChat deliveries and validate reply receipts ([4dea03c](https://github.com/dcc-mcp/cuemesh/commit/4dea03cddf152a80f9db730d20b0d993dcc5971e))
+
+
+### Performance Improvements
+
+* **issues:** index records and scope detail hydration ([1732661](https://github.com/dcc-mcp/cuemesh/commit/17326614b451feedeed8e1a981ee410a6746274c))
+
+## [0.13.0](https://github.com/dcc-mcp/cuemesh/compare/v0.12.0...v0.13.0) (2026-12-19)
+
+
+### Features
+
+* accept follow-ups without cancellation and report delegated results ([88a88b2](https://github.com/dcc-mcp/cuemesh/commit/88a88b2b8702eb156aae963803aa296d7a9c5f5b))
+* bridge verified managed delegations to the desktop companion ([d3cf098](https://github.com/dcc-mcp/cuemesh/commit/d3cf0988a470c269bc1be2543dbfdd26767675e7))
+* expose binding-scoped usage to desktop apps ([fce055e](https://github.com/dcc-mcp/cuemesh/commit/fce055e08c9a4bd3cc49085757372a3f98a5053a))
+* harden gateway isolation and package Windows preview ([ada889c](https://github.com/dcc-mcp/cuemesh/commit/ada889c0e5a0d3624a2038720e70d8f1a856b326))
+* integrate scoped service gateway and agent clients ([df0f3db](https://github.com/dcc-mcp/cuemesh/commit/df0f3dbe35fa6ac1db4e95c0b4f9d225d3be3e74))
+* integrate scoped service gateway and desktop extension clients ([#124](https://github.com/dcc-mcp/cuemesh/issues/124)) ([1e99df3](https://github.com/dcc-mcp/cuemesh/commit/1e99df3681deaca7636c6f8b28624764f5de1975))
+* preserve running work and return delegated results to the parent ([ff894b8](https://github.com/dcc-mcp/cuemesh/commit/ff894b895ec933402aad35d0cb7c16bfed0bd8c1))
+
+
+### Bug Fixes
+
+* anchor companion events to the owning workbench ([cf1f432](https://github.com/dcc-mcp/cuemesh/commit/cf1f432386647f130b8e648d18fb8a760c5c2f68))
+* keep idle dispatch queues independent of session table locks ([509b68b](https://github.com/dcc-mcp/cuemesh/commit/509b68b0ae8f30b91c159c4f9c0076abe80377db))
+* reserve gateway metering capacity before dispatch ([074eaf3](https://github.com/dcc-mcp/cuemesh/commit/074eaf3b728d46d97152ae5af37c8fca6b4094ae))
+* skip empty steering queue scans ([453c51b](https://github.com/dcc-mcp/cuemesh/commit/453c51b5ecd77869e35eb9b53b2199ac4decae0e))
+* verify runtime receipts and preserve queued handoff results ([81e7d2e](https://github.com/dcc-mcp/cuemesh/commit/81e7d2e63c8d2cbf7ceca3673692bf1861d68be3))
+
 ## [0.12.0](https://github.com/dcc-mcp/cuemesh/compare/v0.11.1...v0.12.0) (2026-12-18)
 
 

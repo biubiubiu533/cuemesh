@@ -126,6 +126,9 @@ Reusing a run idempotency key with a different context returns a conflict.
 
 ### Voice dictation & Live Call input modality metadata
 
+The full Live Call transport contract is documented in
+[live-calls.md](live-calls.md).
+
 Any client performing speech-to-text dictation (Desktop, Web, Mobile, or DCC
 sidebar) or Live Voice Calls may attach typed input-modality metadata on
 `context.attrs` (either with `kind: "voice"` or alongside another source kind
@@ -227,8 +230,21 @@ any event and 30 minutes absolute; `CUEMESH_CODEX_IDLE_TIMEOUT_MS` and
 `CUEMESH_CODEX_TIMEOUT_MS` override them. Codex sends nothing between a tool
 call's start and completion, so while a command, MCP, file or web-search call is
 open the silence limit is 15 minutes (`CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS`,
-never below the idle limit and never above the absolute limit). The Claude CLI path uses
-`CUEMESH_CLAUDE_TIMEOUT_MS` for its per-request limit.
+never below the idle limit and never above the absolute limit).
+
+Managed stdio ACP and Claude CLI turns use the same activity-aware model:
+120 s idle, 30 minutes absolute, and 15 minutes silence while a tool call is
+open. Every runtime event for the session resets the idle limit, and both
+limits pause while a turn waits for an approval or user input so the approval
+TTL stays authoritative for the wait itself. Explicit overrides are
+`CUEMESH_CLAUDE_IDLE_TIMEOUT_MS`, `CUEMESH_CLAUDE_TOOL_IDLE_TIMEOUT_MS`, and
+`CUEMESH_CLAUDE_TIMEOUT_MS` (the absolute limit, previously the fixed
+per-request limit; remote HTTP ACP endpoints retain the 300 s default and
+`CUEMESH_CLAUDE_TIMEOUT_MS` per-request override). On timeout the run records `prompt.timed_out` with
+`timeout` (`idle` or `absolute`) and `produced_output`, asks the ACP runtime to
+cancel via `session/cancel`, and terminates only that runtime process. A
+timeout of an interrupted dispatched prompt still requires reconciliation
+rather than an automatic retry.
 
 `GET /api/v1/agents/{id}/run-options` provides the available `models`, `tiers`,
 `efforts`, optional `model_labels`, and the `fast_models` allowlist. A Claude
@@ -339,6 +355,18 @@ The fields make the source channel, conversation thread, worker instance, and
 declared ACP working directory visible to a frontend. `lease_owner` remains the
 current lease and is cleared when the task leaves the running state.
 
+Optional concurrency limits can be declared per agent or custom runtime as
+`max_concurrent_runs`, overridden per agent via `PATCH /api/v1/agents/{id}`, or
+supplied as `scheduler_concurrency` in `PATCH /api/v1/settings/preferences`
+(positive integers, or `null` to clear an override; read back via
+`GET /api/v1/settings/preferences` and `GET /api/v1/runtimes`). With no limit
+configured, scheduling is unchanged. When a runtime or agent permit pool is
+full, the scheduler skips saturated tasks without claiming them and continues
+claiming other eligible tasks. Skipped tasks remain queued and expose
+`waiting_reason: "waiting_for_runtime_capacity"`; `GET /api/v1/scheduler`
+reports account-scoped `runtime_capacity` (`runtime`, `limit`, `active`) and
+`waiting_for_runtime_capacity` task ids.
+
 Tasks are claimed through an atomic lease. Multiple CueMesh instances can use
 one shared database. The task response exposes `lease_owner` while work is
 running, and the scheduler leaves another instance's active lease intact.
@@ -415,17 +443,30 @@ POST /api/v1/approvals/{approval_id}
 
 Channels reuse the same agent/session model. A frontend can render channel
 status from `GET /api/v1/channels` and send through
-`POST /api/v1/channels/{id}/messages`. Feishu and WeCom inbound events enter
-through their signed backend routes and do not require a separate frontend
-protocol.
+`POST /api/v1/channels/{id}/messages`. For WeCom WebSocket replies, include
+the CueMesh `session_id` with `text`. A missing ID or a channel disconnected
+for this account returns 400. A connected channel returns 409 if its latest
+callback belongs to another session or no callback has arrived since reconnect.
+Automatic replies keep the original request and stream IDs for each turn.
+After reconnect, wait for a fresh callback in the same session before sending
+a manual reply. Never retry a conflict against a different session.
+
+The personal WeChat iLink bridge posts normalized events to
+`POST /api/v1/channels/{id}/ingress`. Use the same CueMesh account to submit
+an event and read its run. Replays reuse a run within that account, channel
+and conversation. The separate signed WeCom HTTP route deduplicates events
+per account and channel. A revoked account token returns 401 even when the
+service permits anonymous loopback access.
 
 WeCom chat IDs and Feishu reply targets are bound to agent sessions in SQLite.
 A restarted service can reopen the same CueMesh conversation and its history.
 
 Each channel includes a redacted `status` object with `configured`,
 `transport`, and `connected`. It never returns secret values. WebSocket
-channels report `connected` only after the CueMesh process has an active
-connection to the platform.
+channels report `connected` only for the account that owns the active
+connection. Both `GET /api/v1/channels` and `GET /api/v1/connections` show
+this account-specific status. A manifest-configured WeCom socket belongs to
+the default owner.
 
 See the [extension API](extensions.md) for plugin search, remote MCP bindings,
 and `POST /api/v1/channels/{id}/ingress` for external bridges. A completed

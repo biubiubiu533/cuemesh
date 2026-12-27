@@ -78,6 +78,25 @@ pub struct PersonalScheduleItem {
     pub schedule_expr: String,
     pub prompt: String,
     pub target_dcc: Option<String>,
+    /// Optional IANA timezone for the five-field cron expression; `None` uses
+    /// the host's local time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Optional opt-out from the scheduler's quota rate-limit hold.
+    #[serde(
+        default,
+        alias = "ignoreRateLimitHold",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_rate_limit_hold: Option<bool>,
+    /// Optional ordered fallback runtime/agent IDs for runs dispatched by this
+    /// schedule when the primary runtime cannot start safely.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::runtime_fallback::deserialize_optional_runtimes"
+    )]
+    pub runtime_fallback: Option<Vec<String>>,
     pub enabled: bool,
     pub created_at: String,
     pub last_run_at: Option<String>,
@@ -168,8 +187,11 @@ pub struct ScriptWatcherLastRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProactiveConfig {
     pub enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_on_delta: bool,
+    /// Optional application to watch for an offline-to-online transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dcc: Option<String>,
     #[serde(default = "default_true")]
     pub silent_when_ok: bool,
     pub interval_minutes: u64,
@@ -191,6 +213,7 @@ impl Default for ProactiveConfig {
             // explicitly enabled by the user.
             enabled: false,
             auto_on_delta: false,
+            target_dcc: None,
             silent_when_ok: true,
             interval_minutes: 30,
             quiet_start_hour: Some(23),
@@ -223,6 +246,8 @@ pub struct AutonomousTaskItem {
     pub goal: String,
     #[serde(default = "default_trigger_kind")]
     pub trigger_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dcc: Option<String>,
     #[serde(default = "default_pending_status")]
     pub status: String,
     #[serde(default = "default_normal_priority")]
@@ -240,11 +265,24 @@ pub struct AutonomousTaskItem {
     pub last_result: Option<String>,
 }
 
+/// One outstanding change per personal workspace. Store identities, never task prompts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDccDelta {
+    pub key: String,
+    pub baseline: String,
+    pub task_keys: std::collections::BTreeSet<String>,
+    pub target_dcc: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorldSensorState {
     pub checked_at: String,
     pub live_dcc_signature: String,
     pub live_dcc_count: usize,
+    #[serde(default)]
+    pub live_dcc_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_dcc_delta: Option<PendingDccDelta>,
     pub memory_lines: usize,
     pub pending_autonomy_tasks: usize,
     pub last_delta: Option<String>,

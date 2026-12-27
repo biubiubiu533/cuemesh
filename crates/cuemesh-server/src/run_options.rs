@@ -11,22 +11,14 @@ pub(super) struct RunOptions {
     pub(super) permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) skill_ids: Option<Vec<String>>,
+    /// Opt out of the scheduler's rate-limit hold for an interactive turn.
+    #[serde(alias = "ignoreRateLimitHold", skip_serializing_if = "Option::is_none")]
+    pub(super) ignore_rate_limit_hold: Option<bool>,
 }
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
 const EFFORT: &[&str] = &[
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-const PERMISSION_MODES: &[&str] = &[
-    "auto",
-    "approval",
-    "default",
-    "acceptEdits",
-    "plan",
-    "bypassPermissions",
-    "read-only",
-    "workspace-write",
-    "danger-full-access",
 ];
 
 fn allowed_models(
@@ -118,7 +110,7 @@ pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
     let Some(entrypoint) = agent.entrypoints.get("acp") else {
         return json!({"models": [], "efforts": [], "tiers": []});
     };
-    if codex_app_server::matches(entrypoint) {
+    if codex_app_server::matches(entrypoint) || pi_rpc::matches(entrypoint) {
         let models = if entrypoint
             .extra
             .get("models")
@@ -184,15 +176,15 @@ impl RunOptions {
             && self.tier.is_none()
             && self.permission_mode.is_none()
             && self.skill_ids.is_none()
+            && self.ignore_rate_limit_hold.is_none()
         {
             return Ok(None);
         }
         if let Some(mode) = self.permission_mode.as_deref() {
-            if !PERMISSION_MODES.contains(&mode) {
-                return Err(ServerError::InvalidRequest(format!(
-                    "Unsupported permission_mode '{mode}'"
-                )));
-            }
+            runtime_policy::validate_run_permission_mode(
+                runtime_policy::PolicyProvider::ModelApi,
+                mode,
+            )?;
         }
         if let Some(model) = self.model.as_deref() {
             if model.is_empty()
@@ -260,22 +252,22 @@ impl RunOptions {
             && self.tier.is_none()
             && self.permission_mode.is_none()
             && self.skill_ids.is_none()
+            && self.ignore_rate_limit_hold.is_none()
         {
             return Ok(None);
         }
         if let Some(mode) = self.permission_mode.as_deref() {
-            if !PERMISSION_MODES.contains(&mode) {
-                return Err(ServerError::InvalidRequest(format!(
-                    "Unsupported permission_mode '{mode}'"
-                )));
-            }
+            runtime_policy::validate_run_permission_mode(
+                runtime_policy::PolicyProvider::for_entrypoint(entrypoint),
+                mode,
+            )?;
         }
         let has_model_or_effort_opts = self.model.is_some()
             || self.effort.is_some()
             || self.tier.is_some()
             || self.skill_ids.is_some();
         if has_model_or_effort_opts {
-            if codex_app_server::matches(entrypoint) {
+            if codex_app_server::matches(entrypoint) || pi_rpc::matches(entrypoint) {
                 if let Some(model) = self.model.as_deref() {
                     if model.is_empty()
                         || model.starts_with('-')
@@ -368,31 +360,12 @@ impl RunOptions {
     }
 
     pub(super) fn claude_permission_mode(&self) -> Option<&'static str> {
-        match self.permission_mode.as_deref()? {
-            "auto" | "danger-full-access" | "bypassPermissions" => Some("bypassPermissions"),
-            "approval" | "default" => Some("default"),
-            "workspace-write" | "acceptEdits" => Some("acceptEdits"),
-            "read-only" | "plan" => Some("plan"),
-            _ => None,
-        }
+        runtime_policy::validate_claude_permission_mode(self.permission_mode.as_deref()?).ok()
     }
 
     pub(super) fn codex_sandbox_mode(&self) -> Option<&'static str> {
-        match self.permission_mode.as_deref()? {
-            "read-only" | "plan" => Some("read-only"),
-            "approval" | "workspace-write" | "acceptEdits" | "default" => Some("workspace-write"),
-            "auto" | "danger-full-access" | "bypassPermissions" => Some("danger-full-access"),
-            _ => None,
-        }
-    }
-
-    pub(super) fn codex_approval_policy(&self) -> Option<&'static str> {
-        match self.permission_mode.as_deref()? {
-            "auto" | "danger-full-access" | "bypassPermissions" => Some("never"),
-            "approval" | "workspace-write" | "acceptEdits" | "default" | "read-only" | "plan" => {
-                Some("on-request")
-            }
-            _ => None,
-        }
+        runtime_policy::map_codex_permission_mode(self.permission_mode.as_deref()?)
+            .ok()
+            .map(|(sandbox, _)| sandbox)
     }
 }

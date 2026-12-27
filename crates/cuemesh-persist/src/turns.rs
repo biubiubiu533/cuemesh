@@ -3,7 +3,8 @@ use super::*;
 pub(super) const TASK_COLUMNS: &str =
     "id, session_id, agent_id, kind, source, thread_id, worker_id,
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
-    last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation";
+    last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation,
+    waiting_reason";
 
 const BLOCKED_BY_PREDECESSOR: &str =
     "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
@@ -21,7 +22,7 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0)"
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22)"
         ),
         params![
             task.id,
@@ -44,7 +45,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             task.updated_at,
             task.completed_at,
             task.options_json,
-            task.context
+            task.context,
+            task.waiting_reason
         ],
     )?;
     Ok(())
@@ -84,7 +86,7 @@ fn task_event_id(task: &TaskRecord, kind: &str) -> String {
     format!("evt_{}_{kind}_{}", task.id, task.attempts)
 }
 
-fn task_event(
+pub(super) fn task_event(
     connection: &Connection,
     task: &TaskRecord,
     kind: &str,
@@ -208,8 +210,164 @@ pub(super) fn enqueue(
     admission: Option<&crate::goals::Admission>,
     handoff: Option<&NewHandoff>,
 ) -> Result<(TaskRecord, bool), PersistError> {
-    let parent = admission.and_then(|a| a.parent.as_ref());
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    enqueue_in(transaction, task, idempotency, admission, handoff, None)
+}
+
+fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate),
+        chrono::DateTime::parse_from_rfc3339(baseline),
+    ) {
+        (Ok(candidate), Ok(baseline)) => candidate > baseline,
+        _ => candidate > baseline,
+    }
+}
+
+fn has_fresh_start_after(
+    connection: &Connection,
+    session_id: &str,
+    created_at: &str,
+) -> Result<bool, PersistError> {
+    let mut stmt = connection.prepare(
+        "SELECT created_at FROM events WHERE session_id=?1 AND event_type='session.fresh_start'",
+    )?;
+    for row in stmt.query_map(params![session_id], |row| row.get::<String>(0))? {
+        if is_timestamp_after(&row?, created_at) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve an existing receipt inside the admission write reservation, replaying
+/// its run and session provenance only when the submitted goal, parent lineage,
+/// options and schedule all match. A fingerprint mismatch is a 409, never a new
+/// run, even when the live DCC check could not complete.
+pub(super) fn replay(
+    connection: &mut Connection,
+    task: &TaskRecord,
+    key: &str,
+    fingerprint: &str,
+    admission: &crate::goals::Admission,
+    harness_id: Option<String>,
+    default_model: Option<String>,
+) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = transaction
+        .query_row(
+            "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id=?1 AND key=?2",
+            params![task.session_id, key],
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .optional()?;
+    let Some((id, previous)) = receipt else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    // The submitted content, options, context, schedule and explicit goal are
+    // covered by the fingerprint computed on the normal admission path.
+    if previous != fingerprint {
+        return Err(PersistError::Conflict(
+            "idempotency key already used for a different run",
+        ));
+    }
+    if let Some((parent, policy)) = admission.parent.as_ref() {
+        crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
+    }
+    let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
+    let session_id = existing.session_id.clone().unwrap_or_default();
+    let (_, stored) = read_settings(&transaction, &provenance::provenance_key(&session_id))?;
+    if let Some(bound) = provenance::extract_binding(&stored) {
+        transaction.commit()?;
+        return Ok(Some((existing, Some(bound))));
+    }
+    // An explicit Start Fresh reset clears session provenance so the next new
+    // turn captures post-reset settings; replaying a pre-reset receipt must not
+    // resurrect the pre-reset binding.
+    if has_fresh_start_after(&transaction, &session_id, &existing.created_at)? {
+        transaction.commit()?;
+        return Ok(Some((existing, None)));
+    }
+    // The receipt carries the original task's immutable configuration. Bind the
+    // session's write-once provenance to it if the first request failed after
+    // committing, so a later turn cannot capture its own settings instead.
+    let options = existing
+        .options_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let text_option = |field: &str| {
+        options
+            .as_ref()
+            .and_then(|options| options.get(field))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let binding = provenance::SessionProvenance {
+        schema_version: provenance::PROVENANCE_SCHEMA_VERSION,
+        session_id,
+        agent_id: existing.agent_id.clone(),
+        harness_id,
+        model: text_option("model")
+            .or_else(|| default_model.filter(|value| !value.trim().is_empty())),
+        effort: text_option("effort"),
+        permission_mode: text_option("permission_mode"),
+        project_dir: existing.execution_dir.clone(),
+        bound_at: existing.created_at.clone(),
+    };
+    provenance::bind_in(&transaction, &existing, &binding)?;
+    transaction.commit()?;
+    Ok(Some((existing, Some(binding))))
+}
+
+pub(super) fn remember_event(
+    connection: &Connection,
+    channel: &str,
+    event: &str,
+) -> Result<bool, PersistError> {
+    let changed = connection.execute(
+        "INSERT INTO channel_inbox(channel_id, platform_event_id, processed_at)
+         VALUES (?1, ?2, ?3) ON CONFLICT(channel_id, platform_event_id) DO NOTHING",
+        params![channel, event, Utc::now().to_rfc3339()],
+    )?;
+    Ok(changed == 1)
+}
+
+pub(super) fn enqueue_channel(
+    connection: &mut Connection,
+    channel: &str,
+    event: &str,
+    task: &TaskRecord,
+    idempotency: (&str, &str),
+    binding: &provenance::SessionProvenance,
+) -> Result<Option<TaskRecord>, PersistError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !remember_event(&transaction, channel, event)? {
+        return Ok(None);
+    }
+    // Admission failures roll back both records. A retry must not re-send an
+    // existing task's output even if its inbox marker was previously missing.
+    let (stored, fresh) = enqueue_in(
+        transaction,
+        task,
+        Some(idempotency),
+        None,
+        None,
+        Some(binding),
+    )?;
+    Ok(fresh.then_some(stored))
+}
+
+fn enqueue_in(
+    transaction: db::Transaction<'_>,
+    task: &TaskRecord,
+    idempotency: Option<(&str, &str)>,
+    admission: Option<&crate::goals::Admission>,
+    handoff: Option<&NewHandoff>,
+    binding: Option<&provenance::SessionProvenance>,
+) -> Result<(TaskRecord, bool), PersistError> {
+    let parent = admission.and_then(|a| a.parent.as_ref());
     if let Some((key, fingerprint)) = idempotency {
         let receipt = |row: &db::Row<'_, '_>| -> rusqlite::Result<(String, String)> {
             Ok((row.get(0)?, row.get(1)?))
@@ -296,6 +454,9 @@ pub(super) fn enqueue(
             params![task.session_id, key, fingerprint, task.id],
         )?;
     }
+    if let Some(binding) = binding {
+        provenance::bind_in(&transaction, task, binding)?;
+    }
     transaction.commit()?;
     Ok((task.clone(), true))
 }
@@ -375,11 +536,16 @@ pub(super) fn finish(
     if current == "cancel_requested" {
         task.status = "cancelled".into();
         task.last_error = None;
+        task.waiting_reason = None;
         task.completed_at = Some(task.updated_at.clone());
+    }
+    if task.completed_at.is_some() {
+        task.waiting_reason = None;
     }
     if matches!(task.status.as_str(), "retry_wait" | "failed" | "cancelled")
         && started(&transaction, &task)?
-        && !(task.status == "failed" && confirmed_provider_failure(&transaction, &task)?)
+        && (task.needs_reconciliation()
+            || !(task.status == "failed" && confirmed_provider_failure(&transaction, &task)?))
     {
         mark_uncertain(&mut task);
     }
@@ -433,6 +599,7 @@ pub(super) fn stop_for_goal(
     let mut refused = task.clone();
     refused.status = "cancelled".into();
     refused.last_error = Some(format!("{}:{reason}", crate::goals::GOAL_LIMIT_ERROR));
+    refused.waiting_reason = None;
     refused.updated_at = at.into();
     refused.completed_at = Some(at.into());
     refused.lease_until = None;
@@ -476,6 +643,7 @@ pub(super) fn cancel_one(
         "queued" | "retry_wait" => {
             task.status = "cancelled".into();
             task.last_error = None;
+            task.waiting_reason = None;
             task.updated_at = at.into();
             task.completed_at = Some(at.into());
             task.lease_until = None;
@@ -497,8 +665,19 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
     let mut statement = connection.prepare(
         "SELECT id FROM tasks WHERE (status IN ('running', 'cancel_requested')
          AND (lease_until IS NULL OR lease_until <= ?1)) OR (status IN ('retry_wait','queued') AND attempts>0 AND kind<>'team'
-         AND EXISTS(SELECT 1 FROM events WHERE event_type='prompt.started' AND session_id=tasks.session_id
-                    AND json_extract(data_json,'$.run_id')=tasks.id))"
+         AND EXISTS(
+             SELECT 1 FROM events AS started
+             WHERE started.event_type='prompt.started' AND started.session_id=tasks.session_id
+               AND json_extract(started.data_json,'$.run_id')=tasks.id
+               AND NOT EXISTS(
+                   SELECT 1 FROM events AS fb
+                   WHERE fb.session_id=started.session_id
+                     AND fb.event_type='prompt.runtime_fallback'
+                     AND json_extract(fb.data_json,'$.run_id')=tasks.id
+                     AND CAST(json_extract(fb.data_json,'$.attempt') AS TEXT)
+                         = CAST(json_extract(started.data_json,'$.attempt') AS TEXT)
+               )
+         ))"
     )?;
     let expired = statement
         .query_map([at], |r| r.get::<String>(0))?
@@ -519,6 +698,7 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
         count += 1;
         task.updated_at = at.into();
         task.run_after = at.into();
+        task.waiting_reason = None;
         if started(connection, &task)? {
             mark_uncertain(&mut task);
         } else if task.status == "cancel_requested" {
@@ -553,18 +733,106 @@ fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
     if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
         return Ok(false);
     }
-    connection.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.started' AND json_extract(data_json,'$.run_id')=?2)", params![task.session_id,task.id], |row| row.get(0))
+    connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events AS started
+             WHERE started.session_id=?1
+               AND started.event_type='prompt.started'
+               AND json_extract(started.data_json,'$.run_id')=?2
+               AND NOT EXISTS(
+                   SELECT 1 FROM events AS fb
+                   WHERE fb.session_id=started.session_id
+                     AND fb.event_type='prompt.runtime_fallback'
+                     AND json_extract(fb.data_json,'$.run_id')=?2
+                     AND CAST(json_extract(fb.data_json,'$.attempt') AS TEXT)
+                         = CAST(json_extract(started.data_json,'$.attempt') AS TEXT)
+               )
+         )",
+        params![task.session_id, task.id],
+        |row| row.get(0),
+    )
 }
 
 fn confirmed_provider_failure(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
     if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
         return Ok(false);
     }
+    let attempt = task.attempts.to_string();
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.provider_failed' AND json_extract(data_json,'$.run_id')=?2)",
-        params![task.session_id, task.id],
+        "SELECT EXISTS(
+             SELECT 1 FROM events
+             WHERE session_id=?1
+               AND event_type='prompt.provider_failed'
+               AND json_extract(data_json,'$.run_id')=?2
+               AND (json_extract(data_json,'$.attempt') IS NULL
+                    OR CAST(json_extract(data_json,'$.attempt') AS TEXT)=?3)
+         )",
+        params![task.session_id, task.id, attempt],
         |row| row.get(0),
     )
+}
+
+pub(super) const FALLBACK_CONTEXT_KEYS: &[&str] = &[
+    "original_runtime",
+    "fallback_runtime",
+    "runtime_fallback_reason",
+    "runtime_fallback_status",
+    "runtime_fallback_tried",
+];
+
+pub(super) fn can_fallback_attempt(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+    let has_effects: bool = connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events
+             WHERE session_id=?1
+               AND json_extract(data_json,'$.run_id')=?2
+               AND event_type IN (
+                   'prompt.tool.started',
+                   'prompt.tool.updated',
+                   'prompt.tool.completed',
+                   'prompt.tool.failed',
+                   'dcc.mcp.tool',
+                   'prompt.delta',
+                   'openmausbot.needs_approval',
+                   'prompt.approval.requested',
+                   'prompt.approval.resolved'
+               )
+         )",
+        params![task.session_id, task.id],
+        |row| row.get(0),
+    )?;
+    if has_effects {
+        return Ok(false);
+    }
+    // Fail closed if the task already owns a registered worktree or if the
+    // ownership registry cannot be parsed.
+    let ownership_raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM workspace_settings WHERE key = 'task_worktrees'",
+            params![],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = ownership_raw {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(false);
+        };
+        let Some(entries) = value.as_object() else {
+            return Ok(false);
+        };
+        for entry in entries.values() {
+            let Some(owner) = entry.get("task_id").and_then(serde_json::Value::as_str) else {
+                return Ok(false);
+            };
+            if owner.trim().is_empty() || owner == task.id {
+                return Ok(false);
+            }
+        }
+    }
+    if !started(connection, task)? {
+        return Ok(true);
+    }
+    confirmed_provider_failure(connection, task)
 }
 
 fn mark_uncertain(task: &mut TaskRecord) {
@@ -613,6 +881,7 @@ fn settle(
             for mut dependent in pending {
                 dependent.status = "cancelled".into();
                 dependent.last_error = Some(BLOCKED_BY_PREDECESSOR.into());
+                dependent.waiting_reason = None;
                 dependent.updated_at = task.updated_at.clone();
                 dependent.completed_at = Some(task.updated_at.clone());
                 update_finished(connection, &dependent, None)?;
@@ -623,14 +892,69 @@ fn settle(
     Ok(())
 }
 
+pub(super) fn merged_context_json(
+    connection: &Connection,
+    task_id: &str,
+    incoming: Option<&serde_json::Value>,
+    remove_keys: &[&str],
+) -> Result<Option<String>, PersistError> {
+    let existing_raw: Option<Option<String>> = connection
+        .query_row(
+            "SELECT context_json FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let existing_raw = existing_raw.flatten();
+    let Some(incoming) = incoming else {
+        return Ok(existing_raw);
+    };
+    let existing = existing_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let merged = match (existing, incoming) {
+        (Some(serde_json::Value::Object(mut base)), serde_json::Value::Object(patch)) => {
+            // Only apply scheduler-owned fallback/reconciliation keys so a
+            // stale claim-time worker snapshot never overwrites concurrent
+            // updates to existing context keys (such as worktree_reclamation).
+            for key in FALLBACK_CONTEXT_KEYS {
+                if let Some(value) = patch.get(*key) {
+                    base.insert((*key).to_owned(), value.clone());
+                }
+            }
+            for key in remove_keys {
+                base.remove(*key);
+            }
+            serde_json::Value::Object(base)
+        }
+        (_, other) => {
+            let mut value = other.clone();
+            if let Some(map) = value.as_object_mut() {
+                for key in remove_keys {
+                    map.remove(*key);
+                }
+            }
+            value
+        }
+    };
+    Ok(Some(merged.to_string()))
+}
+
 fn update_finished(
     connection: &Connection,
     task: &TaskRecord,
     message_id: Option<&str>,
 ) -> Result<(), PersistError> {
+    let waiting_reason = if task.completed_at.is_some() {
+        None
+    } else {
+        task.waiting_reason.as_deref()
+    };
+    let context_json = merged_context_json(connection, &task.id, task.context.as_ref(), &[])?;
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
-         completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7 WHERE id = ?6",
+         completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,
+         waiting_reason = ?8, context_json = ?9 WHERE id = ?6",
         params![
             task.status,
             task.run_after,
@@ -638,7 +962,9 @@ fn update_finished(
             task.updated_at,
             task.completed_at,
             task.id,
-            task.attempts
+            task.attempts,
+            waiting_reason,
+            context_json
         ],
     )?;
     if task.status == "retry_wait" {

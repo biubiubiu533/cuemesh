@@ -18,6 +18,9 @@ pub(super) struct CreateRunRequest {
     /// ADR 0007: bound the tree this run roots. Only valid without a parent.
     #[serde(default)]
     goal: Option<RunGoal>,
+    /// Ordered runtime fallbacks declared for this scheduled or delegated run.
+    #[serde(default)]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,7 @@ pub(super) async fn create_session_run(
             thread_id: None,
             max_attempts: 1,
             run_after: request.run_after,
+            runtime_fallback: request.runtime_fallback,
         },
         &admission,
     )
@@ -123,6 +127,7 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "id": task.id, "session_id": task.session_id, "agent_id": task.agent_id,
         "kind": "prompt", "source": task.source, "status": task.status,
         "attempts": task.attempts, "max_attempts": task.max_attempts,
+        "run_after": task.run_after,
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at, "error": task.last_error,
         // This run's original outcome is immutable. GET session /resume reports
@@ -133,6 +138,20 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
     });
     if let Some(context) = &task.context {
         run["context"] = context.clone();
+        if let Some(workspace) = context.get("workspace") {
+            run["workspace"] = workspace.clone();
+        }
+        for key in [
+            "runtime_fallback",
+            "original_runtime",
+            "fallback_runtime",
+            "runtime_fallback_reason",
+            "runtime_fallback_status",
+        ] {
+            if let Some(value) = context.get(key) {
+                run[key] = value.clone();
+            }
+        }
     }
     run
 }
@@ -237,12 +256,16 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
                     .as_f64()
                     .is_some_and(|n| (0.0..=1.0).contains(&n) && n.is_finite());
                 if !valid {
-                    return Err(invalid("attrs.speech.confidence must be a number in 0.0..=1.0"));
+                    return Err(invalid(
+                        "attrs.speech.confidence must be a number in 0.0..=1.0",
+                    ));
                 }
             }
             if let Some(homo) = speech_obj.get("possible_homophones") {
                 if !homo.is_boolean() {
-                    return Err(invalid("attrs.speech.possible_homophones must be a boolean"));
+                    return Err(invalid(
+                        "attrs.speech.possible_homophones must be a boolean",
+                    ));
                 }
             }
         }
@@ -254,6 +277,7 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
                         .ok_or_else(|| invalid("gateway_session must be a string"))?,
                     "context.attrs.gateway_session",
                 )?;
+                dcc_context::requested_pid(attrs.get("pid"))?;
             }
             for field in ["file", "scene"] {
                 if attrs.get(field).is_some_and(|value| !value.is_string()) {
@@ -279,23 +303,28 @@ pub(super) async fn enqueue_prompt(
     source: &str,
     key: Option<&str>,
 ) -> Result<TaskRecord, ServerError> {
-    enqueue_turn(
-        state,
-        session,
-        TurnRequest {
-            content,
-            context: None,
-            options: Default::default(),
-            source,
-            key,
-            thread_id: None,
-            max_attempts: 1,
-            run_after: None,
-        },
-    )
-    .await
+    enqueue_turn(state, session, prompt_request(content, source, key)).await
 }
 
+pub(super) fn prompt_request<'a>(
+    content: &'a str,
+    source: &'a str,
+    key: Option<&'a str>,
+) -> TurnRequest<'a> {
+    TurnRequest {
+        content,
+        context: None,
+        options: Default::default(),
+        source,
+        key,
+        thread_id: None,
+        max_attempts: 1,
+        run_after: None,
+        runtime_fallback: None,
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct TurnRequest<'a> {
     pub content: &'a str,
     pub context: Option<Value>,
@@ -305,6 +334,7 @@ pub(super) struct TurnRequest<'a> {
     pub thread_id: Option<String>,
     pub max_attempts: i64,
     pub run_after: Option<String>,
+    pub runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 /// Give every DCC turn a stable host key so the claim query can serialize
@@ -351,31 +381,170 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let PreparedTurn {
-        task,
-        fingerprint,
-        mut provenance,
-    } = prepare_turn(state, session, request, admission).await?;
-    let idempotency = key.map(|key| (key, fingerprint.as_str()));
-    let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
+    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    if let Err(err) = runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        &session.id,
+        &state.scope.account_id,
+    )
+    .await
+    {
+        if let Some(key) = key {
+            if let Some((task, _)) = state
+                .store
+                .replay_task(
+                    &prepared.task,
+                    key,
+                    &prepared.fingerprint,
+                    admission,
+                    prepared.provenance.harness_id.clone(),
+                    prepared.provenance.model.clone(),
+                )
+                .await?
+            {
+                return Ok(task);
+            }
+        }
+        return Err(err);
+    }
+    if let Err(error) = dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await
+    {
+        // A concurrent or reconnect retry can reach the live skill check after
+        // the original run committed and its skill unloaded or host changed.
+        // Resolve the receipt in the admission transaction so the fingerprint,
+        // goal, options, schedule and parent lineage contracts still hold;
+        // genuine conflicts stay 409, while non-DCC preflight errors never enter
+        // this fallback.
+        if let Some(key) = key {
+            if let Some((task, _)) = state
+                .store
+                .replay_task(
+                    &prepared.task,
+                    key,
+                    &prepared.fingerprint,
+                    admission,
+                    prepared.provenance.harness_id.clone(),
+                    prepared.provenance.model.clone(),
+                )
+                .await?
+            {
+                return Ok(task);
+            }
+        }
+        return Err(error);
+    }
+    let replay_task = prepared.task.clone();
+    let replay_fingerprint = prepared.fingerprint.clone();
+    let (task, provenance, created) = prepared.commit_with_status(state, key, admission).await?;
+    if created {
+        super::session_provenance::record_provenance_if_absent(state, provenance).await?;
+    } else if let Some(key) = key {
         state
             .store
-            .admit_task(&task, idempotency, admission)
-            .await?
-    } else {
-        state.store.enqueue_task(&task, idempotency).await?
-    };
-    provenance.bound_at = task.created_at.clone();
-    provenance.project_dir = task.execution_dir.clone();
-    super::session_provenance::record_provenance_if_absent(state, provenance).await?;
+            .replay_task(
+                &replay_task,
+                key,
+                &replay_fingerprint,
+                admission,
+                provenance.harness_id,
+                provenance.model,
+            )
+            .await?;
+    }
     state.scheduler_notify.notify_one();
     Ok(task)
+}
+
+impl PreparedTurn {
+    /// Finish only the storage work once validation and runtime preparation are done.
+    pub(super) async fn commit(
+        self,
+        state: &AppState,
+        key: Option<&str>,
+        admission: &cuemesh_persist::Admission,
+    ) -> Result<(TaskRecord, super::session_provenance::SessionProvenance), ServerError> {
+        let (task, provenance, _) = self.commit_with_status(state, key, admission).await?;
+        Ok((task, provenance))
+    }
+
+    async fn commit_with_status(
+        self,
+        state: &AppState,
+        key: Option<&str>,
+        admission: &cuemesh_persist::Admission,
+    ) -> Result<
+        (
+            TaskRecord,
+            super::session_provenance::SessionProvenance,
+            bool,
+        ),
+        ServerError,
+    > {
+        let Self {
+            task,
+            fingerprint,
+            mut provenance,
+        } = self;
+        if let Some(sid) = task.session_id.as_deref() {
+            if let Err(err) = runtime_policy::ensure_session_not_revoked(
+                state.store.as_ref(),
+                sid,
+                &state.scope.account_id,
+            )
+            .await
+            {
+                if let Some(key) = key {
+                    if let Some((replayed, _)) = state
+                        .store
+                        .replay_task(
+                            &task,
+                            key,
+                            &fingerprint,
+                            admission,
+                            provenance.harness_id.clone(),
+                            provenance.model.clone(),
+                        )
+                        .await?
+                    {
+                        provenance.bound_at = replayed.created_at.clone();
+                        provenance.project_dir = replayed.execution_dir.clone();
+                        return Ok((replayed, provenance, false));
+                    }
+                }
+                return Err(err);
+            }
+        }
+        let idempotency = key.map(|key| (key, fingerprint.as_str()));
+        let (task, created) = if admission.goal.is_some() || admission.parent.is_some() {
+            state
+                .store
+                .admit_task(&task, idempotency, admission)
+                .await?
+        } else {
+            state.store.enqueue_task(&task, idempotency).await?
+        };
+        provenance.bound_at = task.created_at.clone();
+        provenance.project_dir = task.execution_dir.clone();
+        Ok((task, provenance, created))
+    }
 }
 
 pub(super) struct PreparedTurn {
     pub task: TaskRecord,
     pub provenance: super::session_provenance::SessionProvenance,
     pub(super) fingerprint: String,
+}
+
+/// Strip scheduler-owned deferral and fallback provenance state from
+/// caller-supplied context so client requests cannot impersonate an active
+/// rate-limit hold or forge prior fallback attempts.
+fn strip_reserved_task_context(context: Option<Value>) -> Option<Value> {
+    let mut context = context?;
+    if let Some(object) = context.as_object_mut() {
+        object.remove(rate_limit_hold::CONTEXT_KEY);
+    }
+    runtime_fallback::strip_transient_fields(&mut context);
+    Some(context)
 }
 
 /// Validate and encode the turn before any worker in a batch becomes runnable.
@@ -385,9 +554,58 @@ pub(super) async fn prepare_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
-    let context = with_dcc_lock(request.context);
+    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    if let Err(err) = runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        &session.id,
+        &state.scope.account_id,
+    )
+    .await
+    {
+        if let Some(key) = request.key {
+            if state
+                .store
+                .replay_task(
+                    &prepared.task,
+                    key,
+                    &prepared.fingerprint,
+                    admission,
+                    prepared.provenance.harness_id.clone(),
+                    prepared.provenance.model.clone(),
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(prepared);
+            }
+        }
+        return Err(err);
+    }
+    dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await?;
+    Ok(prepared)
+}
+
+async fn prepare_turn_without_skill_check(
+    state: &AppState,
+    session: &SessionRecord,
+    request: &TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+) -> Result<PreparedTurn, ServerError> {
+    let context = with_dcc_lock(request.context.clone());
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
+    let mut context = strip_reserved_task_context(context);
+    if let Some(policy) = &request.runtime_fallback {
+        let directory = custom_agents::directory(state).await?;
+        let normalized = policy.normalized_for(directory.team(), &session.agent_id)?;
+        context = Some(runtime_fallback::with_context(context, &normalized)?);
+        validate_context(context.as_ref())?;
+    } else if let Some(existing) = runtime_fallback::from_context(context.as_ref()) {
+        let directory = custom_agents::directory(state).await?;
+        let normalized = existing.normalized_for(directory.team(), &session.agent_id)?;
+        context = Some(runtime_fallback::with_context(context, &normalized)?);
+        validate_context(context.as_ref())?;
+    }
     if context
         .as_ref()
         .and_then(|ctx| ctx.pointer("/external_resume"))
@@ -398,10 +616,33 @@ pub(super) async fn prepare_turn(
     }
     sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, context.as_ref()).await?;
+    encode_turn(state, session, request, admission, context).await
+}
+
+/// Encode a validated turn into its deterministic fingerprint and task payload.
+/// Shared with the idempotent replay fallback so a receipt is resolved against
+/// the exact admission contract (options, goal, context, schedule) of the retry.
+async fn encode_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: &TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+    context: Option<Value>,
+) -> Result<PreparedTurn, ServerError> {
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
         ));
+    }
+    // Non-idempotent requests fail closed immediately; idempotent retries defer
+    // revocation check until replay_task has had a chance to return an existing run receipt.
+    if request.key.is_none() {
+        runtime_policy::ensure_session_not_revoked(
+            state.store.as_ref(),
+            &session.id,
+            &state.scope.account_id,
+        )
+        .await?;
     }
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
@@ -477,9 +718,13 @@ pub(super) async fn prepare_turn(
     let timestamp = now();
     let scheduled = request
         .run_after
-        .map(|value| utc_timestamp(&value))
+        .as_deref()
+        .map(utc_timestamp)
         .transpose()?;
-    let thread_id = request.thread_id.unwrap_or_else(|| session.id.clone());
+    let thread_id = request
+        .thread_id
+        .clone()
+        .unwrap_or_else(|| session.id.clone());
     let mut input = vec![
         json!(request.content),
         json!(request.source),
@@ -496,6 +741,9 @@ pub(super) async fn prepare_turn(
     if let Some((objective, limits)) = &admission.goal {
         // Absent goals add nothing, so fingerprints of existing keys are unchanged.
         input.push(json!({ "goal": { "objective": objective, "limits": limits } }));
+    }
+    if let Some(policy) = runtime_fallback::from_context(context.as_ref()) {
+        input.push(json!({ "runtime_fallback": policy }));
     }
     let fingerprint = digest(&json!(input));
     let task = TaskRecord {
@@ -517,6 +765,7 @@ pub(super) async fn prepare_turn(
         lease_until: None,
         lease_owner: None,
         lease_generation: 0,
+        waiting_reason: None,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,
@@ -741,9 +990,58 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     if task.kind == "team" {
         return workflows::execute(state, task).await;
     }
-    let outcome = work_attempt(state, &task).await;
+    // Prepare the task-scoped workspace before starting the runtime lane so the
+    // effective cwd reaches ACP `session/new` and the spawned child process.
+    // A blocked write task ends as `failed` with the effective mode recorded.
+    let lane_key =
+        session_runtime::key(task.session_id.as_deref().unwrap_or_default(), &task).into_owned();
+    let prepared = async {
+        let directory = custom_agents::for_agent(state, &task.agent_id).await?;
+        let agent = directory.agent(&task.agent_id)?;
+        match agent
+            .entrypoints
+            .get("acp")
+            .filter(|_| !model_api::is_model_api_agent(agent))
+        {
+            Some(entrypoint) => task_workspace::prepare(state, &task, entrypoint).await,
+            None => Ok(None),
+        }
+    }
+    .await;
+    let prepare_failed = prepared.is_err();
+    let (prepared_worktree, outcome) = match prepared {
+        Ok(workspace) => {
+            let prepared_worktree = workspace.is_some();
+            let bound_cwd = workspace.map(|cwd| cwd.to_string_lossy().into_owned());
+            if let Some(cwd) = &bound_cwd {
+                task.execution_dir = Some(cwd.clone());
+            }
+            state
+                .runtime_sessions
+                .bind_task(&lane_key, &task, bound_cwd)
+                .await;
+            (prepared_worktree, work_attempt(state, &task).await)
+        }
+        Err(error) => (false, Err(error)),
+    };
     let timestamp = now();
     task.updated_at = timestamp.clone();
+    if let Err(error) = &outcome {
+        if runtime_fallback::from_context(task.context.as_ref()).is_some() {
+            match fallback_decision(state, &task, error).await {
+                Ok(Some(runtime_fallback::Decision::Park(reason))) => {
+                    state.runtime_sessions.unbind_task(&lane_key).await;
+                    return park_for_reconciliation(state, &mut task, reason).await;
+                }
+                Ok(Some(runtime_fallback::Decision::Fallback { runtime, reason })) => {
+                    state.runtime_sessions.unbind_task(&lane_key).await;
+                    return dispatch_fallback(state, &mut task, &runtime, reason).await;
+                }
+                Ok(Some(runtime_fallback::Decision::Settle)) | Ok(None) => {}
+                Err(error) => eprintln!("CueMesh runtime fallback check failed: {error}"),
+            }
+        }
+    }
     let (output, usage) = match outcome {
         Ok((output, usage)) => {
             task.status = "completed".into();
@@ -752,6 +1050,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             (output, Some(usage))
         }
         Err(error) => {
+            state.runtime_sessions.unbind_task(&lane_key).await;
             if let Some(session_id) = task.session_id.as_deref() {
                 let key = session_runtime::key(session_id, &task);
                 discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
@@ -764,7 +1063,14 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
                 }
-                ServerError::ProviderTurnFailed(_) => {
+                ServerError::ProviderTurnFailed(_)
+                | ServerError::Conflict(_)
+                | ServerError::Forbidden => {
+                    task.last_error = Some(error_text);
+                    task.status = "failed".into();
+                    task.completed_at = Some(timestamp);
+                }
+                _ if prepare_failed => {
                     task.last_error = Some(error_text);
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
@@ -793,6 +1099,18 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             (None, None)
         }
     };
+    state.runtime_sessions.unbind_task(&lane_key).await;
+    if prepared_worktree && terminal(&task.status) {
+        // Release the child process holding the task worktree cwd before reclaim
+        // runs (required on Windows for `git worktree remove` to succeed).
+        let runtime = state.runtime_sessions.get(&lane_key).await;
+        runtime
+            .session
+            .lock()
+            .await
+            .disconnect(state, &task.agent_id, &lane_key)
+            .await;
+    }
     let committed = state
         .store
         .finish_claimed_task(&task, output.as_ref(), usage.as_ref())
@@ -810,6 +1128,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .ok()
             .flatten()
             .is_some_and(|current| current.status == "completed");
+    if prepared_worktree && completed {
+        task_workspace::publish_delivery(state, &task, output.as_ref()).await;
+    }
     if matches!(committed, Ok(true)) && terminal(&task.status) {
         super::superagent::on_task_finished(state, &task).await;
     }
@@ -825,6 +1146,268 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     }
 }
 
+pub(super) async fn fallback_decision(
+    state: &AppState,
+    task: &TaskRecord,
+    error: &ServerError,
+) -> Result<Option<runtime_fallback::Decision>, ServerError> {
+    let session_id = task
+        .session_id
+        .as_deref()
+        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    let task_cancelled = state
+        .store
+        .get_task(&task.id)
+        .await?
+        .is_some_and(|current| matches!(current.status.as_str(), "cancel_requested" | "cancelled"));
+    let events = state.store.list_events(session_id, 0).await?;
+    let matches_current_attempt = |item: &EventRecord| -> bool {
+        if item.data.get("run_id").and_then(Value::as_str) != Some(task.id.as_str()) {
+            return false;
+        }
+        match item.data.get("attempt").and_then(Value::as_i64) {
+            Some(attempt) => attempt == task.attempts,
+            None => true,
+        }
+    };
+    let dispatched = events
+        .iter()
+        .any(|item| item.event_type == "prompt.started" && matches_current_attempt(item));
+    let provider_failure_event = events
+        .iter()
+        .rev()
+        .find(|item| item.event_type == "prompt.provider_failed" && matches_current_attempt(item));
+    let confirmed_provider_failure = provider_failure_event.is_some();
+    let provider_error_info = provider_failure_event
+        .and_then(|item| item.data.get("codex_error_info"))
+        .and_then(|info| {
+            info.as_str()
+                .map(str::to_owned)
+                .or_else(|| (!info.is_null()).then(|| info.to_string()))
+        });
+    let has_side_effect_events = events.iter().any(|item| {
+        item.data.get("run_id").and_then(Value::as_str) == Some(task.id.as_str())
+            && matches!(
+                item.event_type.as_str(),
+                "prompt.tool.started"
+                    | "prompt.tool.updated"
+                    | "prompt.tool.completed"
+                    | "prompt.tool.failed"
+                    | "dcc.mcp.tool"
+                    | "prompt.delta"
+                    | "openmausbot.needs_approval"
+                    | "prompt.approval.requested"
+                    | "prompt.approval.resolved"
+            )
+    });
+    let owns_worktree = worktree_reclaim::has_owned_worktree(state, &task.id).await;
+    let safety = if matches!(error, ServerError::ReconciliationRequired(_))
+        || has_side_effect_events
+        || !matches!(owns_worktree, Ok(false))
+    {
+        runtime_fallback::AttemptSafety::UncertainOrSideEffects
+    } else if !dispatched {
+        runtime_fallback::AttemptSafety::NotDispatched
+    } else if confirmed_provider_failure {
+        runtime_fallback::AttemptSafety::CleanProviderRejection
+    } else {
+        runtime_fallback::AttemptSafety::UncertainOrSideEffects
+    };
+
+    let hold_config = rate_limit_hold::load_config(state).await;
+    let discovery = local_runtime_discovery(state, false).await;
+    let discovery_hint = discovery
+        .as_ref()
+        .and_then(|d| d.unavailability_hint(&task.agent_id));
+    let quota_exhausted =
+        context_budget::is_agent_quota_exhausted_with_config(state, &task.agent_id, hold_config);
+    let reason = runtime_fallback::classify_failure(
+        error,
+        dispatched,
+        task_cancelled,
+        discovery_hint,
+        quota_exhausted,
+        provider_error_info.as_deref(),
+    );
+    let directory = custom_agents::directory(state).await?;
+    Ok(Some(runtime_fallback::decide(
+        task,
+        reason,
+        safety,
+        |candidate| {
+            let promptable = directory.agent(candidate).is_ok_and(|agent| {
+                agent.enabled != Some(false)
+                    && (agent.agent_type == AgentType::ModelApi
+                        || agent.entrypoints.contains_key("acp"))
+            });
+            let available = discovery
+                .as_ref()
+                .and_then(|value| value.available(candidate))
+                .unwrap_or(true);
+            promptable
+                && available
+                && !context_budget::is_agent_quota_exhausted_with_config(
+                    state,
+                    candidate,
+                    hold_config,
+                )
+        },
+    )))
+}
+
+/// A turn whose outcome is unknown or may have changed external state is never
+/// replayed on another runtime: park the run for reconciliation, fence the
+/// session, and record the unavailability reason.
+pub(super) async fn park_for_reconciliation(
+    state: &AppState,
+    task: &mut TaskRecord,
+    reason: runtime_fallback::UnavailabilityReason,
+) {
+    if let Some(session_id) = task.session_id.as_deref() {
+        let key = session_runtime::key(session_id, task);
+        discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
+    }
+    let original = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("original_runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or(task.agent_id.as_str())
+        .to_owned();
+    let mut context = task.context.take().unwrap_or_else(|| json!({}));
+    runtime_fallback::record(&mut context, "original_runtime", json!(original));
+    runtime_fallback::record(
+        &mut context,
+        "runtime_fallback_reason",
+        json!(reason.as_str()),
+    );
+    runtime_fallback::record(
+        &mut context,
+        "runtime_fallback_status",
+        json!("parked_for_reconciliation"),
+    );
+    task.context = Some(context);
+    task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    task.status = "failed".into();
+    task.completed_at = Some(task.updated_at.clone());
+    let committed = state.store.finish_claimed_task(task, None, None).await;
+    match committed {
+        Ok(true) => {
+            personal::record_turn_diary(state, task, None);
+            super::superagent::on_task_finished(state, task).await;
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("CueMesh could not persist parked run: {error}"),
+    }
+}
+
+/// Requeue the same turn on the next declared runtime, recording provenance.
+pub(super) async fn dispatch_fallback(
+    state: &AppState,
+    task: &mut TaskRecord,
+    runtime: &str,
+    reason: runtime_fallback::UnavailabilityReason,
+) {
+    if let Some(session_id) = task.session_id.as_deref() {
+        let key = session_runtime::key(session_id, task);
+        discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
+    }
+    let original = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("original_runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or(task.agent_id.as_str())
+        .to_owned();
+    let mut fallback_context = task.context.clone().unwrap_or_else(|| json!({}));
+    let mut tried: Vec<String> = fallback_context
+        .get("runtime_fallback_tried")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if !tried.iter().any(|item| item == &task.agent_id) {
+        tried.push(task.agent_id.clone());
+    }
+    if runtime != original {
+        if let Some(object) = fallback_context.as_object_mut() {
+            object.remove("external_resume");
+        }
+    }
+    runtime_fallback::record(&mut fallback_context, "original_runtime", json!(original));
+    runtime_fallback::record(&mut fallback_context, "fallback_runtime", json!(runtime));
+    runtime_fallback::record(
+        &mut fallback_context,
+        "runtime_fallback_reason",
+        json!(reason.as_str()),
+    );
+    runtime_fallback::record(
+        &mut fallback_context,
+        "runtime_fallback_status",
+        json!("fallback_dispatched"),
+    );
+    runtime_fallback::record(
+        &mut fallback_context,
+        "runtime_fallback_tried",
+        json!(tried),
+    );
+    let adapted_options = match custom_agents::directory(state).await {
+        Ok(directory) => runtime_fallback::adapt_options_for_runtime(
+            &directory,
+            runtime,
+            task.options_json.as_deref(),
+        ),
+        Err(_) => None,
+    };
+    match state
+        .store
+        .requeue_claimed_task(
+            task,
+            runtime,
+            &fallback_context,
+            adapted_options.as_deref(),
+            &task.updated_at,
+        )
+        .await
+    {
+        Ok(true) => state.scheduler_notify.notify_one(),
+        Ok(false) => {
+            // Keep the original un-mutated context: the switch to `runtime`
+            // never happened. If the task was concurrently cancelled, settle as
+            // cancelled without stamping fallback or reconciliation fields.
+            if let Ok(Some(current)) = state.store.get_task(&task.id).await {
+                if matches!(current.status.as_str(), "cancel_requested" | "cancelled") {
+                    if current.status == "cancel_requested" {
+                        task.status = "cancelled".into();
+                        task.last_error = None;
+                        task.completed_at = Some(task.updated_at.clone());
+                        if matches!(
+                            state.store.finish_claimed_task(task, None, None).await,
+                            Ok(true)
+                        ) {
+                            personal::record_turn_diary(state, task, None);
+                            super::superagent::on_task_finished(state, task).await;
+                        }
+                    }
+                    return;
+                }
+                if current.status != "running" {
+                    return;
+                }
+            }
+            park_for_reconciliation(state, task, reason).await;
+        }
+        Err(error) => {
+            eprintln!("CueMesh could not queue runtime fallback: {error}");
+            // Never leave the claimed lease orphaned until expiry: settle via
+            // parking with the original un-mutated context.
+            park_for_reconciliation(state, task, reason).await;
+        }
+    }
+}
+
 /// Failed turns discard one lane. Start Fresh discards every warm Codex lane.
 pub(super) async fn discard_upstream(
     state: &AppState,
@@ -834,7 +1417,12 @@ pub(super) async fn discard_upstream(
 ) {
     let account_id = &state.scope.account_id;
     match lane {
-        Some(key) => state.codex_warm.close_lane(account_id, session_id, key).await,
+        Some(key) => {
+            state
+                .codex_warm
+                .close_lane(account_id, session_id, key)
+                .await
+        }
         None => state.codex_warm.close_session(account_id, session_id).await,
     }
     let key = lane.unwrap_or(session_id);
@@ -847,7 +1435,100 @@ pub(super) async fn discard_upstream(
         .await;
 }
 
-async fn work_attempt(
+fn classify_interrupted_receipt(
+    current: Option<&TaskRecord>,
+    err: Option<&ServerError>,
+) -> (
+    command_receipts::CommandState,
+    command_receipts::TerminationReason,
+) {
+    let cancelled =
+        current.is_some_and(|run| matches!(run.status.as_str(), "cancel_requested" | "cancelled"));
+    if cancelled {
+        (
+            command_receipts::CommandState::Cancelled,
+            command_receipts::TerminationReason::Cancelled,
+        )
+    } else if matches!(err, Some(ServerError::Timeout(_))) {
+        (
+            command_receipts::CommandState::TimedOut,
+            command_receipts::TerminationReason::Timeout,
+        )
+    } else {
+        (
+            command_receipts::CommandState::Unknown,
+            command_receipts::TerminationReason::TransportDisconnect,
+        )
+    }
+}
+
+async fn run_execution_with_receipt_finalization<T>(
+    state: &AppState,
+    task: &TaskRecord,
+    session_id: &str,
+    execution: impl std::future::Future<Output = Result<T, ServerError>>,
+) -> Result<T, ServerError> {
+    let mut execution = Box::pin(execution);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            result = &mut execution => match result {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    drop(execution);
+                    let current = state.store.get_task(&task.id).await.ok().flatten();
+                    let (final_state, final_reason) =
+                        classify_interrupted_receipt(current.as_ref(), Some(&err));
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        final_state,
+                        final_reason,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            },
+            _ = tick.tick() => {
+                let current = state.store.get_task(&task.id).await?;
+                let (final_state, final_reason) =
+                    classify_interrupted_receipt(current.as_ref(), None);
+                if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
+                    || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
+                    drop(execution);
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        final_state,
+                        final_reason,
+                    )
+                    .await;
+                    return Err(ServerError::InvalidRequest("run stopped".into()));
+                }
+            }
+            _ = heartbeat.tick() => {
+                if !state.store.renew_task_lease(task, &now(), &timestamp_after_seconds(120)).await? {
+                    drop(execution);
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        command_receipts::CommandState::Unknown,
+                        command_receipts::TerminationReason::TransportDisconnect,
+                    )
+                    .await;
+                    return Err(ServerError::InvalidRequest("run lease is no longer active".into()));
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn work_attempt(
     state: &AppState,
     task: &TaskRecord,
 ) -> Result<(Option<MessageRecord>, UsageRecord), ServerError> {
@@ -856,6 +1537,12 @@ async fn work_attempt(
         .session_id
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        session_id,
+        &state.scope.account_id,
+    )
+    .await?;
     let mut user = message_record(session_id, "user", &task.prompt);
     user.context = task.context.clone();
     user.id = format!("msg_{}_user", task.id);
@@ -865,32 +1552,15 @@ async fn work_attempt(
         ));
     }
     let mut media = images::publication::Turn::default();
-    let mut execution = Box::pin(prompt_acp_session(
-        state, task, session_id, &user, &mut media,
-    ));
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
-    heartbeat.tick().await;
-    let (output, usage) = loop {
-        tokio::select! {
-            result = &mut execution => break result?,
-            _ = tick.tick() => {
-                let current = state.store.get_task(&task.id).await?;
-                if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
-                    || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
-                    return Err(ServerError::InvalidRequest("run stopped".into()));
-                }
-            }
-            _ = heartbeat.tick() => {
-                if !state.store.renew_task_lease(task, &now(), &timestamp_after_seconds(120)).await? {
-                    return Err(ServerError::InvalidRequest("run lease is no longer active".into()));
-                }
-            }
-        }
-    };
+    let (output, usage) = run_execution_with_receipt_finalization(
+        state,
+        task,
+        session_id,
+        prompt_acp_session(state, task, session_id, &user, &mut media),
+    )
+    .await?;
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
-    drop(execution);
     let output = output.or_else(|| media.has_output().then(String::new));
     let usage_raw = usage.clone();
     let usage = prompt_usage(
@@ -1159,6 +1829,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_invalid_dcc_pid_cannot_fall_back_to_instance_only_routing() {
+        let mut ctx = json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"host"}});
+        assert!(validate_context(Some(&ctx)).is_ok());
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(true),
+            json!("9"),
+            json!(null),
+            json!(1_u64 << 32),
+        ] {
+            ctx["attrs"]["pid"] = invalid;
+            assert!(validate_context(Some(&ctx)).is_err());
+        }
+        ctx["attrs"]["pid"] = json!(u32::MAX);
+        assert!(validate_context(Some(&ctx)).is_ok());
+    }
+
+    #[test]
     fn dcc_lock_defaults_to_the_gateway_session() {
         let context = with_dcc_lock(Some(json!({
             "kind": "dcc", "app": "maya",
@@ -1187,6 +1876,197 @@ mod tests {
         assert_eq!(with_dcc_lock(Some(other.clone())).unwrap(), other);
         let bare = json!({"kind": "dcc", "app": "maya"});
         assert_eq!(with_dcc_lock(Some(bare.clone())).unwrap(), bare);
+    }
+
+    async fn test_state_with_running_task(
+        run_id: &str,
+    ) -> (tempfile::TempDir, AppState, TaskRecord, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: t }\nagents: []\n",
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let session = new_session("agent_test");
+        state.store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": run_id,
+            "agent_id": "agent_test",
+            "session_id": session.id,
+            "source": "test",
+            "kind": "prompt",
+            "prompt": "hi",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at
+        }))
+        .unwrap();
+        state.store.enqueue_task(&task, None).await.unwrap();
+        let claim = state
+            .store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = message_record(&session.id, "user", "hi");
+        assert!(state
+            .store
+            .prepare_prompt_attempt(&claim, &user)
+            .await
+            .unwrap());
+        (tmp, state, claim, session.id)
+    }
+
+    #[tokio::test]
+    async fn execution_error_after_cancel_finalizes_open_receipt_before_tick() {
+        let (_tmp, state, claim, session_id) =
+            test_state_with_running_task("run_cancel_race").await;
+        let result: Result<(), ServerError> =
+            run_execution_with_receipt_finalization(&state, &claim, &session_id, async {
+                let approvals = crate::run_approvals::PendingRunApprovals::default();
+                let privacy = crate::stream_privacy::Stream::default();
+                let node = command_receipts::ExecutionNode::local();
+                let sink = crate::DeltaSink {
+                    store: state.store.as_ref(),
+                    task: &claim,
+                    approvals: &approvals,
+                    media: None,
+                    privacy: &privacy,
+                    receipts: Some(command_receipts::ReceiptSink {
+                        store: None,
+                        base_url: "http://127.0.0.1:0",
+                        execution_node: &node,
+                    }),
+                };
+                let mut tracker = command_receipts::CommandTracker::default();
+                crate::acp_emit_command_receipt(
+                    &json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "cmd-race",
+                        "kind": "execute",
+                        "title": "sleep 60",
+                        "status": "in_progress",
+                        "content": "started before cancel"
+                    }),
+                    Some(sink),
+                    &mut tracker,
+                )
+                .await
+                .unwrap();
+
+                // Simulate cancel landing before the 250ms poll tick, followed immediately
+                // by another command event whose append_prompt_delta returns Ok(false).
+                state.store.cancel_task(&claim.id, &now()).await.unwrap();
+                crate::acp_emit_command_receipt(
+                    &json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "cmd-race",
+                        "status": "in_progress",
+                        "content": "late event after cancel"
+                    }),
+                    Some(sink),
+                    &mut tracker,
+                )
+                .await
+            })
+            .await;
+
+        assert!(result.is_err(), "late event after cancel must fail");
+        let events =
+            command_receipts::load_run_events(state.store.as_ref(), &session_id, &claim.id)
+                .await
+                .unwrap();
+        let receipts =
+            command_receipts::fold_receipts(&events, Some("cmd-race"), Some(claim.attempts));
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].state, command_receipts::CommandState::Cancelled);
+        assert_eq!(
+            receipts[0].termination_reason,
+            Some(command_receipts::TerminationReason::Cancelled)
+        );
+        assert!(receipts[0]
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("started before cancel"));
+    }
+
+    #[tokio::test]
+    async fn execution_timeout_and_disconnect_finalize_open_receipts() {
+        for (run_id, err, expected_state, expected_reason) in [
+            (
+                "run_exec_timeout",
+                ServerError::Timeout("turn timed out".into()),
+                command_receipts::CommandState::TimedOut,
+                command_receipts::TerminationReason::Timeout,
+            ),
+            (
+                "run_exec_disconnect",
+                ServerError::BadGateway("transport dropped".into()),
+                command_receipts::CommandState::Unknown,
+                command_receipts::TerminationReason::TransportDisconnect,
+            ),
+        ] {
+            let (_tmp, state, claim, session_id) = test_state_with_running_task(run_id).await;
+            let result: Result<(), ServerError> =
+                run_execution_with_receipt_finalization(&state, &claim, &session_id, async {
+                    let approvals = crate::run_approvals::PendingRunApprovals::default();
+                    let privacy = crate::stream_privacy::Stream::default();
+                    let node = command_receipts::ExecutionNode::local();
+                    let sink = crate::DeltaSink {
+                        store: state.store.as_ref(),
+                        task: &claim,
+                        approvals: &approvals,
+                        media: None,
+                        privacy: &privacy,
+                        receipts: Some(command_receipts::ReceiptSink {
+                            store: None,
+                            base_url: "http://127.0.0.1:0",
+                            execution_node: &node,
+                        }),
+                    };
+                    let mut tracker = command_receipts::CommandTracker::default();
+                    crate::acp_emit_command_receipt(
+                        &json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "cmd-open",
+                            "kind": "execute",
+                            "title": "cargo test",
+                            "status": "in_progress",
+                            "content": "running"
+                        }),
+                        Some(sink),
+                        &mut tracker,
+                    )
+                    .await
+                    .unwrap();
+                    Err(err)
+                })
+                .await;
+            assert!(result.is_err());
+            let events =
+                command_receipts::load_run_events(state.store.as_ref(), &session_id, &claim.id)
+                    .await
+                    .unwrap();
+            let receipts =
+                command_receipts::fold_receipts(&events, Some("cmd-open"), Some(claim.attempts));
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].state, expected_state);
+            assert_eq!(receipts[0].termination_reason, Some(expected_reason));
+        }
     }
 }
 

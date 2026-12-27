@@ -22,8 +22,30 @@ test: test-rust test-python
 test-rust:
     vx cargo test --workspace --locked
 
+test-daemon-takeover:
+    vx cargo test --locked -p cuemesh-cli -- --test-threads=1
+    vx python -B tests/e2e/daemon-takeover.py
+
+check-ci-plan:
+    vx python -m unittest tests.test_ci_plan -v
+
+check-crate-boundaries:
+    vx python -m unittest tests.test_crate_boundaries -v
+    vx python scripts/check_crate_boundaries.py
+
+check-rust-targets:
+    vx cargo check --locked --workspace --all-targets
+
 test-python:
     vx uv run --project python --locked --python "{{`vx python -c "import sys; print(sys.executable)"`}}" python -m unittest discover -s python/tests -v
+
+[working-directory: "python"]
+test-wechat-state:
+    vx python -B -m unittest discover -s tests -p test_wechat_state.py -v
+
+# Use a prebuilt CueMesh and disposable loopback fixtures.
+test-channel-isolation binary: test-wechat-state
+    vx python -I -B tests/e2e/channel-isolation.py --binary "{{binary}}"
 
 check-manifests:
     vx cargo run --locked --bin cuemesh -- check --dir examples/cuemesh

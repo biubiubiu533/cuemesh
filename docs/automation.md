@@ -6,7 +6,7 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 
 | Kind | Created with | Fires when |
 | --- | --- | --- |
-| Agent prompt schedule | `cuemesh_automation` MCP tool `create_schedule` (attached to native Codex and non-Studio Claude CLI turns) or `POST /api/v1/personal/{agent}/schedules` | Five-field cron (host local time, down to 1 minute, e.g. `every_minutes: 5` → `*/5 * * * *`). |
+| Agent prompt schedule | `cuemesh_automation` MCP tool `create_schedule` (attached to native Codex and non-Studio Claude CLI turns) or `POST /api/v1/personal/{agent}/schedules` | Five-field cron (host local time by default, or an optional IANA `timezone`, down to 1 minute, e.g. `every_minutes: 5` → `*/5 * * * *`). |
 | Bot workflow schedule | `PUT /api/v1/bots/{id}/schedules/{schedule_id}` | A time expression is due. `interval_seconds` accepts **5 to 31536000**, or a calendar with an IANA timezone and ISO weekdays. |
 | Webhook / event | `POST /api/v1/workspaces/{workspace}/triggers` | Something posts to `/api/v1/work/ingress/{trigger}`. |
 | Host event (file export, DCC event, Windows event) | The same trigger | A host-side watcher posts to the same ingress with the matching `event_type`. |
@@ -39,6 +39,34 @@ following interval. Elapsed intervals after downtime coalesce into one.
 
 The bot's schedule is durable: a restart resumes from `next_run_at_unix`, and a
 long run cannot overlap itself.
+
+## Ordered runtime fallback
+
+Schedules, bots, delegations, and direct runs may declare an ordered
+`runtime_fallback` list of up to 8 promptable agent runtimes (for example
+`"runtime_fallback": ["codex", "claude-code"]` or
+`{"runtimes": ["codex", "claude-code"]}`) on:
+
+- Agent prompt schedules (`create_schedule` MCP tool or `POST /api/v1/personal/{agent}/schedules`)
+- Bot configurations (`PUT /api/v1/bots/{bot}`)
+- Managed subagent and Super Agent delegations (`POST /api/v1/sessions/{id}/subagents/assign`, `POST /api/v1/super/runs`, `cuemesh_subagent`, `cuemesh_delegate`)
+- Scheduled or direct session runs (`POST /api/v1/sessions/{id}/runs`, `POST /api/v1/tasks`)
+
+When the selected runtime cannot continue, CueMesh classifies the reason as
+`offline`, `login_required`, `quota_exhausted`, or `turn_failed`:
+
+- **Safe fallback**: When no prompt has been dispatched (`prompt.started` not
+  yet written) or the provider explicitly rejected the turn before any tool
+  call, approval, streamed output, or task worktree activity, CueMesh advances
+  strictly forward to the next ready fallback runtime and records
+  `original_runtime`, `fallback_runtime`, and `runtime_fallback_reason` on the
+  run (`prompt.runtime_fallback`).
+- **Parked for reconciliation**: When a dispatched turn's outcome is unknown or
+  may already have changed external state, CueMesh never replays the turn on
+  another runtime. Instead it parks the run with
+  `needs_reconciliation: true`, records `runtime_fallback_status:
+  "parked_for_reconciliation"` and `runtime_fallback_reason`, and fences the
+  session until reconciled via `POST /api/v1/sessions/{session}/reconciliations/{run}`.
 
 ## Webhooks and host events
 

@@ -1,8 +1,10 @@
 use super::lanes::ensure_personal_session;
-use super::scheduler::{dispatch_autonomy_task_inner, dispatch_proactive_pulse_inner};
+use super::scheduler::{dispatch_autonomy_task_inner, dispatch_proactive_pulse_inner, Pulse};
 use super::types::*;
 use super::workspace::*;
-use crate::{enqueue_turn, now, AppState, ServerError, TurnRequest};
+use crate::{
+    custom_agents, enqueue_turn, now, runtime_fallback, AppState, ServerError, TurnRequest,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -20,15 +22,37 @@ pub(crate) async fn list_personal_schedules(
     Ok(Json(json!({ "schedules": load_schedules(&root) })))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SavePersonalScheduleRequest {
     id: Option<String>,
     name: String,
     schedule_expr: String,
     prompt: String,
     target_dcc: Option<String>,
+    /// Outer `None` means the field was omitted (preserve an existing timezone);
+    /// `Some(None)` clears it back to host-local time.
+    #[serde(default, deserialize_with = "deserialize_optional_timezone")]
+    timezone: Option<Option<String>>,
+    #[serde(default, alias = "ignoreRateLimitHold")]
+    ignore_rate_limit_hold: Option<bool>,
+    /// Outer `None` preserves an existing fallback policy on update; `Some(None)`
+    /// or an empty list clears it.
+    #[serde(
+        default,
+        deserialize_with = "crate::runtime_fallback::deserialize_tri_state_policy"
+    )]
+    runtime_fallback: Option<Option<runtime_fallback::FallbackPolicy>>,
     #[serde(default = "default_true")]
     enabled: bool,
+}
+
+fn deserialize_optional_timezone<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 pub(crate) async fn save_personal_schedule(
@@ -41,6 +65,16 @@ pub(crate) async fn save_personal_schedule(
             "schedule_expr must be a valid 5-field cron expression".into(),
         ));
     }
+    let mut timezone = parse_schedule_timezone(req.timezone.as_ref().and_then(|tz| tz.as_deref()))?;
+    let mut normalized_fallback: Option<Option<Vec<String>>> = match &req.runtime_fallback {
+        Some(Some(policy)) => {
+            let directory = custom_agents::directory(&state).await?;
+            let normalized = policy.normalized_for(directory.team(), &agent_id)?;
+            Some((!normalized.runtimes.is_empty()).then_some(normalized.runtimes))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
     let root = workspace_root(&state, &agent_id);
     let _guard = schedules_lock().lock().await;
     ensure_workspace_dirs(&root)?;
@@ -51,9 +85,31 @@ pub(crate) async fn save_personal_schedule(
         .unwrap_or_else(|| format!("sched_{}", Uuid::new_v4().simple()));
     if let Some(existing) = items.iter_mut().find(|s| s.id == id) {
         existing.name = req.name.trim().to_string();
+        let expr_changed = existing.schedule_expr != req.schedule_expr.trim();
         existing.schedule_expr = req.schedule_expr.trim().to_string();
         existing.prompt = req.prompt.trim().to_string();
         existing.target_dcc = req.target_dcc;
+        let timezone_changed = if req.timezone.is_some() {
+            let tz = timezone.take();
+            if existing.timezone != tz {
+                existing.timezone = tz;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if expr_changed || timezone_changed {
+            // The previous minute key was computed under a different schedule.
+            existing.last_minute_key = None;
+        }
+        if req.ignore_rate_limit_hold.is_some() {
+            existing.ignore_rate_limit_hold = req.ignore_rate_limit_hold;
+        }
+        if let Some(updated_fallback) = normalized_fallback.take() {
+            existing.runtime_fallback = updated_fallback;
+        }
         existing.enabled = req.enabled;
     } else {
         items.insert(
@@ -64,6 +120,9 @@ pub(crate) async fn save_personal_schedule(
                 schedule_expr: req.schedule_expr.trim().to_string(),
                 prompt: req.prompt.trim().to_string(),
                 target_dcc: req.target_dcc,
+                timezone,
+                ignore_rate_limit_hold: req.ignore_rate_limit_hold,
+                runtime_fallback: normalized_fallback.flatten(),
                 enabled: req.enabled,
                 created_at: now(),
                 last_run_at: None,
@@ -103,6 +162,13 @@ pub(crate) async fn run_personal_schedule_now(
         "[Scheduled Task · {} ({})]\n{}",
         sched.name, sched.schedule_expr, sched.prompt
     );
+    let fallback = match sched.runtime_fallback.as_ref() {
+        Some(runtimes) if !runtimes.is_empty() => {
+            let directory = custom_agents::directory(&state).await?;
+            runtime_fallback::filter_promptable(directory.team(), &agent_id, runtimes)
+        }
+        _ => None,
+    };
     let task = enqueue_turn(
         &state,
         &session,
@@ -113,10 +179,14 @@ pub(crate) async fn run_personal_schedule_now(
             ),
             source: "schedule",
             key: None,
-            options: Default::default(),
+            options: crate::run_options::RunOptions {
+                ignore_rate_limit_hold: sched.ignore_rate_limit_hold,
+                ..Default::default()
+            },
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: fallback,
         },
     )
     .await?;
@@ -173,9 +243,25 @@ pub(crate) struct SaveAutonomyTaskRequest {
     title: String,
     goal: String,
     trigger_kind: Option<String>,
+    target_dcc: Option<String>,
     status: Option<String>,
     priority: Option<String>,
     due_at: Option<String>,
+}
+
+fn normalize_dcc(value: &str) -> Result<String, ServerError> {
+    let app = value.trim();
+    if app.is_empty()
+        || app.len() > 64
+        || !app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ServerError::InvalidRequest(
+            "target_dcc must be a DCC type".into(),
+        ));
+    }
+    Ok(app.to_ascii_lowercase())
 }
 
 pub(crate) async fn save_autonomy_task(
@@ -190,17 +276,34 @@ pub(crate) async fn save_autonomy_task(
     }
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
+    let target_dcc = req.target_dcc.as_deref().map(normalize_dcc).transpose()?;
     let (node_id, _) = crate::federation::local_node_identity(&state, &agent_id);
     let mut items = load_autonomy_tasks(&root);
     let id = req
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("auto_{}", &Uuid::new_v4().simple().to_string()[..10]));
-    if let Some(existing) = items.iter_mut().find(|t| t.id == id) {
+    let existing = items.iter_mut().find(|t| t.id == id);
+    let trigger = req
+        .trigger_kind
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|t| t.trigger_kind.as_str()));
+    if target_dcc.is_some() && trigger != Some("dcc_online") {
+        return Err(ServerError::InvalidRequest(
+            "target_dcc requires a dcc_online trigger".into(),
+        ));
+    }
+    if let Some(existing) = existing {
         existing.title = req.title.trim().to_string();
         existing.goal = req.goal.trim().to_string();
         if let Some(tk) = req.trigger_kind {
             existing.trigger_kind = tk;
+            if existing.trigger_kind != "dcc_online" {
+                existing.target_dcc = None;
+            }
+        }
+        if target_dcc.is_some() {
+            existing.target_dcc = target_dcc;
         }
         if let Some(st) = req.status {
             if st == "completed" && existing.completed_at.is_none() {
@@ -226,6 +329,7 @@ pub(crate) async fn save_autonomy_task(
                     req.goal.trim().to_string()
                 },
                 trigger_kind: req.trigger_kind.unwrap_or_else(default_trigger_kind),
+                target_dcc,
                 status: req.status.unwrap_or_else(default_pending_status),
                 priority: req.priority.unwrap_or_else(default_normal_priority),
                 origin_node_id: node_id,
@@ -290,6 +394,7 @@ pub(crate) async fn get_proactive_config(
 pub(crate) struct PutProactiveRequest {
     enabled: Option<bool>,
     auto_on_delta: Option<bool>,
+    target_dcc: Option<String>,
     silent_when_ok: Option<bool>,
     interval_minutes: Option<u64>,
     quiet_start_hour: Option<u8>,
@@ -303,12 +408,21 @@ pub(crate) async fn put_proactive_config(
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
+    let _guard = proactive_write_guard();
     let mut cfg = load_proactive_config(&root);
     if let Some(en) = req.enabled {
         cfg.enabled = en;
     }
     if let Some(ad) = req.auto_on_delta {
         cfg.auto_on_delta = ad;
+    }
+    let previous_target = cfg.target_dcc.clone();
+    if let Some(target) = req.target_dcc {
+        cfg.target_dcc = if target.trim().is_empty() {
+            None
+        } else {
+            Some(normalize_dcc(&target)?)
+        };
     }
     if let Some(sw) = req.silent_when_ok {
         cfg.silent_when_ok = sw;
@@ -323,6 +437,13 @@ pub(crate) async fn put_proactive_config(
         cfg.quiet_end_hour = req.quiet_end_hour;
     }
     save_proactive_config(&root, &cfg)?;
+    if !cfg.enabled || !cfg.auto_on_delta || previous_target != cfg.target_dcc {
+        // An off/on cycle between two polls must also withdraw the old reminder.
+        let mut sensor = load_sensor_state(&root);
+        if sensor.pending_dcc_delta.take().is_some() {
+            save_sensor_state(&root, &sensor)?;
+        }
+    }
     append_trace_event(
         &root,
         "proactive",
@@ -350,7 +471,7 @@ pub(crate) async fn trigger_proactive_pulse(
         .and_then(|b| b.0.reason)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "manual_check_in".to_string());
-    let task = dispatch_proactive_pulse_inner(&state, &agent_id, &reason, true).await?;
+    let task = dispatch_proactive_pulse_inner(&state, &agent_id, Pulse::Manual(&reason)).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({

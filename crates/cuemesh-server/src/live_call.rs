@@ -11,11 +11,28 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+mod target;
+use target::DccTarget;
+pub mod video;
+
 const LIVE_CONFIG_SCOPE: &str = "live:config";
 const DEFAULT_VOICE: &str = "juniper";
 const DEFAULT_ALWAYS_UI: &[&str] = &["delete", "overwrite", "format", "publish", "payment"];
 
-const DISABLED_VOICE_FEATURES: &[(&str, bool)] = &[
+/// First Codex CLI release with the v3 WebRTC realtime protocol used by live
+/// calls (`version: "v3"`, `transport: { type: "webrtc" }`). Upstream added it
+/// in openai/codex#33261; the v3 startup path was validated against 0.145.0.
+const MIN_CODEX_LIVE_CALL_VERSION: (u64, u64, u64) = (0, 145, 0);
+
+/// Thread-scoped feature overrides for the ephemeral live-voice thread.
+///
+/// Codex releases before 0.153 gate `thread/realtime/start` on the thread's
+/// `realtime_conversation` feature. Because a per-thread `features` map
+/// replaces the user's global `[features]` table, the flag has to be restated
+/// here rather than inherited from `[features]` in `config.toml`. Newer Codex
+/// releases keep the key as a no-op compatibility setting.
+const LIVE_THREAD_FEATURES: &[(&str, bool)] = &[
+    ("realtime_conversation", true),
     ("shell_tool", false),
     ("apply_patch_freeform", false),
     ("unified_exec", false),
@@ -29,6 +46,11 @@ const DISABLED_VOICE_FEATURES: &[(&str, bool)] = &[
 #[derive(Debug, Clone)]
 pub enum LiveCallError {
     AuthRequired(String),
+    /// The local Codex CLI predates the v3 WebRTC realtime protocol that live
+    /// calls depend on. Users must upgrade their Codex installation.
+    CodexTooOld(String),
+    DccTargetChanged,
+    Forbidden,
     ProviderMisconfigured(String),
     CallInProgress(String),
     BadOffer(String),
@@ -37,12 +59,28 @@ pub enum LiveCallError {
     InvalidRequest(String),
     ServiceUnavailable(String),
     Upstream(String),
+    LiveVideoUnsupportedVersion(String),
+    LiveVideoInvalidRequest(String),
+    LiveVideoForbiddenField(String),
+    LiveVideoInvalidBinding(String),
+    LiveVideoCodecRequired(String),
+    LiveVideoProviderRequired(String),
+    LiveVideoProviderMismatch(String),
+    LiveVideoUnsupported(String),
+    LiveVideoCodecMismatch(String),
+    LiveVideoInactive(String),
+    LiveVideoBindingExpired(String),
+    LiveVideoBindingMismatch(String),
+    LiveVideoRejected(String),
 }
 
 impl LiveCallError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::AuthRequired(_) => "auth_required",
+            Self::CodexTooOld(_) => "codex_outdated",
+            Self::DccTargetChanged => "dcc_target_changed",
+            Self::Forbidden => "forbidden",
             Self::ProviderMisconfigured(_) => "provider_misconfigured",
             Self::CallInProgress(_) => "call_in_progress",
             Self::BadOffer(_) => "bad_offer",
@@ -51,17 +89,47 @@ impl LiveCallError {
             Self::InvalidRequest(_) => "invalid_request",
             Self::ServiceUnavailable(_) => "service_unavailable",
             Self::Upstream(_) => "upstream_error",
+            Self::LiveVideoUnsupportedVersion(_) => "live_video_unsupported_version",
+            Self::LiveVideoInvalidRequest(_) => "live_video_invalid_request",
+            Self::LiveVideoForbiddenField(_) => "live_video_forbidden_field",
+            Self::LiveVideoInvalidBinding(_) => "live_video_invalid_binding",
+            Self::LiveVideoCodecRequired(_) => "live_video_codec_required",
+            Self::LiveVideoProviderRequired(_) => "live_video_provider_required",
+            Self::LiveVideoProviderMismatch(_) => "live_video_provider_mismatch",
+            Self::LiveVideoUnsupported(_) => "live_video_unsupported",
+            Self::LiveVideoCodecMismatch(_) => "live_video_codec_mismatch",
+            Self::LiveVideoInactive(_) => "live_video_inactive",
+            Self::LiveVideoBindingExpired(_) => "live_video_binding_expired",
+            Self::LiveVideoBindingMismatch(_) => "live_video_binding_mismatch",
+            Self::LiveVideoRejected(_) => "live_video_rejected",
         }
     }
 
     pub fn status(&self) -> StatusCode {
         match self {
             Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
-            Self::ProviderMisconfigured(_) | Self::CallInProgress(_) => StatusCode::CONFLICT,
-            Self::BadOffer(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::CodexTooOld(_) => StatusCode::PRECONDITION_FAILED,
+            Self::ProviderMisconfigured(_)
+            | Self::CallInProgress(_)
+            | Self::DccTargetChanged
+            | Self::LiveVideoProviderRequired(_)
+            | Self::LiveVideoProviderMismatch(_)
+            | Self::LiveVideoUnsupported(_)
+            | Self::LiveVideoCodecMismatch(_)
+            | Self::LiveVideoBindingExpired(_)
+            | Self::LiveVideoBindingMismatch(_) => StatusCode::CONFLICT,
+            Self::BadOffer(_) | Self::LiveVideoInactive(_) | Self::LiveVideoRejected(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidRequest(_)
+            | Self::LiveVideoUnsupportedVersion(_)
+            | Self::LiveVideoInvalidRequest(_)
+            | Self::LiveVideoForbiddenField(_)
+            | Self::LiveVideoInvalidBinding(_)
+            | Self::LiveVideoCodecRequired(_) => StatusCode::BAD_REQUEST,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
@@ -69,7 +137,10 @@ impl LiveCallError {
 
     pub fn message(&self) -> &str {
         match self {
+            Self::DccTargetChanged => "Select the active DCC instance and start a new call",
+            Self::Forbidden => "owner authorization is required for approval decisions",
             Self::AuthRequired(m)
+            | Self::CodexTooOld(m)
             | Self::ProviderMisconfigured(m)
             | Self::CallInProgress(m)
             | Self::BadOffer(m)
@@ -77,7 +148,20 @@ impl LiveCallError {
             | Self::NotFound(m)
             | Self::InvalidRequest(m)
             | Self::ServiceUnavailable(m)
-            | Self::Upstream(m) => m,
+            | Self::Upstream(m)
+            | Self::LiveVideoUnsupportedVersion(m)
+            | Self::LiveVideoInvalidRequest(m)
+            | Self::LiveVideoForbiddenField(m)
+            | Self::LiveVideoInvalidBinding(m)
+            | Self::LiveVideoCodecRequired(m)
+            | Self::LiveVideoProviderRequired(m)
+            | Self::LiveVideoProviderMismatch(m)
+            | Self::LiveVideoUnsupported(m)
+            | Self::LiveVideoCodecMismatch(m)
+            | Self::LiveVideoInactive(m)
+            | Self::LiveVideoBindingExpired(m)
+            | Self::LiveVideoBindingMismatch(m)
+            | Self::LiveVideoRejected(m) => m,
         }
     }
 }
@@ -98,11 +182,13 @@ impl IntoResponse for LiveCallError {
 impl From<ServerError> for LiveCallError {
     fn from(err: ServerError) -> Self {
         match err {
+            ServerError::DccTargetChanged => Self::DccTargetChanged,
             ServerError::NotFound(m) | ServerError::Directory(DirectoryError::AgentNotFound(m)) => {
                 Self::NotFound(m)
             }
             ServerError::InvalidRequest(m) => Self::InvalidRequest(m),
             ServerError::Unauthorized => Self::AuthRequired("unauthorized".into()),
+            ServerError::Forbidden => Self::Forbidden,
             other => Self::Upstream(other.to_string()),
         }
     }
@@ -163,6 +249,16 @@ pub struct LiveConfig {
     /// Optional dedicated reasoning effort for voice-delegated turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_effort: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/live/config`, adding optional read-only
+/// `liveVideoV1` capability declarations without persisting them into settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveConfigResponse {
+    #[serde(flatten)]
+    pub config: LiveConfig,
+    #[serde(rename = "liveVideoV1", skip_serializing_if = "Option::is_none")]
+    pub live_video_v1: Option<video::LiveVideoConfigV1>,
 }
 
 fn validate_optional_config_token(value: Option<&str>, field: &str) -> Result<(), LiveCallError> {
@@ -392,6 +488,8 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
 pub(super) struct CreateLiveSessionRequest {
     pub sdp: String,
     #[serde(default)]
+    dcc_target: Option<DccTarget>,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
@@ -423,11 +521,15 @@ pub(super) struct CreateLiveSessionRequest {
     /// Optional permission mode override (`auto` | `approval` | `workspace-write` | `danger-full-access` | `read-only`).
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Optional `liveVideo` v1 negotiation descriptor sent alongside SDP.
+    #[serde(default)]
+    pub live_video: Option<Value>,
 }
 
 /// Request payload for `PATCH /api/v1/live/sessions/{call_id}` to hot-swap
-/// the executing brain model, effort, or permission mode mid-call without
-/// interrupting the WebRTC audio transport.
+/// the executing brain model, effort, or permission mode mid-call, or send
+/// `liveVideo` share controls (`pause`/`stop`/`revoke`/`expire`/`disconnect`),
+/// without interrupting the WebRTC audio transport.
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UpdateLiveSessionRequest {
@@ -437,6 +539,8 @@ pub(super) struct UpdateLiveSessionRequest {
     pub effort: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub live_video: Option<Value>,
 }
 
 /// Request payload for `POST /api/v1/live/sessions/{call_id}/utterances`.
@@ -481,6 +585,8 @@ pub struct NegotiateRequest {
     pub voice_model: Option<String>,
     pub session_id: String,
     pub system_prompt: String,
+    /// Sanitized optional video negotiation request (zero handles/secrets).
+    pub live_video: Option<video::LiveVideoNegotiation>,
 }
 
 /// Result returned by a successfully negotiated upstream voice provider.
@@ -493,6 +599,10 @@ pub struct NegotiatedUpstream {
     /// `thread/realtime/transcript/done` notifications) so delegation works even
     /// when the client data channel doesn't emit a final-transcript frame.
     pub server_utterances: Option<mpsc::UnboundedReceiver<String>>,
+    /// Optional accepted video negotiation echo from the upstream adapter.
+    pub live_video: Option<video::LiveVideoAccepted>,
+    /// Optional upstream video event stream filtered by active `(shareId, generation)`.
+    pub server_video_events: Option<mpsc::UnboundedReceiver<video::LiveVideoPeerEvent>>,
 }
 
 /// Uniform control surface over any upstream voice runtime (Codex realtime,
@@ -502,11 +612,36 @@ pub trait LiveUpstreamHandle: Send + Sync {
     fn append_text(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
+    /// Pause the negotiated video share without tearing down audio or runs.
+    /// Returns `true` when the peer explicitly acknowledged the pause.
+    fn pause_video(
+        &self,
+        _share_id: String,
+        _generation: u64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
+    /// Stop the negotiated video share and invalidate its generation on the peer.
+    /// Returns `true` when the peer explicitly acknowledged closure.
+    fn stop_video(
+        &self,
+        _share_id: String,
+        _generation: u64,
+        _reason: String,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 /// Factory that runs preflight + provider negotiation for a new live call.
 pub trait LiveCallBackend: Send + Sync {
+    /// Optional `liveVideoV1` capability matrix. Returning `None` omits
+    /// `liveVideoV1` from `GET /api/v1/live/config`, meaning live video is not
+    /// advertised by this server/backend.
+    fn live_video_capabilities(&self) -> Option<video::LiveVideoConfigV1> {
+        None
+    }
     fn negotiate<'a>(
         &'a self,
         req: NegotiateRequest,
@@ -538,6 +673,57 @@ pub fn evaluate_codex_preflight(account: &Value, _config: &Value) -> Result<(), 
         return Err(LiveCallError::AuthRequired(msg.into()));
     }
     Ok(())
+}
+
+/// Extract the Codex CLI version from an app-server `initialize` response's
+/// `userAgent`. Codex formats it as
+/// `<originator>/<codex-version> (<os>) ...`; the leading token is enough.
+fn parse_codex_user_agent_version(user_agent: &str) -> Option<(u64, u64, u64)> {
+    let product = user_agent.split_whitespace().next()?;
+    let version = product.rsplit_once('/')?.1;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split('-').next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn codex_live_call_unsupported_error() -> LiveCallError {
+    LiveCallError::CodexTooOld(format!(
+        "Codex CLI is too old for live calls: live voice needs the v3 WebRTC realtime API \
+         (Codex CLI {}.{}.{} or newer). Run `npm install -g @openai/codex@latest` (or update \
+         your Codex installation), then restart DCC Buddy.",
+        MIN_CODEX_LIVE_CALL_VERSION.0, MIN_CODEX_LIVE_CALL_VERSION.1, MIN_CODEX_LIVE_CALL_VERSION.2
+    ))
+}
+
+/// Translate the failures an old Codex CLI reports for the v3 realtime API
+/// into one actionable error instead of the raw JSON-RPC message.
+fn codex_realtime_start_error(method: &str, message: &str) -> Option<LiveCallError> {
+    if method != "thread/realtime/start" {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    (message.contains("does not support realtime conversation")
+        || lower.contains("method not found")
+        || lower.contains("unknown method"))
+    .then(codex_live_call_unsupported_error)
+}
+
+/// Classify a Codex app-server JSON-RPC error response. The realtime-start
+/// capability failure is checked first because the legacy message embeds the
+/// thread UUID, which can coincidentally contain "401" or "429".
+fn codex_rpc_error(method: &str, message: &str) -> LiveCallError {
+    if let Some(error) = codex_realtime_start_error(method, message) {
+        return error;
+    }
+    if message.contains("429") || message.to_lowercase().contains("rate limit") {
+        return LiveCallError::RateLimited(message.to_owned());
+    }
+    if message.contains("401") || message.to_lowercase().contains("unauthorized") {
+        return LiveCallError::AuthRequired(message.to_owned());
+    }
+    LiveCallError::Upstream(format!("{method}: {message}"))
 }
 
 /// Default production backend: prefers Codex subscription WebRTC, then falls
@@ -585,22 +771,44 @@ impl DefaultLiveCallBackend {
             next_id: 1,
         };
 
-        proc.call(
-            "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "cuemesh-live",
-                    "title": "CueMesh Live",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "experimentalApi": true,
-                    "requestAttestation": false
-                }
-            }),
-        )
-        .await?;
+        let initialize = proc
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "cuemesh-live",
+                        "title": "CueMesh Live",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "experimentalApi": true,
+                        "requestAttestation": false
+                    }
+                }),
+            )
+            .await?;
         proc.notify("initialized", json!({})).await?;
+
+        if let Some(version) = initialize
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .and_then(parse_codex_user_agent_version)
+        {
+            if version < MIN_CODEX_LIVE_CALL_VERSION {
+                return Err(LiveCallError::CodexTooOld(format!(
+                    "Codex CLI {}.{}.{} is too old for live calls. Live voice needs the v3 \
+                     WebRTC realtime API added in Codex CLI {}.{}.{}; run `npm install -g \
+                     @openai/codex@latest` (or update your Codex installation), then restart \
+                     DCC Buddy.",
+                    version.0,
+                    version.1,
+                    version.2,
+                    MIN_CODEX_LIVE_CALL_VERSION.0,
+                    MIN_CODEX_LIVE_CALL_VERSION.1,
+                    MIN_CODEX_LIVE_CALL_VERSION.2
+                )));
+            }
+        }
 
         // Upfront preflight: distinguish auth_required vs provider_misconfigured
         // BEFORE attempting thread/realtime/start.
@@ -613,7 +821,7 @@ impl DefaultLiveCallBackend {
         evaluate_codex_preflight(&account, &config)?;
 
         let mut features = serde_json::Map::new();
-        for (name, enabled) in DISABLED_VOICE_FEATURES {
+        for (name, enabled) in LIVE_THREAD_FEATURES {
             features.insert((*name).to_owned(), json!(enabled));
         }
         let thread = proc
@@ -759,6 +967,8 @@ impl DefaultLiveCallBackend {
             voice: req.voice.clone(),
             handle,
             server_utterances: Some(utt_rx),
+            live_video: None,
+            server_video_events: None,
         })
     }
 
@@ -823,16 +1033,36 @@ impl DefaultLiveCallBackend {
             voice: "default".into(),
             handle: Arc::new(NoopUpstreamHandle),
             server_utterances: None,
+            live_video: None,
+            server_video_events: None,
         })
     }
 }
 
 impl LiveCallBackend for DefaultLiveCallBackend {
+    fn live_video_capabilities(&self) -> Option<video::LiveVideoConfigV1> {
+        #[cfg(test)]
+        if let Some(backend) = crate::accounts::test_live_call_backend() {
+            return backend.live_video_capabilities();
+        }
+        Some(video::default_live_video_config())
+    }
+
     fn negotiate<'a>(
         &'a self,
         req: NegotiateRequest,
     ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some(backend) = crate::accounts::test_live_call_backend() {
+                return backend.negotiate(req).await;
+            }
+            if req.live_video.is_some() && req.provider == "auto" {
+                return Err(LiveCallError::LiveVideoProviderRequired(
+                    "explicit provider is required when liveVideo mode is active; refusing implicit provider switching"
+                        .into(),
+                ));
+            }
             match req.provider.as_str() {
                 "codex" => self.negotiate_codex(&req).await,
                 "openai" => self.negotiate_openai(&req).await,
@@ -921,13 +1151,7 @@ impl CodexLiveRpc {
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("codex RPC error");
-                        if msg.contains("429") || msg.to_lowercase().contains("rate limit") {
-                            return Err(LiveCallError::RateLimited(msg.to_owned()));
-                        }
-                        if msg.contains("401") || msg.to_lowercase().contains("unauthorized") {
-                            return Err(LiveCallError::AuthRequired(msg.to_owned()));
-                        }
-                        return Err(LiveCallError::Upstream(format!("{method}: {msg}")));
+                        return Err(codex_rpc_error(method, msg));
                     }
                     return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -1149,6 +1373,7 @@ struct ActiveLiveRun {
 struct ActiveCall {
     call_id: String,
     session_id: String,
+    dcc_target: Option<DccTarget>,
     agent_id: String,
     provider: String,
     voice: String,
@@ -1179,15 +1404,27 @@ struct ActiveCall {
     /// Run IDs that already emitted their terminal `live.reply.done` so delayed status
     /// snapshots or duplicate events never overtake a completed reply.
     finalized_runs: Mutex<std::collections::HashSet<String>>,
+    /// Serialize interrupt requests and cancellation announcements, independently
+    /// of normal success and failure finalization.
+    interrupt_lock: Mutex<()>,
+    /// Orders final task admission and approval decisions against call retirement.
+    admission: Mutex<()>,
+    #[cfg(test)]
+    before_cancel: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
     /// follower cancellation events do not speak a duplicate announcement.
     announced_cancelled: Mutex<std::collections::HashSet<String>>,
+    /// Tracks the optional `liveVideoV1` share binding and fenced closed generations.
+    video: Mutex<video::LiveVideoShareTracker>,
     closed: std::sync::atomic::AtomicBool,
 }
 
 impl ActiveCall {
     async fn emit(&self, event: &str, data: Value) -> LiveEvent {
         let mut guard = self.history.lock().await;
+        if let Some(last) = guard.1.last().filter(|event| event.event == "live.closed") {
+            return last.clone();
+        }
         guard.0 += 1;
         let seq = guard.0;
         let mut payload = data;
@@ -1215,6 +1452,7 @@ pub struct LiveCallRegistry {
     backend: Arc<dyn LiveCallBackend>,
     calls: Arc<Mutex<HashMap<String, Arc<ActiveCall>>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
+    closed_video_bindings: Arc<Mutex<video::ClosedVideoBindings>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1230,6 +1468,7 @@ impl LiveCallRegistry {
             backend,
             calls: Arc::new(Mutex::new(HashMap::new())),
             by_session: Arc::new(Mutex::new(HashMap::new())),
+            closed_video_bindings: Arc::new(Mutex::new(video::ClosedVideoBindings::default())),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -1256,10 +1495,98 @@ impl LiveCallRegistry {
             calls.drain().map(|(_, call)| call).collect()
         };
         for call in active_calls {
-            call.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            stop_active_video_binding(self, &call, "shutdown").await;
+            call.retire().await;
             call.upstream.stop().await;
         }
     }
+}
+
+fn close_video_binding_locked(
+    tracker: &mut video::LiveVideoShareTracker,
+    expected: Option<(&str, u64)>,
+    reason: &str,
+) -> Option<video::LiveVideoAccepted> {
+    let current = tracker.current_active_or_paused()?.clone();
+    if let Some((share_id, generation)) = expected {
+        if current.share_id != share_id || current.generation != generation {
+            return None;
+        }
+    }
+    tracker.mark_closed(&current.share_id, current.generation);
+    let mut closed = current.clone();
+    closed.state = video::LiveVideoShareState::Stopped;
+    closed.direction = "none".into();
+    closed.stopped_reason = Some(reason.to_owned());
+    tracker.set_current(closed);
+    Some(current)
+}
+
+async fn finalize_stopped_video_binding(
+    call: &Arc<ActiveCall>,
+    binding: &video::LiveVideoAccepted,
+    reason: &str,
+) -> Value {
+    let peer_acked = timeout(
+        video::VIDEO_CONTROL_ACK_TIMEOUT,
+        call.upstream.stop_video(
+            binding.share_id.clone(),
+            binding.generation,
+            reason.to_owned(),
+        ),
+    )
+    .await
+    .unwrap_or(false);
+    let ack_mode = if peer_acked {
+        "peer_ack"
+    } else {
+        "local_fenced"
+    };
+    let payload = json!({
+        "callId": call.call_id,
+        "sessionId": call.session_id,
+        "version": binding.version,
+        "mode": binding.mode,
+        "codec": binding.codec,
+        "shareId": binding.share_id,
+        "generation": binding.generation,
+        "provider": binding.provider,
+        "transport": binding.transport,
+        "state": "stopped",
+        "direction": "none",
+        "reason": reason,
+        "generationInvalidated": true,
+        "ackMode": ack_mode,
+    });
+    call.emit("live.video.stopped", payload.clone()).await;
+    payload
+}
+
+async fn stop_active_video_binding_matching(
+    registry: &LiveCallRegistry,
+    call: &Arc<ActiveCall>,
+    expected: Option<(&str, u64)>,
+    reason: &str,
+) -> Option<Value> {
+    let binding = {
+        let mut tracker = call.video.lock().await;
+        let current = close_video_binding_locked(&mut tracker, expected, reason)?;
+        registry.closed_video_bindings.lock().await.mark_closed(
+            &call.session_id,
+            &current.share_id,
+            current.generation,
+        );
+        current
+    };
+    Some(finalize_stopped_video_binding(call, &binding, reason).await)
+}
+
+async fn stop_active_video_binding(
+    registry: &LiveCallRegistry,
+    call: &Arc<ActiveCall>,
+    reason: &str,
+) -> Option<Value> {
+    stop_active_video_binding_matching(registry, call, None, reason).await
 }
 
 async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError> {
@@ -1271,13 +1598,18 @@ async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError>
 }
 
 pub(super) async fn get_config(
-    State(state): State<AppState>,
-) -> Result<Json<LiveConfig>, LiveCallError> {
-    Ok(Json(load_live_config(&state).await?))
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<LiveConfigResponse>, LiveCallError> {
+    let config = load_live_config(&state).await?;
+    let live_video_v1 = state.live_calls.backend.live_video_capabilities();
+    Ok(Json(LiveConfigResponse {
+        config,
+        live_video_v1,
+    }))
 }
 
 pub(super) async fn patch_config(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(raw_patch): Json<Value>,
 ) -> Result<Json<LiveConfig>, LiveCallError> {
     let Some(obj) = raw_patch.as_object() else {
@@ -1625,8 +1957,24 @@ async fn build_live_voice_prompt(
     (prompt, receipt_json)
 }
 
+/// A dedicated route prevents legacy servers from silently discarding the
+/// binding as an unknown field in an ordinary session request.
+pub(super) async fn create_dcc_session(
+    state: accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    Json(req): Json<CreateLiveSessionRequest>,
+) -> Result<Json<Value>, LiveCallError> {
+    if req.dcc_target.is_none() {
+        return Err(LiveCallError::InvalidRequest(
+            "dccTarget is required".into(),
+        ));
+    }
+    create_session(state, axum::Extension(principal), Json(req)).await
+}
+
 pub(super) async fn create_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
     if state.live_calls.is_shutting_down() {
@@ -1647,10 +1995,123 @@ pub(super) async fn create_session(
         trimmed.replace("\r\n", "\n").replace('\n', "\r\n")
     );
 
+    if let Some(target) = &req.dcc_target {
+        target.verify(&state).await?;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let live_video_req = match req.live_video.as_ref() {
+        Some(raw) => Some(video::parse_video_request(raw, now_ms)?),
+        None => None,
+    };
+
+    let live_cfg = load_live_config(&state).await.unwrap_or_default();
+    let provider = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_lowercase();
+    let voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_cfg
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_VOICE)
+        .to_owned();
+    let voice_model = normalize_optional_model(req.voice_model.as_deref())
+        .or_else(|| normalize_optional_model(live_cfg.voice_model.as_deref()));
+
+    // Validate video capability and offer SDP BEFORE tearing down any existing
+    // active call on `replaceExisting: true` so a bad replacement never drops
+    // a healthy call.
+    let video_caps = state.live_calls.backend.live_video_capabilities();
+    let video_negotiation = if let Some(ref vreq) = live_video_req {
+        match vreq.mode {
+            video::LiveVideoMode::None => None,
+            video::LiveVideoMode::WebrtcVideo | video::LiveVideoMode::ImageFrames => {
+                let codec = vreq.codec.as_deref().ok_or_else(|| {
+                    LiveCallError::LiveVideoCodecRequired("liveVideo.codec is required".into())
+                })?;
+                let cap = video::resolve_capability(
+                    video_caps.as_ref(),
+                    &provider,
+                    voice_model.as_deref(),
+                    vreq.mode,
+                    codec,
+                )?;
+                if vreq.mode == video::LiveVideoMode::WebrtcVideo {
+                    video::validate_offer_sdp_for_video(&offer, codec)?;
+                }
+                let limits = cap.limits.clone().ok_or_else(|| {
+                    LiveCallError::LiveVideoUnsupported("liveVideo limits unavailable".into())
+                })?;
+                Some(video::LiveVideoNegotiation {
+                    version: vreq.version,
+                    mode: vreq.mode,
+                    codec: codec.to_owned(),
+                    share_id: vreq.share_id.clone(),
+                    generation: vreq.generation,
+                    transport: cap.transport.clone(),
+                    limits,
+                    expires_at_ms: vreq.expires_at_ms,
+                })
+            }
+        }
+    } else {
+        None
+    };
+
     let is_dedicated_voice_thread = req.session_id.is_none();
     let session =
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
             .await?;
+
+    // Enforce fresh share binding across reconnect / replaceExisting calls before
+    // closing the previous call or calling the upstream provider.
+    if let Some(ref vreq) = live_video_req {
+        if vreq.mode != video::LiveVideoMode::None {
+            if state
+                .live_calls
+                .closed_video_bindings
+                .lock()
+                .await
+                .is_closed(&session.id, &vreq.share_id, vreq.generation)
+            {
+                return Err(LiveCallError::LiveVideoBindingExpired(
+                    "liveVideo share binding was already closed; start sharing with a fresh shareId or higher generation"
+                        .into(),
+                ));
+            }
+            let existing_call = {
+                let by_session = state.live_calls.by_session.lock().await;
+                let calls = state.live_calls.calls.lock().await;
+                by_session
+                    .get(&session.id)
+                    .and_then(|id| calls.get(id).cloned())
+            };
+            if let Some(existing) = existing_call {
+                let tracker = existing.video.lock().await;
+                let reused_active = tracker.current.as_ref().is_some_and(|cur| {
+                    cur.share_id == vreq.share_id && vreq.generation <= cur.generation
+                });
+                if reused_active || tracker.is_closed(&vreq.share_id, vreq.generation) {
+                    return Err(LiveCallError::LiveVideoBindingExpired(
+                        "liveVideo share binding is already in use or expired; use a fresh shareId or higher generation"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
     clear_stale_live_reconciliation(&state, &session.id).await;
     // Tag session metadata so clients can visually distinguish voice threads from normal chat threads.
     let _ = super::apply_session_meta_patch(
@@ -1692,9 +2153,12 @@ pub(super) async fn create_session(
                         .remove(&existing_call_id)
                 };
                 if let Some(old_call) = removed {
-                    old_call
-                        .closed
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    stop_active_video_binding(&state.live_calls, &old_call, "replaced").await;
+                    old_call.retire().await;
+                    state
+                        .pending_run_approvals
+                        .cancel_for_call(&old_call.session_id, &old_call.call_id)
+                        .await;
                     old_call
                         .emit(
                             "live.closed",
@@ -1714,31 +2178,6 @@ pub(super) async fn create_session(
             }
         }
     }
-
-    let live_cfg = load_live_config(&state).await.unwrap_or_default();
-    let provider = req
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto")
-        .to_lowercase();
-    let voice = req
-        .voice
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            live_cfg
-                .voice
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(DEFAULT_VOICE)
-        .to_owned();
-    let voice_model = normalize_optional_model(req.voice_model.as_deref())
-        .or_else(|| normalize_optional_model(live_cfg.voice_model.as_deref()));
 
     let initial_model = match normalize_optional_model(req.model.as_deref())
         .or_else(|| normalize_optional_model(live_cfg.execution_model.as_deref()))
@@ -1765,19 +2204,110 @@ pub(super) async fn create_session(
         .backend
         .negotiate(NegotiateRequest {
             offer_sdp: offer.to_owned(),
-            provider,
+            provider: provider.clone(),
             voice,
             voice_model: voice_model.clone(),
             session_id: session.id.clone(),
             system_prompt,
+            live_video: video_negotiation.clone(),
         })
         .await?;
 
+    // Negotiation may outlive the process the caller selected.
+    if let Some(target) = &req.dcc_target {
+        if let Err(err) = target.verify(&state).await {
+            negotiated.handle.stop().await;
+            return Err(err);
+        }
+    }
     let call_id = format!("call_{}", Uuid::new_v4().simple());
+
+    // Validate provider video answer BEFORE marking the call or share video-ready.
+    let accepted_video: Option<video::LiveVideoAccepted> = if let Some(ref vreq) = live_video_req {
+        match vreq.mode {
+            video::LiveVideoMode::None => Some(video::LiveVideoAccepted {
+                version: vreq.version,
+                mode: video::LiveVideoMode::None,
+                codec: None,
+                share_id: vreq.share_id.clone(),
+                generation: vreq.generation,
+                call_id: call_id.clone(),
+                provider: negotiated.provider.clone(),
+                transport: "webrtc".into(),
+                state: video::LiveVideoShareState::Inactive,
+                direction: "none".into(),
+                limits: None,
+                negotiated_at_ms: None,
+                expires_at_ms: vreq.expires_at_ms,
+                stopped_reason: None,
+            }),
+            video::LiveVideoMode::WebrtcVideo | video::LiveVideoMode::ImageFrames => {
+                let vneg = video_negotiation.as_ref().expect("video negotiation built");
+                if !negotiated.provider.eq_ignore_ascii_case(&provider) {
+                    negotiated.handle.stop().await;
+                    return Err(LiveCallError::LiveVideoProviderMismatch(format!(
+                        "provider switched from '{provider}' to '{}'; refusing liveVideo negotiation",
+                        negotiated.provider
+                    )));
+                }
+                let direction = if vneg.mode == video::LiveVideoMode::WebrtcVideo {
+                    match video::validate_answer_sdp_for_video(&negotiated.answer_sdp, &vneg.codec)
+                    {
+                        Ok(dir) => dir,
+                        Err(err) => {
+                            negotiated.handle.stop().await;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    "frames"
+                };
+                if let Some(ref echo) = negotiated.live_video {
+                    let mismatch = echo.version != vneg.version
+                        || echo.mode != vneg.mode
+                        || echo.share_id != vneg.share_id
+                        || echo.generation != vneg.generation
+                        || !echo.provider.eq_ignore_ascii_case(&provider)
+                        || echo
+                            .codec
+                            .as_deref()
+                            .is_none_or(|c| !c.eq_ignore_ascii_case(&vneg.codec))
+                        || echo.state != video::LiveVideoShareState::Active;
+                    if mismatch {
+                        negotiated.handle.stop().await;
+                        return Err(LiveCallError::LiveVideoRejected(
+                            "provider video echo did not match the requested binding and mode"
+                                .into(),
+                        ));
+                    }
+                }
+                Some(video::LiveVideoAccepted {
+                    version: vneg.version,
+                    mode: vneg.mode,
+                    codec: Some(vneg.codec.clone()),
+                    share_id: vneg.share_id.clone(),
+                    generation: vneg.generation,
+                    call_id: call_id.clone(),
+                    provider: negotiated.provider.clone(),
+                    transport: vneg.transport.clone(),
+                    state: video::LiveVideoShareState::Active,
+                    direction: direction.to_owned(),
+                    limits: Some(vneg.limits.clone()),
+                    negotiated_at_ms: Some(Utc::now().timestamp_millis()),
+                    expires_at_ms: vneg.expires_at_ms,
+                    stopped_reason: None,
+                })
+            }
+        }
+    } else {
+        None
+    };
+
     let (events_tx, _) = broadcast::channel(128);
     let active = Arc::new(ActiveCall {
         call_id: call_id.clone(),
         session_id: session.id.clone(),
+        dcc_target: req.dcc_target,
         agent_id: session.agent_id.clone(),
         provider: negotiated.provider.clone(),
         voice: negotiated.voice.clone(),
@@ -1795,9 +2325,17 @@ pub(super) async fn create_session(
         active_run: Mutex::new(None),
         queued_runs: Mutex::new(std::collections::VecDeque::new()),
         finalized_runs: Mutex::new(std::collections::HashSet::new()),
+        interrupt_lock: Mutex::new(()),
+        admission: Mutex::new(()),
+        #[cfg(test)]
+        before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
+        video: Mutex::new(video::LiveVideoShareTracker::default()),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
+    if let Some(ref accepted) = accepted_video {
+        active.video.lock().await.set_current(accepted.clone());
+    }
 
     {
         let mut by_session = state.live_calls.by_session.lock().await;
@@ -1831,16 +2369,19 @@ pub(super) async fn create_session(
 
     if let Some(mut server_utts) = negotiated.server_utterances {
         let pump_state = state.clone();
+        let pump_principal = principal;
         let pump_call_id = call_id.clone();
+        let source = Arc::downgrade(&active);
         tokio::spawn(async move {
             while let Some(text) = server_utts.recv().await {
                 let utt_id = format!("srv_{}", Uuid::new_v4().simple());
-                let _ = post_utterance(
-                    State(pump_state.clone()),
+                let result = post_utterance(
+                    accounts::ScopedState(pump_state.clone()),
+                    axum::Extension(pump_principal.clone()),
                     Path(pump_call_id.clone()),
                     Json(UtteranceRequest {
                         text,
-                        utterance_id: utt_id,
+                        utterance_id: utt_id.clone(),
                         r#final: true,
                         model: None,
                         effort: None,
@@ -1848,29 +2389,104 @@ pub(super) async fn create_session(
                     }),
                 )
                 .await;
+                if let Err(error) = result {
+                    if let Some(call) = source.upgrade().filter(|c| c.dcc_target.is_some()) {
+                        call.emit(
+                            "live.transcript.rejected",
+                            json!({"source":"server", "code":error.code(), "utteranceId":utt_id}),
+                        )
+                        .await;
+                    }
+                }
             }
         });
     }
 
-    active
-        .emit(
-            "live.connected",
-            json!({
-                "callId": call_id,
-                "sessionId": session.id,
-                "agentId": session.agent_id,
-                "provider": active.provider,
-                "model": initial_model,
-                "effort": initial_effort,
-                "voice": active.voice,
-                "voiceModel": active.voice_model,
-                "source": req.source.as_deref().unwrap_or("unknown"),
-                "contextReceipt": context_receipt,
-            }),
-        )
-        .await;
+    if let Some(mut video_events) = negotiated.server_video_events {
+        let sink = Arc::downgrade(&active);
+        let registry = state.live_calls.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = video_events.recv().await {
+                let Some(call) = sink.upgrade() else { break };
+                if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                match ev.event.as_str() {
+                    "stopped" | "revoked" | "expired" | "disconnected" => {
+                        let reason = ev.reason.as_deref().unwrap_or(ev.event.as_str());
+                        stop_active_video_binding_matching(
+                            &registry,
+                            &call,
+                            Some((&ev.share_id, ev.generation)),
+                            reason,
+                        )
+                        .await;
+                    }
+                    "paused" => {
+                        let mut tracker = call.video.lock().await;
+                        if let Some(cur) = tracker.current.as_mut().filter(|cur| {
+                            cur.share_id == ev.share_id
+                                && cur.generation == ev.generation
+                                && cur.state == video::LiveVideoShareState::Active
+                        }) {
+                            cur.state = video::LiveVideoShareState::Paused;
+                            let payload = json!({
+                                "callId": call.call_id,
+                                "sessionId": call.session_id,
+                                "shareId": ev.share_id,
+                                "generation": ev.generation,
+                                "state": "paused",
+                                "reason": ev.reason.as_deref().unwrap_or("peer_paused"),
+                            });
+                            call.emit("live.video.paused", payload).await;
+                        }
+                    }
+                    _ => {
+                        let tracker = call.video.lock().await;
+                        if tracker.accept_peer_event(&ev) {
+                            call.emit(
+                                "live.video.state",
+                                json!({
+                                    "callId": call.call_id,
+                                    "sessionId": call.session_id,
+                                    "shareId": ev.share_id,
+                                    "generation": ev.generation,
+                                    "event": ev.event,
+                                    "state": ev.state,
+                                    "reason": ev.reason,
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
-    Ok(Json(json!({
+    let mut connected_payload = json!({
+        "callId": call_id,
+        "sessionId": session.id,
+        "agentId": session.agent_id,
+        "provider": active.provider,
+        "model": initial_model,
+        "effort": initial_effort,
+        "voice": active.voice,
+        "voiceModel": active.voice_model,
+        "source": req.source.as_deref().unwrap_or("unknown"),
+        "contextReceipt": context_receipt,
+    });
+    if let Some(ref accepted) = accepted_video {
+        connected_payload["liveVideo"] = json!(accepted);
+    }
+    active.emit("live.connected", connected_payload).await;
+    if let Some(ref accepted) = accepted_video {
+        if accepted.mode != video::LiveVideoMode::None {
+            active.emit("live.video.negotiated", json!(accepted)).await;
+        }
+    }
+
+    let mut response_payload = json!({
         "callId": call_id,
         "sessionId": session.id,
         "agentId": session.agent_id,
@@ -1882,11 +2498,15 @@ pub(super) async fn create_session(
         "voice": active.voice,
         "voiceModel": active.voice_model,
         "contextReceipt": context_receipt,
-    })))
+    });
+    if let Some(ref accepted) = accepted_video {
+        response_payload["liveVideo"] = json!(accepted);
+    }
+    Ok(Json(active.receipt(response_payload)))
 }
 
 pub(super) async fn list_sessions(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, LiveCallError> {
     let calls: Vec<Arc<ActiveCall>> = state
         .live_calls
@@ -1905,7 +2525,8 @@ pub(super) async fn list_sessions(
         let utterance_count = call.utterances.lock().await.len();
         let model = call.run_model.lock().await.clone();
         let effort = call.run_effort.lock().await.clone();
-        items.push(json!({
+        let live_video = call.video.lock().await.snapshot();
+        let mut item = json!({
             "callId": call.call_id,
             "sessionId": call.session_id,
             "agentId": call.agent_id,
@@ -1917,13 +2538,17 @@ pub(super) async fn list_sessions(
             "contextReceipt": call.context_receipt,
             "utteranceCount": utterance_count,
             "lastSeq": last_seq,
-        }));
+        });
+        if let Some(ref lv) = live_video {
+            item["liveVideo"] = json!(lv);
+        }
+        items.push(call.receipt(item));
     }
     Ok(Json(json!({ "sessions": items })))
 }
 
 pub(super) async fn get_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
 ) -> Result<Json<Value>, LiveCallError> {
     let call = state
@@ -1951,7 +2576,8 @@ pub(super) async fn get_session(
     let model = call.run_model.lock().await.clone();
     let effort = call.run_effort.lock().await.clone();
     let permission_mode = call.run_permission_mode.lock().await.clone();
-    Ok(Json(json!({
+    let live_video = call.video.lock().await.snapshot();
+    let mut payload = json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
@@ -1966,11 +2592,15 @@ pub(super) async fn get_session(
         "utterances": utterances,
         "lastSeq": last_seq,
         "recentEvents": recent_events,
-    })))
+    });
+    if let Some(ref lv) = live_video {
+        payload["liveVideo"] = json!(lv);
+    }
+    Ok(Json(call.receipt(payload)))
 }
 
 pub(super) async fn patch_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
     Json(req): Json<UpdateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
@@ -1989,6 +2619,206 @@ pub(super) async fn patch_session(
         )));
     }
 
+    // Validate `liveVideo` control command before mutating call options so
+    // an invalid control payload never applies a partial update.
+    let video_ctrl = match req.live_video.as_ref() {
+        Some(raw) => Some(video::parse_video_control_request(raw)?),
+        None => None,
+    };
+
+    let video_ctrl_result = if let Some(ctrl) = video_ctrl {
+        let reason = ctrl
+            .reason
+            .clone()
+            .unwrap_or_else(|| ctrl.action.default_reason().to_owned());
+
+        if ctrl.action == video::LiveVideoControlAction::Pause {
+            enum PauseDecision {
+                Transitioned(Box<video::LiveVideoAccepted>),
+                AlreadyPaused,
+                Closed,
+                Mismatch,
+            }
+            let decision = {
+                let mut tracker = call.video.lock().await;
+                let matched = tracker
+                    .current_active_or_paused()
+                    .filter(|b| b.share_id == ctrl.share_id && b.generation == ctrl.generation)
+                    .cloned();
+                match matched {
+                    Some(binding) if binding.state == video::LiveVideoShareState::Paused => {
+                        PauseDecision::AlreadyPaused
+                    }
+                    Some(binding) => {
+                        if let Some(cur) = tracker.current.as_mut() {
+                            if cur.share_id == ctrl.share_id
+                                && cur.generation == ctrl.generation
+                                && cur.state == video::LiveVideoShareState::Active
+                            {
+                                cur.state = video::LiveVideoShareState::Paused;
+                            }
+                        }
+                        PauseDecision::Transitioned(Box::new(binding))
+                    }
+                    None => {
+                        let closed = tracker.is_closed(&ctrl.share_id, ctrl.generation)
+                            || state
+                                .live_calls
+                                .closed_video_bindings
+                                .lock()
+                                .await
+                                .is_closed(&call.session_id, &ctrl.share_id, ctrl.generation);
+                        if closed {
+                            PauseDecision::Closed
+                        } else {
+                            PauseDecision::Mismatch
+                        }
+                    }
+                }
+            };
+
+            match decision {
+                PauseDecision::Closed => {
+                    return Err(LiveCallError::LiveVideoBindingExpired(
+                        "liveVideo share binding is already closed".into(),
+                    ));
+                }
+                PauseDecision::Mismatch => {
+                    return Err(LiveCallError::LiveVideoBindingMismatch(
+                        "liveVideo shareId or generation does not match the active binding".into(),
+                    ));
+                }
+                PauseDecision::AlreadyPaused => Some(json!({
+                    "accepted": true,
+                    "acknowledged": true,
+                    "duplicate": true,
+                    "state": "paused",
+                    "shareId": ctrl.share_id,
+                    "generation": ctrl.generation,
+                    "callId": call.call_id,
+                    "reason": reason,
+                })),
+                PauseDecision::Transitioned(binding) => {
+                    let peer_acked = timeout(
+                        video::VIDEO_CONTROL_ACK_TIMEOUT,
+                        call.upstream
+                            .pause_video(ctrl.share_id.clone(), ctrl.generation),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    let ack_mode = if peer_acked {
+                        "peer_ack"
+                    } else {
+                        "local_fenced"
+                    };
+                    let ev = json!({
+                        "accepted": true,
+                        "acknowledged": true,
+                        "duplicate": false,
+                        "callId": call.call_id,
+                        "sessionId": call.session_id,
+                        "version": binding.version,
+                        "mode": binding.mode,
+                        "codec": binding.codec,
+                        "shareId": ctrl.share_id,
+                        "generation": ctrl.generation,
+                        "provider": binding.provider,
+                        "transport": binding.transport,
+                        "state": "paused",
+                        "direction": binding.direction,
+                        "reason": reason,
+                        "ackMode": ack_mode,
+                    });
+                    // Only emit `live.video.paused` if a concurrent stop has not already closed
+                    // this binding while waiting for the peer acknowledgement.
+                    let tracker = call.video.lock().await;
+                    if tracker.current.as_ref().is_some_and(|cur| {
+                        cur.share_id == ctrl.share_id
+                            && cur.generation == ctrl.generation
+                            && cur.state == video::LiveVideoShareState::Paused
+                    }) {
+                        call.emit("live.video.paused", ev.clone()).await;
+                    }
+                    drop(tracker);
+                    Some(ev)
+                }
+            }
+        } else {
+            enum StopDecision {
+                Stopped(Box<video::LiveVideoAccepted>),
+                AlreadyClosed,
+                Mismatch,
+            }
+            let decision = {
+                let mut tracker = call.video.lock().await;
+                if let Some(binding) = close_video_binding_locked(
+                    &mut tracker,
+                    Some((&ctrl.share_id, ctrl.generation)),
+                    &reason,
+                ) {
+                    state
+                        .live_calls
+                        .closed_video_bindings
+                        .lock()
+                        .await
+                        .mark_closed(&call.session_id, &binding.share_id, binding.generation);
+                    StopDecision::Stopped(Box::new(binding))
+                } else {
+                    let closed = tracker.is_closed(&ctrl.share_id, ctrl.generation)
+                        || state
+                            .live_calls
+                            .closed_video_bindings
+                            .lock()
+                            .await
+                            .is_closed(&call.session_id, &ctrl.share_id, ctrl.generation);
+                    if closed {
+                        StopDecision::AlreadyClosed
+                    } else {
+                        StopDecision::Mismatch
+                    }
+                }
+            };
+
+            match decision {
+                StopDecision::Stopped(binding) => {
+                    let mut v = finalize_stopped_video_binding(&call, &binding, &reason).await;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("accepted".into(), json!(true));
+                        obj.insert("acknowledged".into(), json!(true));
+                        obj.insert("duplicate".into(), json!(false));
+                    }
+                    Some(v)
+                }
+                StopDecision::AlreadyClosed => {
+                    // Idempotent duplicate stop / late stop on an already invalidated binding.
+                    Some(json!({
+                        "accepted": true,
+                        "acknowledged": true,
+                        "duplicate": true,
+                        "ignored": true,
+                        "generationInvalidated": true,
+                        "callId": call.call_id,
+                        "sessionId": call.session_id,
+                        "shareId": ctrl.share_id,
+                        "generation": ctrl.generation,
+                        "state": "stopped",
+                        "direction": "none",
+                        "reason": reason,
+                    }))
+                }
+                StopDecision::Mismatch => {
+                    return Err(LiveCallError::LiveVideoBindingMismatch(
+                        "liveVideo shareId or generation does not match the active binding".into(),
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let options_updated =
+        req.model.is_some() || req.effort.is_some() || req.permission_mode.is_some();
     if let Some(raw_model) = req.model.as_deref() {
         let next_model = match normalize_optional_model(Some(raw_model)) {
             Some(m) => Some(m),
@@ -2006,7 +2836,7 @@ pub(super) async fn patch_session(
     let model = call.run_model.lock().await.clone();
     let effort = call.run_effort.lock().await.clone();
     let permission_mode = call.run_permission_mode.lock().await.clone();
-    let payload = json!({
+    let mut payload = json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
@@ -2015,12 +2845,114 @@ pub(super) async fn patch_session(
         "effort": effort,
         "permissionMode": permission_mode,
     });
-    call.emit("live.options.updated", payload.clone()).await;
+    if options_updated {
+        call.emit("live.options.updated", payload.clone()).await;
+    }
+    if let Some(vctrl) = video_ctrl_result {
+        payload["liveVideo"] = vctrl;
+    }
     Ok(Json(payload))
 }
 
+/// Cancel the first still-running turn owned by this call and publish one
+/// terminal interruption result. The task store remains the source of truth
+/// for cancellation, while the Live Call event stream makes the outcome
+/// observable to a reconnecting client.
+async fn interrupt_active_run(
+    state: &AppState,
+    call: &Arc<ActiveCall>,
+    reason: &'static str,
+) -> Result<Option<ActiveLiveRun>, LiveCallError> {
+    let _interrupt = call.interrupt_lock.lock().await;
+    loop {
+        let candidate = call.active_run.lock().await.clone();
+        let candidate = match candidate {
+            Some(run) => Some(run),
+            None => call.queued_runs.lock().await.front().cloned(),
+        };
+        let Some(in_flight) = candidate else {
+            return Ok(None);
+        };
+
+        #[cfg(test)]
+        if let Some((entered, resume)) = call.before_cancel.lock().await.take() {
+            entered.notify_one();
+            resume.notified().await;
+        }
+
+        // A terminal task is returned unchanged. Do not claim finalization until
+        // the store confirms cancellation; its follower may be publishing success.
+        let cancellation = match conversations::request_cancel(state, &in_flight.run_id).await {
+            Ok(task) => Some(task),
+            Err(ServerError::NotFound(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let cancelled = cancellation
+            .as_ref()
+            .is_some_and(|task| matches!(task.status.as_str(), "cancel_requested" | "cancelled"));
+        let should_announce = {
+            let mut active = call.active_run.lock().await;
+            if active
+                .as_ref()
+                .is_some_and(|run| run.run_id == in_flight.run_id)
+            {
+                *active = None;
+            }
+            call.queued_runs
+                .lock()
+                .await
+                .retain(|run| run.run_id != in_flight.run_id);
+            if cancelled
+                && call
+                    .finalized_runs
+                    .lock()
+                    .await
+                    .insert(in_flight.run_id.clone())
+            {
+                call.announced_cancelled
+                    .lock()
+                    .await
+                    .insert(in_flight.run_id.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !should_announce {
+            continue;
+        }
+
+        let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
+        call.emit(
+            "live.interrupted",
+            json!({
+                "runId": in_flight.run_id,
+                "reason": reason,
+                "transport": "client_managed",
+            }),
+        )
+        .await;
+        call.emit(
+            "live.reply.done",
+            json!({
+                "role": "assistant",
+                "runId": in_flight.run_id,
+                "text": reply,
+                "cancelled": true,
+            }),
+        )
+        .await;
+        call.upstream
+            .append_text(format!("[CueMesh Agent Interrupted] {reply}"))
+            .await;
+        call.upstream.append_speech(reply).await;
+        return Ok(Some(in_flight));
+    }
+}
+
 pub(super) async fn post_utterance(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(call_id): Path<String>,
     Json(req): Json<UtteranceRequest>,
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
@@ -2071,11 +3003,26 @@ pub(super) async fn post_utterance(
         }
     }
 
-    // Short-window text dedup between client POST /utterances and server-side
-    // Codex transcript pump so one spoken sentence never spawns two runs.
+    // Keep a stop available even if the host crashed. A replacement process
+    // must not receive a prompt or an approval intended for its predecessor.
+    let stopping = is_live_cancel_intent(text);
+    if let Some(target) = &call.dcc_target {
+        // Declining a pending request cannot grant access. A new prompt
+        // still revalidates the target at the commit boundary below.
+        if !stopping && !matches!(parse_voice_approval_intent(text), VoiceApprovalIntent::Deny) {
+            target.verify(&state).await?;
+        }
+        if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LiveCallError::NotFound(
+                "call closed during DCC lookup".into(),
+            ));
+        }
+    }
+
+    // Reserve a short echo window across the client and server transcript sources.
+    let now_ms = Utc::now().timestamp_millis();
+    let norm = text.to_lowercase();
     {
-        let now_ms = Utc::now().timestamp_millis();
-        let norm = text.to_lowercase();
         let mut recent = call.recent_texts.lock().await;
         recent.retain(|_, ts| now_ms - *ts < 6_000);
         if recent.contains_key(&norm) {
@@ -2084,82 +3031,104 @@ pub(super) async fn post_utterance(
                 Json(json!({ "accepted": true, "deduplicated": true })),
             ));
         }
-        recent.insert(norm, now_ms);
+        recent.insert(norm.clone(), now_ms);
     }
+    let outcome = submit_live_input(state, call.clone(), req, stopping, &principal).await;
+    if outcome.is_err() {
+        // Never release a reservation replaced by a newer successful turn.
+        let mut recent = call.recent_texts.lock().await;
+        if recent.get(&norm) == Some(&now_ms) {
+            recent.remove(&norm);
+        }
+    }
+    outcome
+}
 
+async fn submit_live_input(
+    state: AppState,
+    call: Arc<ActiveCall>,
+    req: UtteranceRequest,
+    stopping: bool,
+    principal: &cuemesh_core::platform::Principal,
+) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+    let text = req.text.trim();
     call.emit(
         "live.transcript.done",
         json!({ "role": "user", "text": text, "utteranceId": req.utterance_id }),
     )
     .await;
 
-    // Check pending approvals for this session before starting a new turn.
-    // Multi-turn approvals are handled one-by-one (peek oldest pending).
+    // A task can ask for permission after its call has ended. Keep that card
+    // in the original conversation without blocking new turns on this call.
+    let scope = call.dcc_target.as_ref().map(|_| call.call_id.as_str());
+    let intent = parse_voice_approval_intent(text);
     if let Some(pending) = state
         .pending_run_approvals
-        .peek_for_session(&call.session_id)
+        .peek_for_call(&call.session_id, scope)
         .await
+        .filter(|candidate| {
+            if stopping {
+                scope.is_none() && candidate.bound_call.is_none()
+            } else {
+                candidate.bound_call.as_deref() == scope
+                    || !matches!(intent, VoiceApprovalIntent::Other)
+            }
+        })
     {
+        if pending.bound_call.as_deref() != scope {
+            return Err(LiveCallError::InvalidRequest(
+                "The pending approval belongs to another call".into(),
+            ));
+        }
+        if let Some(target) = &call.dcc_target {
+            target
+                .check_approval(&state, &call, &pending.run_id)
+                .await?;
+        }
         let config = load_live_config(&state).await?;
         let risk =
             classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
-        match parse_voice_approval_intent(text) {
+        match intent {
             VoiceApprovalIntent::Approve => {
-                if voice_may_approve(&config.approval, risk) {
-                    if let Some(opt_id) = pending.allow_option_id.as_deref() {
-                        if state
-                            .pending_run_approvals
-                            .resolve_pending(&pending.run_id, &pending.approval_id, opt_id)
-                            .await
-                        {
-                            let audit = json!({
-                                "approvalId": pending.approval_id,
-                                "runId": pending.run_id,
-                                "decision": "approved",
-                                "optionId": opt_id,
-                                "risk": risk.as_str(),
-                                "rawTranscript": text,
-                                "source": "voice",
-                            });
-                            call.emit("live.approval.audit", audit.clone()).await;
-                            let _ = state
-                                .store
-                                .append_event(&event(
-                                    &call.session_id,
-                                    "live.approval.audit",
-                                    audit,
-                                ))
-                                .await;
-                            let _ = state
-                                .store
-                                .append_event(&event(
-                                    &call.session_id,
-                                    "prompt.approval.resolved",
-                                    json!({
-                                        "run_id": pending.run_id,
-                                        "approval_id": pending.approval_id,
-                                        "option_id": opt_id,
-                                        "source": "voice",
-                                    }),
-                                ))
-                                .await;
-                            call.upstream
-                                .append_text(format!(
-                                    "[CueMesh Approval Resolved] User approved '{}' by voice; the backend agent is resuming.",
-                                    pending.title
-                                ))
-                                .await;
-                            return Ok((
-                                StatusCode::ACCEPTED,
-                                Json(json!({
-                                    "accepted": true,
-                                    "approvalResolved": true,
-                                    "decision": "approved",
-                                    "approvalId": pending.approval_id,
-                                })),
-                            ));
-                        }
-                    }
+                let actor =
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+                if let Some(opt_id) = pending
+                    .allow_option_id
+                    .as_deref()
+                    .filter(|_| voice_may_approve(&config.approval, risk))
+                {
+                    call.decide(&state, &pending, opt_id, "allow", &actor)
+                        .await?;
+                    let audit = json!({
+                        "approvalId": pending.approval_id,
+                        "runId": pending.run_id,
+                        "decision": "approved",
+                        "decided_by": actor,
+                        "optionId": opt_id,
+                        "risk": risk.as_str(),
+                        "rawTranscript": text,
+                        "source": "voice",
+                    });
+                    call.emit("live.approval.audit", audit.clone()).await;
+                    let _ = state
+                        .store
+                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                        .await;
+                    call.upstream
+                        .append_text(format!(
+                            "[CueMesh Approval Resolved] User approved '{}' by voice; the backend agent is resuming.",
+                            pending.title
+                        ))
+                        .await;
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "accepted": true,
+                            "approvalResolved": true,
+                            "decision": "approved",
+                            "approvalId": pending.approval_id,
+                        })),
+                    ));
                 } else {
                     let audit = json!({
                         "approvalId": pending.approval_id,
@@ -2193,21 +3162,19 @@ pub(super) async fn post_utterance(
                 }
             }
             VoiceApprovalIntent::Deny => {
+                let actor =
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
                 if let Some(opt_id) = pending.deny_option_id.as_deref() {
-                    let _ = state
-                        .pending_run_approvals
-                        .resolve_pending(&pending.run_id, &pending.approval_id, opt_id)
-                        .await;
-                } else {
-                    let _ = state
-                        .pending_run_approvals
-                        .cancel_for_session(&call.session_id)
-                        .await;
+                    call.decide(&state, &pending, opt_id, "deny", &actor)
+                        .await?;
+                } else if call.cancel_pending(&state, &pending.run_id).await? == 0 {
+                    return Err(LiveCallError::NotFound("approval already resolved".into()));
                 }
                 let audit = json!({
                     "approvalId": pending.approval_id,
                     "runId": pending.run_id,
                     "decision": "denied",
+                    "decided_by": actor,
                     "risk": risk.as_str(),
                     "rawTranscript": text,
                     "source": "voice",
@@ -2216,19 +3183,6 @@ pub(super) async fn post_utterance(
                 let _ = state
                     .store
                     .append_event(&event(&call.session_id, "live.approval.audit", audit))
-                    .await;
-                let _ = state
-                    .store
-                    .append_event(&event(
-                        &call.session_id,
-                        "prompt.approval.resolved",
-                        json!({
-                            "run_id": pending.run_id,
-                            "approval_id": pending.approval_id,
-                            "option_id": pending.deny_option_id.as_deref().unwrap_or("decline"),
-                            "source": "voice",
-                        }),
-                    ))
                     .await;
                 call.upstream
                     .append_text(format!(
@@ -2248,15 +3202,15 @@ pub(super) async fn post_utterance(
             }
             VoiceApprovalIntent::Other => {
                 // Barge-in cancels any pending approval before executing the new request.
-                let cancelled = state
-                    .pending_run_approvals
-                    .cancel_for_session(&call.session_id)
-                    .await;
+                let actor =
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+                let cancelled = call.cancel_pending(&state, &pending.run_id).await?;
                 if cancelled > 0 {
                     let audit = json!({
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
                         "decision": "cancelled_by_barge_in",
+                        "decided_by": actor,
                         "risk": risk.as_str(),
                         "rawTranscript": text,
                         "source": "voice",
@@ -2278,6 +3232,18 @@ pub(super) async fn post_utterance(
     // Handle live progress queries and cancel/stop commands immediately when a
     // backend run is already in flight or queued on this session (prevents
     // head-of-line queue deadlock while a long tool task is executing).
+    if stopping {
+        let interrupted = interrupt_active_run(&state, &call, "voice_stop").await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted": true,
+                "interrupted": interrupted.is_some(),
+                "cancelledRunId": interrupted.map(|run| run.run_id),
+            })),
+        ));
+    }
+
     let maybe_in_flight = {
         let mut candidate = call.active_run.lock().await.clone();
         if candidate.is_none() {
@@ -2307,49 +3273,6 @@ pub(super) async fn post_utterance(
         }
     };
     if let Some(in_flight) = maybe_in_flight {
-        if is_live_cancel_intent(text) {
-            let _ = state.store.cancel_task(&in_flight.run_id, &now()).await;
-            let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
-            {
-                let mut active = call.active_run.lock().await;
-                if active
-                    .as_ref()
-                    .is_some_and(|r| r.run_id == in_flight.run_id)
-                {
-                    *active = None;
-                }
-                call.queued_runs
-                    .lock()
-                    .await
-                    .retain(|r| r.run_id != in_flight.run_id);
-                call.finalized_runs
-                    .lock()
-                    .await
-                    .insert(in_flight.run_id.clone());
-                call.announced_cancelled
-                    .lock()
-                    .await
-                    .insert(in_flight.run_id.clone());
-                call.emit(
-                    "live.reply.done",
-                    json!({
-                        "role": "assistant",
-                        "runId": in_flight.run_id,
-                        "text": reply,
-                        "cancelled": true,
-                    }),
-                )
-                .await;
-            }
-            call.upstream
-                .append_text(format!("[CueMesh Agent Result] {reply}"))
-                .await;
-            call.upstream.append_speech(reply).await;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({ "accepted": true, "cancelledRunId": in_flight.run_id })),
-            ));
-        }
         if is_live_progress_query(text) {
             let emitted_snapshot = {
                 let active = call.active_run.lock().await;
@@ -2465,7 +3388,8 @@ pub(super) async fn post_utterance(
     )
     .await;
     let voice_context = build_voice_turn_context(&state, &call, &req.utterance_id).await;
-    let task = enqueue_admitted_turn(
+    let admission = cuemesh_persist::Admission::default();
+    let prepared = conversations::prepare_turn(
         &state,
         &session,
         TurnRequest {
@@ -2477,10 +3401,30 @@ pub(super) async fn post_utterance(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
-        &Default::default(),
+        &admission,
     )
     .await?;
+    if let Some(target) = &call.dcc_target {
+        target.verify(&state).await?;
+    }
+    let _admission = call.enter(&state).await?;
+    let (task, provenance) = prepared
+        .commit(&state, Some(&req.utterance_id), &admission)
+        .await?;
+    // A metadata failure cannot turn a committed command into a retry.
+    if session_provenance::record_provenance_if_absent(&state, provenance)
+        .await
+        .is_err()
+    {
+        call.emit(
+            "live.session.warning",
+            json!({"code":"provenance_unavailable"}),
+        )
+        .await;
+    }
+    state.scheduler_notify.notify_one();
 
     let prompt_preview: String = text.chars().take(48).collect();
     call.utterances
@@ -2512,6 +3456,40 @@ pub(super) async fn post_utterance(
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "runId": task.id })),
+    ))
+}
+
+/// Interrupt the active backend turn while keeping the negotiated WebRTC
+/// transport alive. The browser-owned audio path can continue listening, and
+/// the sequenced SSE stream carries the authoritative interruption result.
+pub(super) async fn interrupt(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(call_id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .get(&call_id)
+        .cloned()
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+
+    if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(LiveCallError::NotFound(format!(
+            "live call '{call_id}' is closed"
+        )));
+    }
+
+    let interrupted = interrupt_active_run(&state, &call, "client_interrupt").await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "interrupted": interrupted.is_some(),
+            "runId": interrupted.map(|run| run.run_id),
+            "transport": "client_managed",
+        })),
     ))
 }
 
@@ -2619,6 +3597,7 @@ async fn build_voice_run_options(
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
+        ignore_rate_limit_hold: None,
     };
 
     if model_api::is_model_api_agent(agent) {
@@ -2678,6 +3657,7 @@ async fn build_voice_run_options(
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
+        ignore_rate_limit_hold: None,
     }
 }
 
@@ -3010,6 +3990,7 @@ async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg
 }
 
 async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
+    let _interrupt = call.interrupt_lock.lock().await;
     let should_announce = {
         let mut active = call.active_run.lock().await;
         if active.as_ref().is_some_and(|r| r.run_id == run_id) {
@@ -3077,11 +4058,15 @@ async fn build_voice_turn_context(
             }
         }
     }
-    json!({
-        "kind": "voice",
-        "app": "live_voice",
-        "attrs": Value::Object(attrs),
-    })
+    if let Some(target) = &call.dcc_target {
+        target.context(attrs)
+    } else {
+        json!({
+            "kind": "voice",
+            "app": "live_voice",
+            "attrs": Value::Object(attrs),
+        })
+    }
 }
 
 fn spawn_reply_follower(
@@ -3308,21 +4293,7 @@ fn spawn_reply_follower(
                             };
                             let cfg = load_live_config(&state).await.unwrap_or_default();
                             let risk = classify_approval_risk(title, detail, &cfg.approval.always_ui);
-                            let has_allow_option = ev
-                                .data
-                                .get("options")
-                                .and_then(Value::as_array)
-                                .is_some_and(|opts| {
-                                    opts.iter().any(|opt| {
-                                        let kind = opt.get("kind").and_then(Value::as_str).unwrap_or("");
-                                        let id = opt.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                                        kind.contains("allow")
-                                            || kind.contains("approve")
-                                            || id.contains("allow")
-                                            || id.contains("approve")
-                                            || id.contains("accept")
-                                    })
-                                });
+                            let has_allow_option = run_approvals::has_allow_option(&ev.data);
                             let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
                             call.upstream
                                 .append_text(format!(
@@ -3417,7 +4388,7 @@ fn spawn_reply_follower(
 }
 
 pub(super) async fn events(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
     Query(query): Query<LiveEventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, LiveCallError> {
@@ -3488,7 +4459,7 @@ pub(super) async fn events(
 }
 
 pub(super) async fn delete_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
 ) -> Result<Json<Value>, LiveCallError> {
     let call = state
@@ -3499,7 +4470,7 @@ pub(super) async fn delete_session(
         .remove(&call_id)
         .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
 
-    call.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    call.retire().await;
     {
         let mut by_session = state.live_calls.by_session.lock().await;
         if by_session.get(&call.session_id).map(String::as_str) == Some(call_id.as_str()) {
@@ -3507,6 +4478,7 @@ pub(super) async fn delete_session(
         }
     }
 
+    stop_active_video_binding(&state.live_calls, &call, "hangup").await;
     call.emit(
         "live.closed",
         json!({ "callId": call_id, "reason": "client_hangup" }),
@@ -3519,11 +4491,16 @@ pub(super) async fn delete_session(
 
 #[cfg(test)]
 mod tests {
+    mod dcc_target;
+    mod hangup;
+    mod interruption;
+    mod live_video;
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
     use cuemesh_manifest::ManifestSet;
     use cuemesh_persist::SqliteStore;
+    use std::collections::BTreeMap;
     use tower::ServiceExt;
 
     struct StubUpstream {
@@ -3605,6 +4582,8 @@ mod tests {
                             stopped: self.stopped.clone(),
                         }),
                         server_utterances: None,
+                        live_video: None,
+                        server_video_events: None,
                     }),
                     Err(e) => Err(e),
                 }
@@ -3612,7 +4591,10 @@ mod tests {
         }
     }
 
-    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+    async fn test_state_with_accounts_dir(
+        backend: Arc<dyn LiveCallBackend>,
+        accounts_dir: std::path::PathBuf,
+    ) -> AppState {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("team.cuemesh.yaml"),
@@ -3636,8 +4618,16 @@ agents:
         store.migrate().await.expect("migrate");
         let mut state =
             AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
-        state.live_calls = LiveCallRegistry::with_backend(backend);
+        state.accounts.set_base_dir(accounts_dir);
+        Arc::get_mut(&mut state.scope)
+            .expect("test state scope must be uniquely owned")
+            .live_calls = LiveCallRegistry::with_backend(backend);
         state
+    }
+
+    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+        let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+        test_state_with_accounts_dir(backend, accounts_dir.path().to_path_buf()).await
     }
 
     #[test]
@@ -3660,6 +4650,93 @@ agents:
             &json!({ "config": { "model_provider": "openai" } }),
         )
         .expect("official chatgpt config should pass");
+    }
+
+    #[test]
+    fn codex_live_call_requires_the_v3_webrtc_protocol() {
+        assert_eq!(
+            parse_codex_user_agent_version(
+                "cuemesh-live/0.114.0 (Windows 10.0.22631; x86_64) unknown (cuemesh-live; 0.14.1)"
+            ),
+            Some((0, 114, 0))
+        );
+        assert_eq!(
+            parse_codex_user_agent_version("cuemesh-live/0.180.0 (Windows 10)"),
+            Some((0, 180, 0))
+        );
+        assert_eq!(
+            parse_codex_user_agent_version("codex/0.179.0-alpha.5.1 (Windows 10)"),
+            Some((0, 179, 0))
+        );
+        assert_eq!(parse_codex_user_agent_version("not-a-user-agent"), None);
+        assert!((0, 114, 0) < MIN_CODEX_LIVE_CALL_VERSION);
+        assert!((0, 145, 0) >= MIN_CODEX_LIVE_CALL_VERSION);
+        assert!((0, 180, 0) >= MIN_CODEX_LIVE_CALL_VERSION);
+
+        // The per-thread feature table must restate the realtime opt-in for
+        // Codex releases that still gate `thread/realtime/start`, while tools
+        // stay disabled so the voice thread cannot execute anything itself.
+        assert!(LIVE_THREAD_FEATURES.contains(&("realtime_conversation", true)));
+        for disabled in [
+            "shell_tool",
+            "apply_patch_freeform",
+            "unified_exec",
+            "web_search_request",
+            "web_search_cached",
+            "view_image",
+        ] {
+            assert!(LIVE_THREAD_FEATURES.contains(&(disabled, false)));
+        }
+    }
+
+    #[test]
+    fn old_codex_realtime_start_error_is_actionable() {
+        let err = codex_realtime_start_error(
+            "thread/realtime/start",
+            "thread 01a2a19c-35a1-7601-8590-e865722b731c does not support realtime conversation",
+        )
+        .expect("old Codex realtime failure must be classified");
+        assert_eq!(err.code(), "codex_outdated");
+        assert_eq!(err.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(err
+            .message()
+            .contains("npm install -g @openai/codex@latest"));
+        assert!(err.message().contains("0.145.0"));
+
+        let method_missing = codex_realtime_start_error(
+            "thread/realtime/start",
+            "unknown method: thread/realtime/start",
+        )
+        .expect("a Codex without the realtime method must be classified");
+        assert_eq!(method_missing.code(), "codex_outdated");
+
+        // A thread UUID can contain digit runs like "401"/"429"; the capability
+        // classification must win over the numeric auth/rate-limit heuristics.
+        let uuid_with_429 = codex_rpc_error(
+            "thread/realtime/start",
+            "thread 01a2a19c-401b-4290-8590-e865722b731c does not support realtime conversation",
+        );
+        assert_eq!(uuid_with_429.code(), "codex_outdated");
+        assert_eq!(
+            codex_rpc_error("thread/start", "HTTP 429 rate limit").code(),
+            "rate_limited"
+        );
+        assert_eq!(
+            codex_rpc_error("thread/start", "401 unauthorized").code(),
+            "auth_required"
+        );
+        assert_eq!(
+            codex_rpc_error("thread/realtime/start", "upstream boom").code(),
+            "upstream_error"
+        );
+
+        // Other RPC failures must keep their original error path.
+        assert!(codex_realtime_start_error(
+            "thread/start",
+            "does not support realtime conversation"
+        )
+        .is_none());
+        assert!(codex_realtime_start_error("thread/realtime/start", "upstream boom").is_none());
     }
 
     #[test]
@@ -3839,7 +4916,32 @@ agents:
         assert_eq!(task.session_id.as_deref(), Some(existing_id.as_str()));
         assert_eq!(task.source, "live");
 
-        // 5. Hang up -> closes upstream and frees the session
+        // 5. Explicit interrupt cancels the active backend turn while keeping
+        // the live transport registered for the later hang-up.
+        let interrupted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/interrupt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(interrupted.status(), StatusCode::ACCEPTED);
+        let interrupted_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(interrupted.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(interrupted_body["interrupted"], true);
+        assert_eq!(interrupted_body["runId"], run_id);
+        let task = state.store.get_task(&run_id).await.unwrap().unwrap();
+        assert_eq!(task.status, "cancelled");
+
+        // 6. Hang up -> closes upstream and frees the session
         let del = app
             .clone()
             .oneshot(
@@ -3853,6 +4955,102 @@ agents:
             .unwrap();
         assert_eq!(del.status(), StatusCode::OK);
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn live_calls_are_isolated_from_account_scopes() {
+        let (backend, _spoken, _stopped) = StubBackend::ok("v=0\r\n");
+        let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+        let state = test_state(backend)
+            .await
+            .with_accounts_directory(accounts_dir.path().to_path_buf());
+        let (_, account_token) = state
+            .accounts
+            .create_account("voice-user", None, BTreeMap::new(), false)
+            .expect("create isolated account");
+        let session = open_session_for_agent(&state, "voxy").await.unwrap();
+        let app = router(state.clone());
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 9 9 IN IP4 127.0.0.1\r\n",
+                            "sessionId": session.id,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let call_id = created_body["callId"].as_str().unwrap().to_owned();
+
+        let account_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/live/sessions")
+                    .header("authorization", format!("Bearer {account_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(account_list.status(), StatusCode::OK);
+        let account_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(account_list.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(account_body["sessions"].as_array().unwrap().len(), 0);
+
+        let account_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/live/sessions/{call_id}"))
+                    .header("authorization", format!("Bearer {account_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(account_get.status(), StatusCode::NOT_FOUND);
+
+        let root_list = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/live/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_list.status(), StatusCode::OK);
+        let root_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(root_list.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(root_body["sessions"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4058,7 +5256,9 @@ agents:
         store.migrate().await.expect("migrate");
         let mut state =
             AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
-        state.live_calls = LiveCallRegistry::with_backend(backend);
+        Arc::get_mut(&mut state.scope)
+            .expect("test state scope must be uniquely owned")
+            .live_calls = LiveCallRegistry::with_backend(backend);
         let app = router(state.clone());
 
         // Start a live call with a custom brain model + effort + permissionMode.

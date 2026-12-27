@@ -4,7 +4,8 @@ use super::scheduler::matches_cron_5field;
 use super::types::MEMORY_MAX_LINES;
 use super::workspace::{
     append_memory_fact, atomic_write, ensure_workspace_dirs, parse_identity_name,
-    replace_self_name_in_prose, sync_identity_across_memory, DEFAULT_PERSONAL_NAME,
+    parse_schedule_timezone, replace_self_name_in_prose, sync_identity_across_memory,
+    DEFAULT_PERSONAL_NAME,
 };
 use chrono::TimeZone;
 use serde_json::json;
@@ -19,6 +20,73 @@ fn test_workspace(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tmp.path().join("cuemesh").join("personal").join(name);
     ensure_workspace_dirs(&root).unwrap();
     (tmp, root)
+}
+
+pub(super) async fn pairing_test_state() -> (tempfile::TempDir, crate::AppState) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+    let state = pairing_state_with_store(tmp.path(), store).await;
+    (tmp, state)
+}
+
+pub(super) async fn pairing_state_with_store(
+    home: &std::path::Path,
+    store: cuemesh_persist::SqliteStore,
+) -> crate::AppState {
+    use cuemesh_core::Directory;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::Store;
+    use std::sync::Arc;
+    let manifests = home.join("manifests");
+    fs::create_dir(&manifests).unwrap();
+    fs::write(manifests.join("team.cuemesh.yaml"),
+        "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: pairing-test\nagents:\n  - id: lead\n    type: generic\n    entrypoints:\n      acp:\n        command: [echo, ok]\n").unwrap();
+    let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+    store.migrate().await.unwrap();
+    crate::AppState::new(directory, Arc::new(store), "local", "127.0.0.1:7474", None)
+        .unwrap()
+        .with_personal_directory(home.join("personal"))
+}
+
+#[test]
+fn atomic_write_replacement_cleans_up_on_success_and_rename_failure() {
+    use super::workspace::atomic_write_raw;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("installations.json");
+    atomic_write_raw(&path, "original").unwrap();
+    atomic_write_raw(&path, "replacement").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    let blocked = tmp.path().join("directory");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("keep"), "original").unwrap();
+    assert!(atomic_write_raw(&blocked, "replacement").is_err());
+    assert_eq!(
+        fs::read_to_string(blocked.join("keep")).unwrap(),
+        "original"
+    );
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_keeps_private_installation_permissions() {
+    use super::workspace::atomic_write_raw;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("installations.json");
+    atomic_write_raw(&path, "original").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for mode in [0o600, 0o640] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        atomic_write_raw(&path, "replacement").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
 }
 
 #[test]
@@ -86,6 +154,139 @@ fn cron_and_dcc_lock_inference_remain_parameterized() {
         Some("houdini".to_string())
     );
     assert_eq!(infer_dcc_lock("desktop", None, None), None);
+}
+
+#[test]
+fn schedule_timezone_accepts_iana_names_and_rejects_unknown() {
+    assert_eq!(parse_schedule_timezone(None).unwrap(), None);
+    assert_eq!(parse_schedule_timezone(Some("  ")).unwrap(), None);
+    assert_eq!(
+        parse_schedule_timezone(Some("asia/tokyo"))
+            .unwrap()
+            .as_deref(),
+        Some("Asia/Tokyo")
+    );
+    assert_eq!(
+        parse_schedule_timezone(Some("America/New_York"))
+            .unwrap()
+            .as_deref(),
+        Some("America/New_York")
+    );
+    for invalid in ["Mars/Olympus", "UTC+8", "not-a-zone", "Etc/GMT+99"] {
+        assert!(parse_schedule_timezone(Some(invalid)).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn cron_matches_in_the_schedules_explicit_timezone() {
+    use chrono_tz::Tz;
+    // 00:30 UTC is 09:30 in Asia/Tokyo and 16:30 the previous day in America/Los_Angeles.
+    let utc = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 7, 0, 30, 0)
+        .single()
+        .unwrap();
+    let tokyo = utc.with_timezone(&Tz::Asia__Tokyo);
+    let la = utc.with_timezone(&Tz::America__Los_Angeles);
+    assert!(matches_cron_5field("30 9 * * *", &tokyo));
+    assert!(!matches_cron_5field("30 9 * * *", &la));
+    assert!(matches_cron_5field("30 16 * * *", &la));
+    assert!(!matches_cron_5field("30 9 * * *", &utc));
+    assert!(matches_cron_5field("30 0 * * *", &utc));
+}
+
+#[tokio::test]
+async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
+    use super::autonomy_api::save_personal_schedule;
+    use axum::extract::{Path, State};
+    use axum::Json;
+
+    let (_tmp, state) = pairing_test_state().await;
+    let path = || Path("lead".to_string());
+    let req = |value: serde_json::Value| {
+        Json(
+            serde_json::from_value::<super::autonomy_api::SavePersonalScheduleRequest>(value)
+                .unwrap(),
+        )
+    };
+
+    let bad = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "name": "tz", "schedule_expr": "0 9 * * *", "prompt": "check",
+            "timezone": "Mars/Olympus"
+        })),
+    )
+    .await;
+    assert!(bad.is_err());
+    assert!(
+        super::workspace::load_schedules(&super::workspace::workspace_root(&state, "lead"))
+            .is_empty()
+    );
+
+    let created = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "name": "tz", "schedule_expr": "0 9 * * *", "prompt": "check",
+            "timezone": "Asia/Tokyo"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.0["schedules"][0]["timezone"], "Asia/Tokyo");
+    let id = created.0["schedules"][0]["id"].as_str().unwrap();
+
+    // Omitting timezone on an update preserves the existing explicit timezone.
+    let preserved = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preserved.0["schedules"][0]["timezone"], "Asia/Tokyo");
+    assert_eq!(preserved.0["schedules"][0]["schedule_expr"], "0 10 * * *");
+
+    // Explicit "" also clears the timezone back to host-local time.
+    let cleared_blank = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 11 * * *", "prompt": "check",
+            "timezone": ""
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(cleared_blank.0["schedules"][0]["timezone"].is_null());
+
+    // Restore, then clear with explicit null.
+    let restored = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 12 * * *", "prompt": "check",
+            "timezone": "Europe/Paris"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.0["schedules"][0]["timezone"], "Europe/Paris");
+
+    let cleared = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check",
+            "timezone": null
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(cleared.0["schedules"][0]["timezone"].is_null());
+    assert_eq!(cleared.0["schedules"][0]["schedule_expr"], "0 10 * * *");
 }
 
 #[test]
