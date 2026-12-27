@@ -391,6 +391,10 @@ struct ControlDesktopUiArgs {
     open: Option<bool>,
     #[serde(default)]
     query: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    liked: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -793,7 +797,8 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "toggle_right_pane",
             "toggle_sidebar",
             "switch_workspace_mode",
-            "refresh_feed"
+            "refresh_feed",
+            "set_hotspot_like"
         ]
     }))
 }
@@ -834,6 +839,8 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
         "mode": request.mode,
         "open": request.open,
         "query": request.query,
+        "id": request.id,
+        "liked": request.liked,
     });
     let (ev, delivered) = scope
         .state
@@ -846,6 +853,19 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
             scope.session_id.clone(),
         )
         .await?;
+    let updated_snapshot = if ev.action == "set_hotspot_like" {
+        match (
+            ev.params.get("id").and_then(Value::as_str),
+            ev.params.get("liked").and_then(Value::as_bool),
+        ) {
+            (Some(id), Some(liked)) => {
+                Some(scope.state.surface_bridge.set_hotspot_liked(id, liked).await)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let root = workspace_root(&scope.state, &scope.agent);
     append_trace_event(
         &root,
@@ -861,6 +881,7 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
         "dispatched": true,
         "seq": ev.seq,
         "action": ev.action,
+        "updatedSnapshot": updated_snapshot,
         "params": ev.params,
         "deliveredSubscribers": delivered,
     }))
@@ -1006,7 +1027,7 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         },
         {
             "name": "list_hotspots",
-            "description": "Read the user's current curated Feed / Hotspots synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Supports optional keyword `query`, `topic` filter, and `limit`.",
+            "description": "Read the user's current curated Feed / Hotspots and subscribed topics synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Returns stable item `id`s, explicit `liked` state, and `subscriptions`. Supports optional keyword `query`, `topic` filter, and `limit`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1021,13 +1042,13 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
         },
         {
             "name": "control_desktop_ui",
-            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); or refresh hotspots (`refresh_feed`).",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); or explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"]
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"]
                     },
                     "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
                     "file_path": {"type": "string", "description": "Local file path for `open_file`"},
@@ -1037,7 +1058,9 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "view": {"type": "string", "enum": ["home", "feed", "memory", "automations", "files", "plugins", "settings"]},
                     "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
                     "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
-                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"}
+                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"},
+                    "id": {"type": "string", "description": "Stable hotspot item ID for `set_hotspot_like`"},
+                    "liked": {"type": "boolean", "description": "Explicit like state (never toggles on retry) for `set_hotspot_like`"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
