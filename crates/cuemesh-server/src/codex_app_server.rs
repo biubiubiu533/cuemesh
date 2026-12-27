@@ -772,14 +772,15 @@ pub(super) async fn prompt<'a>(
         let cwd = home.runtime_cwd(sink.task.execution_dir.as_deref().unwrap_or("."))?;
         (Some(cwd.clone()), Some(cwd))
     } else {
-        let cwd = sink
-            .task
-            .execution_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
-            .map(str::to_owned)
-            .or_else(|| entrypoint_cwd(entry));
+        let cwd = match &sink.task.execution_dir {
+            Some(dir) if std::path::Path::new(dir).is_dir() => Some(dir.clone()),
+            Some(_) => {
+                return Err(ServerError::Conflict(
+                    "Bound Codex directory is unavailable".into(),
+                ))
+            }
+            None => entrypoint_cwd(entry),
+        };
         (cwd, resume_cwd_override(entry, sink.task))
     };
     // A live model can advertise no effort control. In that case an effort
@@ -945,9 +946,9 @@ pub(super) async fn prompt<'a>(
         )
     } else {
         let mut runtime = runtime.clone();
-        if runtime.home.is_some() {
-            runtime.cwd = effective_cwd.clone();
-        }
+        // The app-server process and its thread must enter the same directory,
+        // including a task checkout in a single-user deployment.
+        runtime.cwd = effective_cwd.clone();
         let mut proc = initialize(&runtime, launch.with_entry(&effective_entry)).await?;
         let resumed = target_resume_id.is_some();
         let thread = if let Some(resume_id) = target_resume_id.as_deref() {

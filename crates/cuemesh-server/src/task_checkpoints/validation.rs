@@ -115,7 +115,14 @@ async fn validate_prompt_target(state: &AppState, task: &TaskRecord) -> Result<(
         &Default::default(),
     )
     .await?;
-    if prepared.task.execution_dir != task.execution_dir
+    let matches_workspace = match (&prepared.task.execution_dir, &task.execution_dir) {
+        (Some(a), Some(b)) => {
+            a == b || crate::worktree_reclaim::same_path(FsPath::new(a), FsPath::new(b))
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !matches_workspace
         || task
             .execution_dir
             .as_deref()

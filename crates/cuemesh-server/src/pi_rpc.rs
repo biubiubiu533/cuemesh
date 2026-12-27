@@ -1535,9 +1535,7 @@ pub(super) async fn prompt(
     let (message, images) = build_prompt_payload(blocks)?;
     let saved = saved_session(state, session).await;
     let mut launch = state.runtime_launch()?;
-    if launch.home.is_some() {
-        launch.cwd = sink.task.execution_dir.clone();
-    }
+    launch.cwd = state.task_cwd(Some(sink.task), None, entry).await?;
     let dir = if let Some(home) = &launch.home {
         let owned = owned_session_dir(state, session, entry);
         let name = owned

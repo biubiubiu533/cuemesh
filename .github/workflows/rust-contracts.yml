@@ -21,6 +21,7 @@ on:
       - 'tests/e2e/fanout-lineage.py'
       - 'tests/e2e/mesh-instances.py'
       - 'tests/e2e/deployment-contract.py'
+      - 'tests/e2e/project-context.py'
       - 'tests/e2e/node-deployment.py'
       - 'tests/e2e/plugin-capability.py'
       - 'tests/e2e/memory-providers.py'
@@ -52,6 +53,7 @@ on:
       - 'tests/e2e/fanout-lineage.py'
       - 'tests/e2e/mesh-instances.py'
       - 'tests/e2e/deployment-contract.py'
+      - 'tests/e2e/project-context.py'
       - 'tests/e2e/node-deployment.py'
       - 'tests/e2e/plugin-capability.py'
       - 'tests/e2e/memory-providers.py'
@@ -111,6 +113,7 @@ jobs:
           vx python tests/e2e/leader-restart.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/mesh-instances.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/deployment-contract.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -I -B tests/e2e/project-context.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/node-deployment.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/plugin-capability.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/memory-providers.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh" MemoryContracts.test_sqlite_local MemoryContracts.test_sqlite_remote

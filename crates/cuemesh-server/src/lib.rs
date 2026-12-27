@@ -386,30 +386,43 @@ impl AppState {
         self
     }
 
-    /// Resolve the effective working directory for an ACP runtime launch:
-    /// prefer the in-memory bound worktree cwd or persisted task worktree when
-    /// present, otherwise fall back to the entrypoint's configured cwd.
+    /// Prefer bound and persisted worktrees, then the admitted execution
+    /// directory. Only unbound tasks may use the entrypoint default.
     async fn task_cwd(
         &self,
         task: Option<&TaskRecord>,
         bound_worktree_cwd: Option<&str>,
         entrypoint: &cuemesh_manifest::Entrypoint,
     ) -> Result<Option<String>, ServerError> {
-        let mut cwd = bound_worktree_cwd
-            .filter(|cwd| !cwd.is_empty())
-            .map(str::to_owned);
-        if let Some(task) = task {
-            if cwd.is_none() {
-                cwd = task_workspace::load_cwd(self, task).await;
+        if let Some(bound) = bound_worktree_cwd {
+            let path = std::path::Path::new(bound);
+            if !path.is_dir()
+                || !path
+                    .canonicalize()
+                    .is_ok_and(|real| worktree_reclaim::same_path(path, &real))
+            {
+                return Err(ServerError::Conflict(
+                    "Bound worktree is missing or redirected".into(),
+                ));
             }
-            if cwd.is_none() && self.isolation.is_some() {
-                cwd = task.execution_dir.clone();
-            }
+        }
+        let mut cwd = bound_worktree_cwd.map(str::to_owned);
+        if let Some(task) = task.filter(|_| cwd.is_none()) {
+            cwd = task_workspace::load_cwd(self, task)
+                .await?
+                .or_else(|| task.execution_dir.clone());
         }
         if let Some(home) = self.runtime_home()? {
             return Ok(Some(
                 home.resolve("execution_dir", cwd.as_deref().unwrap_or("."))?,
             ));
+        }
+        if let Some(dir) = &cwd {
+            if dir.trim().is_empty() || !std::path::Path::new(dir).is_dir() {
+                return Err(ServerError::Conflict(
+                    "Bound execution directory is unavailable".into(),
+                ));
+            }
         }
         Ok(cwd.or_else(|| entrypoint_cwd(entrypoint)))
     }
@@ -2547,6 +2560,7 @@ fn project_session_with_meta(
         .unwrap_or(false));
     for key in [
         "project_dir",
+        "project_id",
         "git_branch",
         "worktree_path",
         "source",
@@ -2626,9 +2640,21 @@ struct CreateSessionRequest {
 
 async fn create_session(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(request): Json<CreateSessionRequest>,
+    Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    state.check_session_paths(
+    let mut selected = None;
+    if request.project_dir.is_none() && request.worktree_path.is_none() {
+        let directory = custom_agents::for_agent(&state, &request.agent_id).await?;
+        state.require_runtime(directory.agent(&request.agent_id)?, Operation::Read)?;
+        if let Some(path) =
+            automation_mcp::active_project_dir_for_agent(&state, &request.agent_id).await?
+        {
+            selected = Some(automation_mcp::local_project_id(&path));
+            request.project_dir = Some(path);
+        }
+    }
+    state.check_conversation_paths(
+        &request.agent_id,
         request.project_dir.as_deref(),
         request.worktree_path.as_deref(),
     )?;
@@ -2666,6 +2692,7 @@ async fn create_session(
                 archived: Some(false),
                 is_default_inbox: request.is_default_inbox,
                 project_dir: request.project_dir,
+                selected_project: selected,
                 git_branch: request.git_branch,
                 worktree_path: request.worktree_path,
                 source: None,
@@ -2736,6 +2763,8 @@ pub(crate) struct UpdateSessionRequest {
     pub(crate) has_voice: Option<bool>,
     #[serde(skip_deserializing)]
     pub(crate) forked_from: Option<Value>,
+    #[serde(skip)]
+    pub(crate) selected_project: Option<String>,
 }
 
 pub(crate) async fn apply_session_meta_patch(
@@ -2743,7 +2772,8 @@ pub(crate) async fn apply_session_meta_patch(
     session: &SessionRecord,
     request: UpdateSessionRequest,
 ) -> Result<Value, ServerError> {
-    state.check_session_paths(
+    state.check_conversation_paths(
+        &session.agent_id,
         request.project_dir.as_deref(),
         request.worktree_path.as_deref(),
     )?;
@@ -2782,6 +2812,10 @@ pub(crate) async fn apply_session_meta_patch(
     }
     if let Some(has_voice) = request.has_voice {
         entry.insert("has_voice".into(), json!(has_voice));
+    }
+    if request.project_dir.is_some() {
+        // A path explicitly changed by the client supersedes an automatic pin.
+        entry.insert("project_id".into(), json!(request.selected_project));
     }
     for (key, value) in [
         ("project_dir", request.project_dir),
@@ -3810,7 +3844,9 @@ async fn acp_request_inner(
             _ => Operation::Change,
         };
         state.require_runtime(agent, op)?;
-        if (state.resource_policy.configured() || state.isolation.is_some())
+        if (state.resource_policy.configured()
+            || state.isolation.is_some()
+            || state.account_id != accounts::DEFAULT_ACCOUNT_ID)
             && request
                 .params
                 .get("mcpServers")
@@ -3831,8 +3867,19 @@ async fn acp_request_inner(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".to_string()))?;
+    let raw_session = scope.is_none()
+        && request.method == "session/new"
+        && session_runtime::managed_stdio(entrypoint);
     let validated_cwd = match (state.runtime_home()?, request.params.get("cwd")) {
         (Some(home), Some(Value::String(cwd))) => Some(home.resolve("cwd", cwd)?),
+        (None, Some(Value::String(cwd))) if raw_session => {
+            Some(automation_mcp::validated_directory(state, id, cwd)?)
+        }
+        (None, Some(value)) if raw_session && !value.is_null() => {
+            return Err(ServerError::InvalidRequest(
+                "cwd must be a directory path".into(),
+            ));
+        }
         (Some(_), Some(value)) if !value.is_null() => {
             return Err(ServerError::InvalidRequest(
                 "cwd must be a directory path".into(),
@@ -3978,6 +4025,25 @@ async fn acp_request_inner(
     }
     if let (Some(home), Some(cwd)) = (state.runtime_home()?, rpc["params"]["cwd"].as_str()) {
         rpc["params"]["cwd"] = json!(home.runtime_cwd(cwd)?);
+    }
+    if raw_session {
+        // If neither side set a cwd, the process inherits the service cwd.
+        // Apply the same checks to that implicit directory before spawning.
+        let dir = match rpc["params"]["cwd"].as_str() {
+            Some(raw) => std::path::PathBuf::from(raw),
+            None => std::env::current_dir().map_err(|_| {
+                ServerError::Unavailable("Cannot determine the ACP process directory".into())
+            })?,
+        };
+        let path = dir
+            .to_str()
+            .ok_or_else(|| ServerError::InvalidRequest("Invalid ACP directory".into()))?;
+        state.check_conversation_paths(id, Some(path), None)?;
+        if task_workspace::has_git_metadata(state, &dir)? {
+            return Err(ServerError::AccessDenied(
+                "Raw ACP cannot open a repository. Submit a run to obtain a task checkout.".into(),
+            ));
+        }
     }
     let is_prompt = request.method == "session/prompt";
     let remote_timeout_ms = request.timeout_ms.or_else(|| {
@@ -4133,7 +4199,7 @@ async fn acp_request_inner(
     let call_lineage = extract_call_lineage(delta_sink);
     // `session/new` arrives before a `DeltaSink` exists, so resolve the bound
     // lane's task workspace for the spawned process at connect time as well.
-    let cwd = if state.isolation.is_some() && request.method == "session/new" {
+    let cwd = if (state.isolation.is_some() || raw_session) && request.method == "session/new" {
         rpc.pointer("/params/cwd")
             .and_then(Value::as_str)
             .map(str::to_owned)

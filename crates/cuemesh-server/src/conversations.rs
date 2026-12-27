@@ -531,14 +531,29 @@ impl PreparedTurn {
             mut provenance,
             registration,
         } = self;
-        if let Some(sid) = task.session_id.as_deref() {
-            if let Err(err) = runtime_policy::ensure_session_not_revoked(
-                state.store.as_ref(),
-                sid,
-                &state.scope.account_id,
-            )
-            .await
+        let gate = async {
+            let guard = if registration
+                .as_ref()
+                .is_some_and(|reg| reg.intent != cuemesh_persist::user_tasks::Intent::New)
             {
+                Some(automation_mcp::guard_continuation(state, &task).await?)
+            } else {
+                None
+            };
+            if let Some(sid) = task.session_id.as_deref() {
+                runtime_policy::ensure_session_not_revoked(
+                    state.store.as_ref(),
+                    sid,
+                    &state.scope.account_id,
+                )
+                .await?;
+            }
+            Ok::<_, ServerError>(guard)
+        }
+        .await;
+        let _selection_guard = match gate {
+            Ok(guard) => guard,
+            Err(err) => {
                 if let Some(key) = key {
                     if let Some((replayed, _)) = state
                         .store
@@ -559,7 +574,7 @@ impl PreparedTurn {
                 }
                 return Err(err);
             }
-        }
+        };
         let idempotency = key.map(|key| (key, fingerprint.as_str()));
         let (task, created) = if let Some(registration) = registration {
             state
@@ -701,6 +716,7 @@ async fn encode_turn(
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
+    let mut session_workspace = None;
     let (options_json, execution_dir, effective_model, effective_effort, provenance_harness) =
         if model_api::is_model_api_agent(agent) {
             let resolved = directory
@@ -741,9 +757,12 @@ async fn encode_turn(
                 // independent of the origin session's mutable selection.
                 None
             } else {
-                state
-                    .session_cwd(&session.id, &session.agent_id, entrypoint_cwd(entrypoint))
-                    .await?
+                let workspace = state
+                    .session_workspace(&session.id, &session.agent_id, entrypoint_cwd(entrypoint))
+                    .await?;
+                let cwd = workspace.cwd.clone();
+                session_workspace = Some(workspace);
+                cwd
             };
             let eff_model = request
                 .options
@@ -820,7 +839,7 @@ async fn encode_turn(
         updated_at: timestamp,
         completed_at: None,
     };
-    deployment::admit_prompt(state, &mut task).await?;
+    deployment::admit_prompt(state, &mut task, session_workspace).await?;
     let provenance = super::session_provenance::SessionProvenance {
         schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
         session_id: session.id.clone(),

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower::ServiceExt;
 
+mod selection;
+
 struct Fixture {
     _dir: tempfile::TempDir,
     state: AppState,

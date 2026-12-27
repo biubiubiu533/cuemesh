@@ -273,6 +273,7 @@ pub(super) async fn start(scope: &Scope, args: Value) -> Result<Value, ServerErr
     }
 
     let project = project(scope, &input.project_id).await?;
+    scope.check_project_action("start_coding_thread").await?;
     let (session, thread_meta) = target(scope, &project, &input.thread).await?;
     let title = thread_meta["title"].as_str().unwrap_or(&project.name);
     let label: String = stream_privacy::Stream::new(state)
@@ -309,6 +310,7 @@ pub(super) async fn start(scope: &Scope, args: Value) -> Result<Value, ServerErr
         task: turn.task,
         binding: turn.provenance,
     };
+    scope.check_project_action("start_coding_thread").await?;
     let task = state.store.admit_coding_run(&admission).await?;
     state.scheduler_notify.notify_one();
     view(scope, &task, task.id != admission.task.id).await

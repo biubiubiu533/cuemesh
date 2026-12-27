@@ -25,6 +25,71 @@ impl From<cuemesh_core::deployment::Denied> for ServerError {
 struct Snapshot {
     contract: Contract,
     configuration_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<Project>,
+}
+
+/// A durable workspace grant for the primary runtime and any admitted
+/// fallbacks. A user can change future turns without retargeting queued work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Project {
+    agent: String,
+    path: String,
+    repository: bool,
+}
+
+impl Project {
+    fn inspect(state: &AppState, task: &TaskRecord, agent: &str) -> Result<Self, ServerError> {
+        let raw = task
+            .execution_dir
+            .as_deref()
+            .ok_or_else(|| blocked("missing bound directory"))?;
+        let path = automation_mcp::validated_directory(state, agent, raw)?;
+        let dir = std::path::Path::new(&path);
+        if !worktree_reclaim::same_path(dir, std::path::Path::new(raw)) {
+            return Err(blocked("project directory was redirected"));
+        }
+        let repository = task_workspace::has_git_metadata(state, dir)?;
+        Ok(Self {
+            agent: agent.into(),
+            path,
+            repository,
+        })
+    }
+}
+
+pub(super) fn writable_project_checkout(task: &TaskRecord) -> Result<bool, ServerError> {
+    let Some(snapshot) = task
+        .deployment_admission
+        .as_ref()
+        .and_then(|all| all.get(&task.agent_id))
+        .filter(|s| s.get("project").is_some())
+    else {
+        return Ok(false);
+    };
+    let admitted: Snapshot = serde_json::from_value(snapshot.clone())?;
+    Ok(
+        admitted.project.is_some_and(|project| project.repository)
+            && !admitted.contract.read_only(),
+    )
+}
+
+pub(super) fn verify_project(state: &AppState, task: &TaskRecord) -> Result<bool, ServerError> {
+    let Some(data) = task
+        .deployment_admission
+        .as_ref()
+        .and_then(|snapshots| snapshots.get(&task.agent_id))
+        .and_then(|snapshot| snapshot.get("project"))
+    else {
+        return Ok(false);
+    };
+    let expected: Project = serde_json::from_value(data.clone())?;
+    if expected != Project::inspect(state, task, &expected.agent)? {
+        return Err(blocked(
+            "project location or repository changed after admission",
+        ));
+    }
+    Ok(true)
 }
 
 fn blocked(reason: &str) -> ServerError {
@@ -126,7 +191,7 @@ async fn prompt_snapshot(
     let runtime = policy.agent(agent).restrict(policy.node("local"));
     // A coding task always provisions a writable private worktree. A model's
     // plan/read-only setting cannot turn that admission into an inspection.
-    let op = if task.source == cuemesh_persist::coding_thread::SOURCE {
+    let op = if task_workspace::requires_write(task) {
         Operation::Change
     } else {
         prompt_operation(agent, options)?
@@ -217,6 +282,7 @@ async fn prompt_snapshot(
     };
     Ok(Snapshot {
         contract,
+        project: None,
         configuration_digest: digest(&json!([
             agent.entrypoints,
             agent.agent_type,
@@ -229,6 +295,7 @@ async fn prompt_snapshot(
 pub(super) async fn admit_prompt(
     state: &AppState,
     task: &mut TaskRecord,
+    workspace: Option<isolation::SessionWorkspace>,
 ) -> Result<(), ServerError> {
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
@@ -252,7 +319,19 @@ pub(super) async fn admit_prompt(
             snapshots.insert(id, snapshot);
         }
     }
+    if workspace.as_ref().is_some_and(|w| w.bound) {
+        if !state.accounts.owns_scope(&state.scope).await {
+            return Err(ServerError::Forbidden);
+        }
+        let project = Project::inspect(state, task, &task.agent_id)?;
+        for snapshot in snapshots.values_mut() {
+            snapshot.project = Some(project.clone());
+        }
+    }
     task.deployment_admission = Some(serde_json::to_value(snapshots)?);
+    if let Some(id) = workspace.and_then(|w| w.selected) {
+        cuemesh_persist::stage_session_project(task, id)?;
+    }
     Ok(())
 }
 
@@ -293,6 +372,7 @@ fn team_snapshot(state: &AppState, task: &TaskRecord) -> Result<Snapshot, Server
     }
     Ok(Snapshot {
         contract,
+        project: None,
         configuration_digest: digest(&context["workflow"]),
     })
 }
@@ -317,9 +397,12 @@ pub(super) async fn for_attempt(
         .ok_or_else(|| blocked("missing admission for this attempt"))?;
     let stored: Snapshot =
         serde_json::from_value(data.clone()).map_err(|_| blocked("invalid attempt data"))?;
+    if stored.project.is_some() && !state.accounts.owns_scope(&state.scope).await {
+        return Err(ServerError::Forbidden);
+    }
     let mut scoped = state.clone();
     scoped.device = stored.contract.permission_boundary.device.clone();
-    let live = if task.kind == "team" {
+    let mut live = if task.kind == "team" {
         team_snapshot(&scoped, task)?
     } else {
         let directory = custom_agents::for_agent(&scoped, &task.agent_id).await?;
@@ -333,6 +416,9 @@ pub(super) async fn for_attempt(
         )
         .await?
     };
+    if let Some(project) = &stored.project {
+        live.project = Some(Project::inspect(&scoped, task, &project.agent)?);
+    }
     if stored != live {
         return Err(blocked(
             "deployment, runtime or resource grants changed after admission",

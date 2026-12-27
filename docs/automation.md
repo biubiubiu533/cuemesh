@@ -31,6 +31,42 @@ automation endpoint.
 For a one-off coding task that runs alongside the current conversation,
 see [Start a separate coding thread](coding-threads.md).
 
+## Choose a project for the next conversation
+
+Call `create_project` with `{"name":"Lighting","select":true}` in an
+authorized turn. Supply `path` to attach an existing directory, or `root`
+to choose a parent for a new one. A retry reuses the same registration.
+The default collision policy refuses a conflicting name or directory.
+Use `on_collision: "suffix"` for a distinct name or `"reuse"` to choose
+the existing registration. Existing files are never overwritten.
+
+Read `list_projects` and compare `activeProject.id` and `activeProject.path`.
+Select by the exact ID with `select_project`. All supplied selectors must
+agree. A deleted conversation cannot contribute an unregistered project.
+The registry is private to the account and agent. An unreadable registry
+leaves `get_workspace_environment` available with `activeProject: null` and
+`projectError`. Repair the registry before selecting or creating projects.
+
+A new session reports the selected `project_id` and `project_dir`.
+An older unbound session captures its selection on the first successful
+turn admission. Switching projects leaves these sessions and queued work
+on their original targets. Inspect `cuemesh.projectContext` for this
+conversation and `cuemesh.activeProject` for future conversations. An
+explicit session path update applies to future turns.
+
+A lost or redirected binding stops execution. An ordinary folder takes
+precedence over a runtime's configured Git checkout. Repository writes
+require a verified task worktree rooted at the selected repository. A
+native runtime that cannot provide this isolation must refuse the task.
+After contention, mutations recheck the active run lease, account,
+session grant, takeover and operator policy before proceeding.
+
+An explicit correction, resume or reopen of a previous request requires
+the original project to be selected. Restore it before retrying a conflict.
+For a managed stdio ACP runtime, the child process and `session/new` use
+the same bound directory. Raw stdio ACP sessions cannot open Git repositories
+directly. Submit a session run to obtain the private checkout.
+
 ## A five-minute check, end to end
 
 1. Create (or reuse) a bot whose workflow runs the check with

@@ -63,8 +63,13 @@ fn explicit_task_class(task: &TaskRecord) -> Option<TaskClass> {
             Some("dcc" | "ui") => Some(TaskClass::Other),
             _ => None,
         },
-        _ => Some(TaskClass::Other),
+        _ => None,
     }
+}
+
+pub(super) fn requires_write(task: &TaskRecord) -> bool {
+    task.source == cuemesh_persist::coding_thread::SOURCE
+        || explicit_task_class(task) == Some(TaskClass::RepositoryWrite)
 }
 
 impl TaskClass {
@@ -103,6 +108,24 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<String> {
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     git(&mut command)
+}
+
+pub(super) fn has_git_metadata(state: &AppState, path: &Path) -> Result<bool, ServerError> {
+    if let Some(home) = state.runtime_home()? {
+        return home.git_checkout(path);
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.join(".git").symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(ServerError::AccessDenied(
+                    "Cannot verify project Git metadata".into(),
+                ))
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn is_git_repo(dir: &Path) -> bool {
@@ -198,21 +221,27 @@ pub(super) async fn verify_native_workspace(
     cwd: Option<&str>,
     resuming: bool,
 ) -> Result<bool, ServerError> {
-    let coding = task.source == cuemesh_persist::coding_thread::SOURCE;
-    if !coding && (!matches!(task.source.as_str(), "live" | "web") || task.execution_dir.is_none())
+    let required = requires_write(task) || crate::deployment::writable_project_checkout(task)?;
+    if !required
+        && (!matches!(task.source.as_str(), "live" | "web") || task.execution_dir.is_none())
     {
         return Ok(false);
     }
     let (_, stored) = store.settings(&setting_key(&task.id)).await?;
     let record = &stored[CONTEXT_KEY];
-    if !coding && record["mode"] != MODE_WORKTREE {
+    if !required && record["mode"] != MODE_WORKTREE {
         return Ok(false);
     }
-    if resuming
-        || record["mode"] != MODE_WORKTREE
-        || !cwd.is_some_and(|dir| Path::new(dir).is_dir() && record["cwd"] == dir)
-        || cwd != task.execution_dir.as_deref()
-    {
+    let verified = cwd.map(Path::new).is_some_and(|dir| {
+        let matches = |raw: &str| crate::worktree_reclaim::same_path(dir, Path::new(raw));
+        dir.is_dir()
+            && record["cwd"].as_str().is_some_and(matches)
+            && task.execution_dir.as_deref().is_some_and(matches)
+            && dir
+                .canonicalize()
+                .is_ok_and(|real| crate::worktree_reclaim::same_path(dir, &real))
+    });
+    if resuming || record["run_id"] != task.id || record["mode"] != MODE_WORKTREE || !verified {
         return Err(ServerError::Conflict(
             "Isolated worktree or thread binding changed before dispatch".into(),
         ));
@@ -221,11 +250,39 @@ pub(super) async fn verify_native_workspace(
 }
 
 /// CueMesh-resolved working directory for a claimed task, if one was prepared.
-pub(super) async fn load_cwd(state: &AppState, task: &TaskRecord) -> Option<String> {
-    load_record(state, task)
-        .await
-        .and_then(|data| data.get("cwd").and_then(Value::as_str).map(str::to_owned))
-        .filter(|cwd| !cwd.is_empty())
+pub(super) async fn load_cwd(
+    state: &AppState,
+    task: &TaskRecord,
+) -> Result<Option<String>, ServerError> {
+    let (revision, stored) = state.store.settings(&setting_key(&task.id)).await?;
+    let record = &stored[CONTEXT_KEY];
+    let invalid = || ServerError::Conflict("Missing or invalid task workspace binding".into());
+    let required = requires_write(task) || crate::deployment::writable_project_checkout(task)?;
+    if revision == 0 && !required {
+        return Ok(None);
+    }
+    if record["run_id"] != task.id {
+        return Err(invalid());
+    }
+    match record["mode"].as_str() {
+        Some(MODE_WORKTREE) => {
+            let dir = record["cwd"].as_str().ok_or_else(invalid)?;
+            let path = Path::new(dir);
+            let checkout = Path::new(record["checkout"].as_str().ok_or_else(invalid)?);
+            if !path.is_dir()
+                || record["path"] != dir
+                || !crate::worktree_reclaim::same_path(path, &worktree_path(state, task, checkout))
+                || !path
+                    .canonicalize()
+                    .is_ok_and(|real| crate::worktree_reclaim::same_path(path, &real))
+            {
+                return Err(invalid());
+            }
+            Ok(Some(dir.to_owned()))
+        }
+        Some(MODE_FALLBACK | MODE_DEFAULT) if !required => Ok(None),
+        _ => Err(invalid()),
+    }
 }
 
 async fn save_record(
@@ -382,55 +439,64 @@ pub(super) async fn prepare(
     } else {
         explicit_task_class(task)
     };
-    if explicit == Some(TaskClass::Other) {
+    // Explicitly selected projects remain authoritative even when the entrypoint
+    // points at a different, perfectly usable checkout. A nested directory or a
+    // failed Git probe must not promote a write to a surrounding repository.
+    let entry_cwd = crate::entrypoint_cwd(entrypoint);
+    let home = state.runtime_home()?;
+    let selected = task.execution_dir.as_deref();
+    let candidate = match selected {
+        Some(raw) => Some(Path::new(raw)),
+        None if coding || home.is_some() => {
+            return Err(ServerError::InvalidRequest(
+                "Missing bound execution directory".into(),
+            ))
+        }
+        None => entry_cwd.as_deref().map(Path::new),
+    };
+    let project = crate::deployment::verify_project(state, task)?;
+    if explicit == Some(TaskClass::Other) && !project {
         let mut details = Map::new();
         details.insert("class".into(), json!(TaskClass::Other.label()));
         let _ = record_mode(state, task, MODE_DEFAULT, None, details).await;
         return Ok(None);
     }
-    let entry_cwd = crate::entrypoint_cwd(entrypoint);
-    let checkout = if let Some(home) = state.runtime_home()? {
-        let cwd = task.execution_dir.as_deref().ok_or_else(|| {
-            ServerError::InvalidRequest("missing isolated execution directory".into())
-        })?;
-        let path = Path::new(cwd);
-        if home.git_checkout(path)?
-            && if coding {
-                crate::automation_mcp::coding_thread::matches_project(task, path)
-                    && is_checkout_root(path)
-            } else {
-                is_git_repo(path)
+    let mut checkout = None;
+    if let Some(path) = candidate {
+        let git_marker = has_git_metadata(state, path)?;
+        if path.is_dir() && (home.is_none() || git_marker) && is_git_repo(path) {
+            if !is_checkout_root(path)
+                || (coding && !crate::automation_mcp::coding_thread::matches_project(task, path))
+            {
+                return handle_unavailable(
+                    state,
+                    task,
+                    TaskClass::RepositoryWrite,
+                    PROJECT_ROOT_REQUIRED,
+                    None,
+                    Map::new(),
+                )
+                .await;
             }
-        {
-            Some(path)
-        } else {
-            None
-        }
-    } else {
-        task.execution_dir
-            .as_deref()
-            .map(Path::new)
-            .filter(|dir| {
-                if !coding {
-                    return is_git_repo(dir);
-                }
-                // A missing project, retargeted link or nested folder must never
-                // fall back to the manifest checkout or expose a broader Git root.
-                crate::automation_mcp::coding_thread::matches_project(task, dir)
-                    && is_checkout_root(dir)
-            })
-            .or_else(|| {
+            checkout = Some(path);
+        } else if git_marker || (!path.is_dir() && selected.is_some()) {
+            return handle_unavailable(
+                state,
+                task,
+                TaskClass::RepositoryWrite,
                 if coding {
-                    return None;
-                }
-                entry_cwd
-                    .as_deref()
-                    .map(Path::new)
-                    .filter(|cwd| is_git_repo(cwd))
-            })
-    };
+                    PROJECT_ROOT_REQUIRED
+                } else {
+                    "bound project or Git metadata is unavailable"
+                },
+                None,
+                Map::new(),
+            )
+            .await;
+        }
+    }
     let Some(checkout) = checkout else {
-        let Some(class) = explicit else {
+        let Some(class) = explicit.filter(|class| *class != TaskClass::Other) else {
             let mut details = Map::new();
             details.insert("class".into(), json!(TaskClass::Other.label()));
             let _ = record_mode(state, task, MODE_DEFAULT, None, details).await;
@@ -452,7 +518,13 @@ pub(super) async fn prepare(
         )
         .await;
     };
-    let class = explicit.unwrap_or(TaskClass::RepositoryWrite);
+    // A caller-controlled class cannot opt a selected Git project out of
+    // isolation. Enforced read-only turns are handled before workspace setup.
+    let class = if project {
+        TaskClass::RepositoryWrite
+    } else {
+        explicit.unwrap_or(TaskClass::RepositoryWrite)
+    };
     let mut details = Map::new();
     details.insert("class".into(), json!(class.label()));
     details.insert("checkout".into(), json!(checkout.to_string_lossy()));
@@ -480,6 +552,32 @@ pub(super) async fn prepare(
             details,
         )
         .await;
+    }
+    // Discovery and project verification can wait. Recheck strict grants
+    // before Git creates any branch or checkout.
+    if state.deployment.is_some() {
+        let directory = crate::custom_agents::for_agent(state, &task.agent_id).await?;
+        let agent = directory.agent(&task.agent_id)?;
+        if let Some(id) = task.session_id.as_deref() {
+            crate::runtime_policy::ensure_session_not_revoked(
+                state.store.as_ref(),
+                id,
+                &state.account_id,
+            )
+            .await?;
+        }
+        if !state.accounts.owns_scope(&state.scope).await
+            || state.store.taken_over(&task.id).await?
+        {
+            return Err(ServerError::Forbidden);
+        }
+        state.require_runtime(agent, crate::Operation::Change)?;
+        crate::deployment::verify_project(state, task)?;
+        if let Some(home) = &home {
+            if !home.git_checkout(checkout)? {
+                return Err(ServerError::Forbidden);
+            }
+        }
     }
     prepare_worktree(state, task, checkout, class, details).await
 }
@@ -649,7 +747,7 @@ pub(super) async fn publish_delivery(
     task: &TaskRecord,
     output: Option<&MessageRecord>,
 ) {
-    let Some(cwd) = load_cwd(state, task).await else {
+    let Ok(Some(cwd)) = load_cwd(state, task).await else {
         return;
     };
     let record = load_record(state, task).await.unwrap_or_default();

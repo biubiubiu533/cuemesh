@@ -419,10 +419,15 @@ pub async fn execute_local_mesh_request(
                 completed_at: None,
             };
             let admission = async {
+                let mut session_workspace = None;
                 if state.isolation.is_some() {
-                    task.execution_dir = state.session_cwd(&session_id, &agent_id, None).await?;
+                    let workspace = state
+                        .session_workspace(&session_id, &agent_id, None)
+                        .await?;
+                    task.execution_dir = workspace.cwd.clone();
+                    session_workspace = Some(workspace);
                 }
-                crate::deployment::admit_prompt(state, &mut task).await?;
+                crate::deployment::admit_prompt(state, &mut task, session_workspace).await?;
                 // Refused work cannot leave behind a session for a guessed
                 // runtime or one that was disabled on the receiving node.
                 if state.store.get_session(&session_id).await?.is_none() {

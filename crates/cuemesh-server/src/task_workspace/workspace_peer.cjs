@@ -8,6 +8,7 @@ createInterface({input:process.stdin}).on('line', line => {
   if (method === 'initialize') return send({id, result:{protocolVersion:1, agentCapabilities:{}}})
   if (method === 'session/new') {
     const target = process.env.CUEMESH_TEST_CWD_LOG || 'cwd.txt'
+    fs.writeFileSync(target + '.actual', process.cwd())
     fs.writeFileSync(target, `${msg.params.cwd}\n`)
     return send({id, result:{sessionId:'workspace-session'}})
   }

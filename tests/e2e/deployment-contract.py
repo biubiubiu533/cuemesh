@@ -103,6 +103,8 @@ def service(binary, root, mode, desktop):
     env.update({
         "CUEMESH_TOKEN": owner,
         "CUEMESH_ACCOUNTS_DIR": str(accounts.resolve(strict=True)),
+        "CUEMESH_PERSONAL_DIR": str(root / "personal"),
+        "CUEMESH_ARTIFACTS_DIR": str(root / "artifacts"),
         "CUEMESH_ISOLATION_ROOT": str(root / "isolated"),
         "CUEMESH_RESOURCE_POLICY": str(root / "access.yaml"),
         "CUEMESH_DCC_MCP_URL": "http://127.0.0.1:1",

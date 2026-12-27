@@ -23,7 +23,11 @@ fn link_dir(target: &FsPath, link: &FsPath) {
 }
 
 async fn isolated() -> Fixture {
-    let mut f = Fixture::new().await;
+    isolated_runtime(None).await
+}
+
+async fn isolated_runtime(protocol: Option<&str>) -> Fixture {
+    let mut f = Fixture::with_protocol(protocol).await;
     f.state = f
         .state
         .with_isolation_root(f.dir.path().join("runtime"))
@@ -32,6 +36,83 @@ async fn isolated() -> Fixture {
     let session = open_session_for_agent(&f.state, "buddy").await.unwrap();
     f.scope = live_turn(&f.state, &session).await;
     f
+}
+
+#[tokio::test]
+async fn native_coding_receipts_confirm_the_actual_account_checkout() {
+    for protocol in ["codex-app-server", "claude-cli"] {
+        let mut f = isolated_runtime(Some(protocol)).await;
+        let project = create_project_tool(&f.scope, json!({"name":"Actual"}))
+            .await
+            .unwrap();
+        f.repo = PathBuf::from(project["project"]["path"].as_str().unwrap());
+        f.project_id = project["project"]["id"].as_str().unwrap().into();
+        f.init_repo();
+        start(&f.scope, f.request()).await.unwrap();
+        let task = claim(&f.state).await;
+        execute_task(&f.state, task.clone()).await;
+        let done = f.state.store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(
+            done.status, "completed",
+            "{protocol}: {:?}",
+            done.last_error
+        );
+        let output = run_output(&f.state, &done).await.unwrap().unwrap();
+        let receipt: Value = serde_json::from_str(&output).unwrap();
+        let cwd = FsPath::new(receipt["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(cwd.starts_with(task_workspace::worktree_root(&f.state)));
+        assert_ne!(cwd, f.repo.canonicalize().unwrap());
+        assert_eq!(done.context.unwrap()["workspace"]["mode"], "worktree");
+    }
+}
+
+#[tokio::test]
+async fn a_redirected_agent_root_never_authorizes_another_accounts_directory() {
+    let f = Fixture::new().await;
+    let root = f
+        .state
+        .with_accounts_directory(f.dir.path().join("accounts"));
+    for id in ["one", "two"] {
+        root.accounts
+            .create_account(id, None, Default::default(), false)
+            .unwrap();
+    }
+    let one = root.for_account_id("one").await.unwrap();
+    let two = root.for_account_id("two").await.unwrap();
+    let target = workspace_root(&two, "buddy");
+    let link = workspace_root(&one, "buddy");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    link_dir(&target, &link);
+    assert!(one
+        .check_conversation_paths("buddy", target.to_str(), None)
+        .is_err());
+    assert!(active_project_dir_for_agent(&one, "buddy").await.is_err());
+    assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn queued_session_rejects_retargeting_to_a_different_in_scope_folder() {
+    let f = isolated().await;
+    let selected = create_project_tool(&f.scope, json!({"name":"Before","select":true}))
+        .await
+        .unwrap();
+    let session = open_session_for_agent(&f.state, "buddy").await.unwrap();
+    enqueue_prompt(&f.state, &session, "pinned", "web", None)
+        .await
+        .unwrap();
+    let task = claim(&f.state).await;
+    let dir = PathBuf::from(selected["project"]["path"].as_str().unwrap());
+    let alternate = dir.with_file_name("alternate");
+    fs::rename(&dir, &alternate).unwrap();
+    link_dir(&alternate, &dir);
+    assert!(deployment::for_attempt(&f.state, &task).await.is_err());
+    assert!(enqueue_prompt(&f.state, &session, "next", "web", None)
+        .await
+        .is_err());
+    assert!(!alternate.join("export.txt").exists());
 }
 
 #[tokio::test]
@@ -109,9 +190,10 @@ async fn owner_creation_attachment_and_selection_never_escape_the_account_root()
         .unwrap();
     let old = f
         .state
-        .session_cwd(id, "buddy", None)
+        .session_workspace(id, "buddy", None)
         .await
         .unwrap()
+        .cwd
         .unwrap();
     assert!(worktree_reclaim::same_path(
         FsPath::new(&old),
@@ -119,9 +201,10 @@ async fn owner_creation_attachment_and_selection_never_escape_the_account_root()
     ));
     let active = f
         .state
-        .session_cwd("new", "buddy", None)
+        .session_workspace("new", "buddy", None)
         .await
         .unwrap()
+        .cwd
         .unwrap();
     assert!(worktree_reclaim::same_path(FsPath::new(&active), &attached));
 
@@ -132,7 +215,7 @@ async fn owner_creation_attachment_and_selection_never_escape_the_account_root()
         .is_err());
     assert!(f
         .state
-        .session_cwd("new", "buddy", Some(dir.into()))
+        .session_workspace("new", "buddy", Some(dir.into()))
         .await
         .is_err());
     let list = list_projects_tool(&f.scope, json!({})).await.unwrap();

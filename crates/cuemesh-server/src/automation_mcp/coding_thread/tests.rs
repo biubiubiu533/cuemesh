@@ -3,6 +3,7 @@ use cuemesh_persist::SqliteStore;
 use std::{fs, path::PathBuf, process::Command as Process};
 
 mod isolated_projects;
+mod project_contract;
 
 struct Fixture {
     state: AppState,
@@ -656,6 +657,10 @@ async fn native_adapters_receive_the_private_directory_and_inherited_restriction
         ));
         assert_eq!(observed["private"], false);
         if protocol == "codex-app-server" {
+            assert!(worktree_reclaim::same_path(
+                FsPath::new(observed["processCwd"].as_str().unwrap()),
+                FsPath::new(status["workspace"]["cwd"].as_str().unwrap()),
+            ));
             assert_eq!(observed["sandbox"], "read-only");
             assert_eq!(observed["approval"], "on-request");
         } else {
@@ -837,6 +842,9 @@ async fn stricter_target_approval_and_origin_sandbox_both_survive_dispatch() {
 async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() {
     use cuemesh_persist::PostgresStore;
     let f = Fixture::new().await;
+    select_project_tool(&f.scope, json!({"id":f.project_id}))
+        .await
+        .unwrap();
     let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
     let store = Arc::new(PostgresStore::open_with_pool_size(&dsn, 2).await.unwrap());
     store.migrate().await.unwrap();
@@ -853,6 +861,9 @@ async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() 
         .unwrap()
         .scope(live_turn(&state, &session))
         .await;
+    let (_, pinned) = load_session_threads_meta(&state).await.unwrap();
+    assert_eq!(pinned[&session.id]["project_id"], f.project_id);
+    assert_eq!(pinned[&session.id]["project_dir"], json!(f.repo));
     let (a, b) = tokio::join!(start(&scope, f.request()), start(&scope, f.request()));
     let a = a.unwrap();
     let b = b.unwrap();
@@ -887,6 +898,9 @@ async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() 
         .await
         .unwrap());
     let reader = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
+    let (_, reopened) = reader.settings(ledger::THREADS_KEY).await.unwrap();
+    assert_eq!(reopened[&session.id]["project_id"], f.project_id);
+    assert_eq!(reopened[&session.id]["project_dir"], json!(f.repo));
     let summaries = reader.list_messages(&session.id).await.unwrap();
     assert_eq!(summaries.len(), 1);
     assert!(summaries[0].content.ends_with('…'));

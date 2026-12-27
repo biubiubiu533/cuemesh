@@ -17,6 +17,7 @@ use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) mod coding_thread;
+mod project_registry;
 mod project_scope;
 pub(super) mod tracker_connections;
 #[path = "external_wakes_mcp.rs"]
@@ -143,13 +144,7 @@ impl Scope {
         }
         // Revocation followed by account recreation must not revive an old
         // MCP URL, even when the replacement uses the same account ID.
-        if self.state.account_id != accounts::DEFAULT_ACCOUNT_ID
-            && !self
-                .state
-                .for_account_id(&self.state.account_id)
-                .await
-                .is_ok_and(|current| Arc::ptr_eq(&current.scope, &self.state.scope))
-        {
+        if !self.state.accounts.owns_scope(&self.state.scope).await {
             return Err(ServerError::Forbidden);
         }
         let task = self
@@ -906,11 +901,13 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
     if let Some(sid) = scope.session_id.as_deref() {
         if let Ok((_, meta_map)) = super::load_session_threads_meta(&scope.state).await {
             if let Some(meta) = meta_map.get(sid) {
-                scope.state.check_session_paths(
+                scope.state.check_conversation_paths(
+                    &scope.agent,
                     meta["project_dir"].as_str(),
                     meta["worktree_path"].as_str(),
                 )?;
                 project_context = json!({
+                    "projectId": meta["project_id"],
                     "projectDir": meta.get("project_dir").cloned().unwrap_or(Value::Null),
                     "gitBranch": meta.get("git_branch").cloned().unwrap_or(Value::Null),
                     "worktreePath": meta.get("worktree_path").cloned().unwrap_or(Value::Null),
@@ -918,7 +915,27 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             }
         }
     }
-    let active_project = active_project(&scope.state, &scope.agent).await?;
+    // A read-only diagnostic may still report the other domains. Never turn
+    // an unreadable registry into an implicit execution target.
+    let (active_project, project_error) = match active_project(&scope.state, &scope.agent).await {
+        Ok(project) => (project, None),
+        Err(_) => (
+            None,
+            Some("Selected project or project registry is unavailable"),
+        ),
+    };
+    if scope.state.deployment.is_some() {
+        scope
+            .check_project_action("get_workspace_environment")
+            .await?;
+    } else {
+        if !scope.active.load(Ordering::SeqCst)
+            || !scope.state.accounts.owns_scope(&scope.state.scope).await
+        {
+            return Err(ServerError::Forbidden);
+        }
+        scope.require_tool("get_workspace_environment")?;
+    }
     Ok(json!({
         "cuemesh": {
             "bind": scope.state.bind,
@@ -929,6 +946,7 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "scheduleCount": schedule_count,
             "projectContext": project_context,
             "activeProject": active_project,
+            "projectError": project_error,
         },
         "clientConnected": scope.state.surface_bridge.subscriber_count() > 0 || snap.is_some(),
         "liveSubscribers": scope.state.surface_bridge.subscriber_count(),
@@ -1038,6 +1056,7 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         .map(str::to_string);
     // Pin the selected project at creation, so a later selection cannot
     // redirect a new thread's first message into another workspace.
+    let using_selection = project_dir.is_none();
     let project_dir = match project_dir {
         Some(path) => Some(project_scope::Boundary::new(&scope.state, &agent_id)?.thread(path)?),
         None => active_project_dir_for_agent(&scope.state, &agent_id).await?,
@@ -1049,6 +1068,13 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    // Serialize concurrent repeated voice requests in this account and agent.
+    let lock = scope
+        .state
+        .identity_lock(&format!("create-thread:{agent_id}"))
+        .await;
+    let _guard = lock.lock().await;
+    scope.check_project_action("create_thread").await?;
     // Deduplicate repeated voice requests for an identical active empty thread.
     let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
     if let Some(entries) = meta_map.as_object() {
@@ -1093,12 +1119,14 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
                             .map(|msgs| msgs.is_empty())
                             .unwrap_or(false);
                         if is_empty {
+                            scope.check_project_action("create_thread").await?;
                             return Ok(json!({
                                 "ok": true,
                                 "sessionId": existing.id,
                                 "agentId": existing.agent_id,
                                 "title": title,
                                 "projectDir": project_dir,
+                                "projectId": meta["project_id"],
                                 "gitBranch": meta_branch,
                                 "dispatched": false,
                                 "deduplicated": true,
@@ -1110,6 +1138,13 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         }
     }
 
+    scope.check_project_action("create_thread").await?;
+    scope
+        .state
+        .require_runtime(directory.agent(&agent_id)?, Operation::Change)?;
+    if let Some(path) = &project_dir {
+        project_scope::Boundary::new(&scope.state, &agent_id)?.thread(path.clone())?;
+    }
     let session = crate::open_session_for_agent(&scope.state, &agent_id).await?;
     let updated = crate::apply_session_meta_patch(
         &scope.state,
@@ -1118,6 +1153,10 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
             title: Some(title.to_string()),
             archived: Some(false),
             project_dir: project_dir.clone(),
+            selected_project: project_dir
+                .as_deref()
+                .filter(|_| using_selection)
+                .map(local_project_id),
             git_branch: git_branch.clone(),
             ..Default::default()
         },
@@ -1129,6 +1168,7 @@ async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         "agentId": agent_id,
         "title": title,
         "projectDir": project_dir,
+        "projectId": updated["project_id"],
         "gitBranch": git_branch,
         "dispatched": false,
         "deduplicated": false,
@@ -1665,7 +1705,7 @@ fn tools(access: ToolAccess) -> Value {
     catalog
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct RegisteredProject {
     id: String,
     name: String,
@@ -1674,7 +1714,8 @@ struct RegisteredProject {
     source: String,
 }
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProjectsStore {
     #[serde(default)]
     active_project_id: Option<String>,
@@ -1692,6 +1733,7 @@ fn projects_store_path(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerError> {
+    project_registry::check_location(root)?;
     let path = projects_store_path(root);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -1702,29 +1744,78 @@ fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerEr
             return Err(invalid(format!("Failed to read projects store: {error}")));
         }
     };
-    serde_json::from_str(&raw)
-        .map_err(|error| invalid(format!("Failed to parse projects store: {error}")))
+    let store: ProjectsStore = serde_json::from_str(&raw).map_err(|_| {
+        invalid("The project registry is invalid. Repair it before making changes.")
+    })?;
+    let mut seen = std::collections::BTreeSet::new();
+    if store
+        .projects
+        .iter()
+        .any(|project| !seen.insert(&project.id))
+    {
+        return Err(invalid("Duplicate ID in project registry"));
+    }
+    Ok(store)
 }
 
 async fn active_project(
     state: &AppState,
     agent_id: &str,
 ) -> Result<Option<RegisteredProject>, ServerError> {
-    let root = workspace_root(state, agent_id);
     let _guard = projects_lock().lock().await;
+    if !state.accounts.owns_scope(&state.scope).await {
+        return Err(ServerError::Forbidden);
+    }
+    read_active_project(state, agent_id)
+}
+
+fn read_active_project(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<Option<RegisteredProject>, ServerError> {
+    let root = workspace_root(state, agent_id);
     let store = load_projects_store(&root)?;
     let Some(id) = store.active_project_id else {
         return Ok(None);
     };
-    let mut matches = store.projects.into_iter().filter(|p| p.id == id);
-    let project = matches
-        .next()
+    let project = store
+        .projects
+        .into_iter()
+        .find(|p| p.id == id)
         .ok_or_else(|| invalid("The selected project is missing"))?;
-    if matches.next().is_some() {
-        return Err(invalid("The selected project ID is ambiguous"));
-    }
     project_scope::Boundary::new(state, agent_id)?.registered(&project)?;
     Ok(Some(project))
+}
+
+/// A new chat turn follows its conversation. An addressed correction,
+/// resume or reopen additionally needs the original selection to be active.
+/// Keep the registry stable until the store validates the target request.
+pub(super) async fn guard_continuation(
+    state: &AppState,
+    task: &TaskRecord,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, ServerError> {
+    let guard = projects_lock().lock().await;
+    let session = task.session_id.as_deref().ok_or(ServerError::Forbidden)?;
+    let (_, map) = load_session_threads_meta(state).await?;
+    let meta = &map[session];
+    if !meta["project_id"].is_null() {
+        let selected = read_active_project(state, &task.agent_id)?;
+        if !selected.is_some_and(|p| {
+            meta["project_id"] == p.id
+                && meta["project_dir"]
+                    .as_str()
+                    .is_some_and(|path| paths_equal(path, &p.path))
+        }) {
+            return Err(ServerError::Conflict(
+                "Restore the original project before continuing this request".into(),
+            ));
+        }
+    }
+    if !state.accounts.owns_scope(&state.scope).await {
+        return Err(ServerError::Forbidden);
+    }
+    deployment::for_attempt(state, task).await?;
+    Ok(guard)
 }
 
 pub(crate) async fn active_project_dir_for_agent(
@@ -1779,6 +1870,18 @@ fn stable_project_id(kind: &str, canonical_path: &str) -> String {
     format!("proj-{hex}")
 }
 
+pub(super) fn local_project_id(path: &str) -> String {
+    stable_project_id("local_workspace", path)
+}
+
+pub(super) fn validated_directory(
+    state: &AppState,
+    agent: &str,
+    path: &str,
+) -> Result<String, ServerError> {
+    project_scope::Boundary::new(state, agent)?.existing(path)
+}
+
 fn slugify_project_name(name: &str) -> String {
     let slug: String = name
         .trim()
@@ -1800,12 +1903,16 @@ fn slugify_project_name(name: &str) -> String {
 }
 
 fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        std::path::PathBuf::from(stripped)
-    } else {
-        path
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(plain) = crate::worktree_reclaim::git_path(&path) {
+            return plain.into();
+        }
     }
+    path
 }
 
 fn resolve_canonical_path(path: &std::path::Path) -> Result<std::path::PathBuf, ServerError> {
@@ -1882,54 +1989,52 @@ fn is_path_within(candidate: &std::path::Path, root: &std::path::Path) -> bool {
 }
 
 fn canonical_path_string(path: &std::path::Path) -> String {
-    let raw = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
+    strip_windows_verbatim(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
         .to_string_lossy()
-        .into_owned();
-    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+        .into_owned()
 }
 
 async fn collect_session_meta_projects(
-    state: &AppState,
+    scope: &Scope,
     boundary: &project_scope::Boundary,
     existing: &[RegisteredProject],
-) -> Vec<RegisteredProject> {
+) -> Result<Vec<RegisteredProject>, ServerError> {
+    let (_, meta) = super::load_session_threads_meta(&scope.state).await?;
+    let mut seen: std::collections::BTreeSet<_> = existing.iter().map(|p| p.id.clone()).collect();
     let mut discovered = Vec::new();
-    if let Ok((_, meta_map)) = super::load_session_threads_meta(state).await {
-        if let Some(map) = meta_map.as_object() {
-            for meta in map.values() {
-                if let Some(dir) = meta
-                    .get("project_dir")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let Ok(canon) = boundary.existing(dir) else {
-                        continue;
-                    };
-                    if !existing.iter().any(|p| paths_equal(&p.path, &canon))
-                        && !discovered
-                            .iter()
-                            .any(|p: &RegisteredProject| paths_equal(&p.path, &canon))
-                    {
-                        let name = std::path::Path::new(dir)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(dir)
-                            .to_string();
-                        discovered.push(RegisteredProject {
-                            id: stable_project_id("local_workspace", &canon),
-                            name,
-                            kind: "local_workspace".to_string(),
-                            path: canon,
-                            source: "session_meta".to_string(),
-                        });
-                    }
-                }
-            }
+    for session in scope.state.store.list_sessions().await? {
+        let entry = &meta[&session.id];
+        if session.agent_id != scope.agent || entry["deleted"] == true {
+            continue;
         }
+        let Some(dir) = entry["project_dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(path) = boundary.existing(dir) else {
+            continue;
+        };
+        let id = local_project_id(&path);
+        if (!entry["project_id"].is_null() && entry["project_id"] != id) || !seen.insert(id.clone())
+        {
+            continue;
+        }
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path);
+        discovered.push(RegisteredProject {
+            id,
+            name: redact_secrets(name),
+            kind: "local_workspace".into(),
+            path,
+            source: "session_meta".into(),
+        });
     }
-    discovered
+    Ok(discovered)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1974,12 +2079,14 @@ async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
     let mut store = {
         let _guard = projects_lock().lock().await;
+        scope.check_project_action("list_projects").await?;
         load_projects_store(&root)?
     };
     store.projects.retain(|p| boundary.registered(p).is_ok());
     let mut projects = store.projects.clone();
     // Surface existing session_meta project_dir entries as local workspaces if not already registered.
-    projects.extend(collect_session_meta_projects(&scope.state, &boundary, &projects).await);
+    projects.extend(collect_session_meta_projects(scope, &boundary, &projects).await?);
+    scope.check_project_action("list_projects").await?;
     let filter_kind = request.kind.as_deref().unwrap_or("all");
     let filtered: Vec<Value> = projects
         .into_iter()
@@ -2014,8 +2121,10 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     if !scope.active.load(Ordering::SeqCst) {
         return Err(invalid("Automation session has ended"));
     }
-    let name = request.name.trim();
-    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+    let raw = request.name.trim();
+    let safe_name = stream_privacy::Stream::new(&scope.state).complete(raw);
+    let name = safe_name.trim();
+    if name.is_empty() || raw.chars().count() > 128 || raw.chars().any(char::is_control) {
         return Err(invalid(
             "Project name must be 1 to 128 printable characters",
         ));
@@ -2027,216 +2136,21 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         )));
     }
     let workspace = workspace_root(&scope.state, &scope.agent);
-    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
-    let mut created = false;
-    let mut reused = false;
-
-    let (target_name, target_path, source, pending_root) = if let Some(attach_path) = request
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        (
-            name.to_string(),
-            boundary.existing(attach_path)?,
-            "attached",
-            None,
-        )
-    } else {
-        let resolved_root = boundary.creation_root(
-            request
-                .root
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        )?;
-        let resolved_target =
-            boundary.candidate(&resolved_root.join(slugify_project_name(name)))?;
-        (
-            name.to_string(),
-            resolved_target.to_string_lossy().into_owned(),
-            "created",
-            Some(resolved_root),
-        )
-    };
-
     let _guard = projects_lock().lock().await;
-    let mut store = load_projects_store(&workspace)?;
-
-    // Idempotent retry: same normalized name and same canonical path.
-    if let Some(existing) = store
-        .projects
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(&target_name) && paths_equal(&p.path, &target_path))
-    {
-        boundary.registered(existing)?;
-        reused = true;
-        let project = existing.clone();
-        if request.select.unwrap_or(false) {
-            store.active_project_id = Some(project.id.clone());
-            save_projects_store(&workspace, &store)?;
-        }
-        return Ok(json!({
-            "project": project,
-            "created": false,
-            "reused": reused,
-            "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
-        }));
-    }
-
-    // Prevent duplicate project IDs when the same canonical path is registered under a different name.
-    // On retry with on_collision='suffix', reuse the previously suffixed entry for the same path.
-    if let Some(existing) = store
-        .projects
-        .iter()
-        .find(|p| paths_equal(&p.path, &target_path))
-    {
-        if on_collision == "reuse"
-            || (on_collision == "suffix" && is_numeric_suffix_of(&existing.name, &target_name))
-        {
-            let project = existing.clone();
-            boundary.registered(&project)?;
-            if request.select.unwrap_or(false) {
-                store.active_project_id = Some(project.id.clone());
-                save_projects_store(&workspace, &store)?;
-            }
-            return Ok(json!({
-                "project": project,
-                "created": false,
-                "reused": true,
-                "collision": true,
-                "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
-            }));
-        }
-        return Err(invalid(format!(
-            "Project path is already registered as '{}' (id: {}, path: {})",
-            existing.name, existing.id, existing.path
-        )));
-    }
-
-    // Handle name collision with a different path.
-    let mut final_name = target_name.clone();
-    let mut final_path = target_path.clone();
-    if let Some(existing) = store
-        .projects
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(&target_name))
-    {
-        boundary.registered(existing)?;
-        match on_collision {
-            "reuse" => {
-                let project = existing.clone();
-                if request.select.unwrap_or(false) {
-                    store.active_project_id = Some(project.id.clone());
-                    save_projects_store(&workspace, &store)?;
-                }
-                return Ok(json!({
-                    "project": project,
-                    "created": false,
-                    "reused": true,
-                    "collision": true,
-                    "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
-                }));
-            }
-            "suffix" => {
-                let mut n = 2usize;
-                loop {
-                    let cand_name = format!("{target_name}-{n}");
-                    let cand_path = if source == "created" {
-                        if let Some(parent) = std::path::Path::new(&target_path).parent() {
-                            let raw_cand = parent.join(slugify_project_name(&cand_name));
-                            let resolved_cand = boundary.candidate(&raw_cand)?;
-                            resolved_cand.to_string_lossy().into_owned()
-                        } else {
-                            target_path.clone()
-                        }
-                    } else {
-                        target_path.clone()
-                    };
-                    // Idempotent retry: reuse an existing suffixed project created at the exact same path.
-                    if source == "created" {
-                        if let Some(prior) = store.projects.iter().find(|p| {
-                            p.name.eq_ignore_ascii_case(&cand_name)
-                                && paths_equal(&p.path, &cand_path)
-                                && p.source == "created"
-                        }) {
-                            let project = prior.clone();
-                            boundary.registered(&project)?;
-                            if request.select.unwrap_or(false) {
-                                store.active_project_id = Some(project.id.clone());
-                                save_projects_store(&workspace, &store)?;
-                            }
-                            return Ok(json!({
-                                "project": project,
-                                "created": false,
-                                "reused": true,
-                                "collision": true,
-                                "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
-                            }));
-                        }
-                    }
-                    let name_taken = store
-                        .projects
-                        .iter()
-                        .any(|p| p.name.eq_ignore_ascii_case(&cand_name));
-                    let path_taken = source == "created"
-                        && store
-                            .projects
-                            .iter()
-                            .any(|p| paths_equal(&p.path, &cand_path));
-                    if !name_taken && !path_taken {
-                        final_name = cand_name;
-                        final_path = cand_path;
-                        break;
-                    }
-                    n += 1;
-                }
-            }
-            _ => {
-                return Err(invalid(format!(
-                    "Project name collision for '{target_name}' (existing id: {}, path: {})",
-                    existing.id, existing.path
-                )));
-            }
-        }
-    }
-
-    if source == "created" {
-        if let Some(root_dir) = pending_root.as_deref() {
-            boundary.create_parents(root_dir)?;
-        }
-        let resolved_dir = boundary.candidate(std::path::Path::new(&final_path))?;
-        if resolved_dir.exists() {
-            return Err(invalid(
-                "Project location already exists. Attach the folder explicitly with path.",
-            ));
-        }
-        std::fs::create_dir(&resolved_dir)
-            .map_err(|e| invalid(format!("Failed to create project directory: {e}")))?;
-        created = true;
-        final_path = canonical_path_string(&resolved_dir);
-    }
-
-    let project = RegisteredProject {
-        id: stable_project_id("local_workspace", &final_path),
-        name: final_name,
-        kind: "local_workspace".to_string(),
-        path: final_path,
-        source: source.to_string(),
-    };
-    boundary.registered(&project)?;
-    store.projects.push(project.clone());
-    if request.select.unwrap_or(false) {
-        store.active_project_id = Some(project.id.clone());
-    }
-    save_projects_store(&workspace, &store)?;
-    Ok(json!({
-        "project": project,
-        "created": created,
-        "reused": reused,
-        "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
-    }))
+    scope.check_project_action("create_project").await?;
+    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
+    let store = load_projects_store(&workspace)?;
+    let (resolution, collision) =
+        project_registry::resolve(&boundary, &store, &request, name, on_collision)?;
+    scope.check_project_action("create_project").await?;
+    project_registry::publish(
+        &workspace,
+        &boundary,
+        store,
+        resolution,
+        request.select.unwrap_or(false),
+        collision,
+    )
 }
 
 async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
@@ -2247,6 +2161,7 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     }
     let workspace = workspace_root(&scope.state, &scope.agent);
     let _guard = projects_lock().lock().await;
+    scope.check_project_action("select_project").await?;
     let mut store = load_projects_store(&workspace)?;
     let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
     let requested_path = request
@@ -2256,50 +2171,51 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         .filter(|s| !s.is_empty())
         .map(|raw| boundary.existing(raw))
         .transpose()?;
-    let matches_request = |p: &RegisteredProject| {
-        if let Some(id) = request
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return p.id == id;
-        }
-        if let Some(name) = request
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return p.name.eq_ignore_ascii_case(name);
-        }
-        requested_path
-            .as_deref()
-            .is_some_and(|path| paths_equal(&p.path, path))
+    let id = request
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if id.is_none() && name.is_none() && requested_path.is_none() {
+        return Err(invalid("Select one project by ID, name or path"));
+    }
+    let matches_request = |p: &&RegisteredProject| {
+        id.is_none_or(|id| p.id == id)
+            && name.is_none_or(|name| p.name.eq_ignore_ascii_case(name))
+            && requested_path
+                .as_deref()
+                .is_none_or(|path| paths_equal(&p.path, path))
     };
-    let project = if let Some(existing) = store.projects.iter().find(|p| matches_request(p)) {
-        existing.clone()
-    } else {
-        let discovered =
-            collect_session_meta_projects(&scope.state, &boundary, &store.projects).await;
-        let Some(found) = discovered.into_iter().find(|p| matches_request(p)) else {
-            return Err(invalid(
-                "Project not found; provide a valid id, name, or path",
-            ));
-        };
-        store.projects.push(found.clone());
-        found
-    };
+    let discovered = collect_session_meta_projects(scope, &boundary, &store.projects).await?;
+    let mut matches = store
+        .projects
+        .iter()
+        .chain(&discovered)
+        .filter(matches_request);
+    let project = matches
+        .next()
+        .cloned()
+        .ok_or_else(|| invalid("No project matches the supplied identity and path"))?;
+    if matches.next().is_some() {
+        return Err(invalid("Ambiguous project name. Select by ID or path."));
+    }
+    if !store.projects.iter().any(|p| p.id == project.id) {
+        store.projects.push(project.clone());
+    }
+    scope.check_project_action("select_project").await?;
     boundary.registered(&project)?;
     store.active_project_id = Some(project.id.clone());
-    save_projects_store(&workspace, &store)?;
-    let persisted = load_projects_store(&workspace)?;
-    let verified = persisted.active_project_id.as_deref() == Some(project.id.as_str())
-        && boundary.registered(&project).is_ok();
+    project_registry::save(&workspace, &store)?;
+    boundary.registered(&project)?;
     Ok(json!({
         "project": project,
-        "verified": verified,
-        "activeProjectId": persisted.active_project_id,
+        "verified": true,
+        "activeProjectId": store.active_project_id,
         "activeProjectPath": project.path,
         "sessionId": scope.session_id,
     }))
@@ -3975,15 +3891,7 @@ mod tests {
             .create_account("work", None, Default::default(), false)
             .unwrap();
         let isolated = root.for_account_id("work").await.unwrap();
-        let scope = Scope {
-            state: isolated,
-            agent: "buddy".into(),
-            run: "run_proj_1".into(),
-            lease_generation: 1,
-            session_id: Some("sess-proj".into()),
-            active: Arc::new(AtomicBool::new(true)),
-            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
-        };
+        let scope = project_scope::claimed(isolated, "sess-proj").await;
 
         // Create a local project under the authorized default root and select it.
         let created_resp = invoke(
@@ -4183,15 +4091,7 @@ mod tests {
         )
         .await;
         assert_eq!(by_name_resp["isError"], false);
-        let other_scope = Scope {
-            state: scope.state.clone(),
-            agent: scope.agent.clone(),
-            run: "run_proj_2".into(),
-            lease_generation: 1,
-            session_id: Some("sess-proj-other".into()),
-            active: Arc::new(AtomicBool::new(true)),
-            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
-        };
+        let other_scope = project_scope::claimed(scope.state.clone(), "sess-proj-other").await;
         let env_other_resp = invoke(
             &other_scope,
             "tools/call",
@@ -4334,15 +4234,7 @@ mod tests {
         let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
             .unwrap()
             .with_manifest_directory(manifests);
-        let scope = Scope {
-            state: state.clone(),
-            agent: "buddy".into(),
-            run: "run_thread_1".into(),
-            lease_generation: 1,
-            session_id: None,
-            active: Arc::new(AtomicBool::new(true)),
-            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
-        };
+        let scope = project_scope::claimed(state.clone(), "sess-thread").await;
 
         // 1. Creates an empty titled thread without dispatching messages.
         let created_resp = invoke(

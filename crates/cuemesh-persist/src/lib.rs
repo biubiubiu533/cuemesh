@@ -10,7 +10,7 @@ mod local_model;
 pub use local_model::local_agent_model;
 mod db;
 mod deployment;
-pub use deployment::deployment_key;
+pub use deployment::{deployment_key, stage_session_project};
 mod feed;
 mod subscription_migration;
 mod subscriptions;

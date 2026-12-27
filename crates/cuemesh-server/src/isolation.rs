@@ -8,6 +8,13 @@ use tokio::process::Command;
 #[derive(Clone)]
 pub(super) struct Isolation(PathBuf);
 
+/// A preview is read-only. Only an actual insertion may pin its selected project.
+pub(super) struct SessionWorkspace {
+    pub(super) cwd: Option<String>,
+    pub(super) selected: Option<String>,
+    pub(super) bound: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RuntimeHome {
     pub(super) workspace: PathBuf,
@@ -422,47 +429,91 @@ impl AppState {
         Ok(())
     }
 
-    pub(super) async fn session_cwd(
+    pub(super) fn check_conversation_paths(
+        &self,
+        agent: &str,
+        project: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<(), ServerError> {
+        self.check_session_paths(project, worktree)?;
+        if self.isolation.is_none() && self.account_id != accounts::DEFAULT_ACCOUNT_ID {
+            for path in [project, worktree]
+                .into_iter()
+                .flatten()
+                .filter(|path| !path.trim().is_empty())
+            {
+                super::automation_mcp::validated_directory(self, agent, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn session_workspace(
         &self,
         id: &str,
         agent_id: &str,
         default: Option<String>,
-    ) -> Result<Option<String>, ServerError> {
+    ) -> Result<SessionWorkspace, ServerError> {
         let home = self.runtime_home()?;
-        let meta = match super::load_session_threads_meta(self).await {
-            Ok((_, map)) => map,
-            Err(error) if home.is_some() => return Err(error),
-            Err(_) => return Ok(default),
+        let (_, map) = super::load_session_threads_meta(self).await?;
+        let invalid = || {
+            ServerError::Conflict(
+                "Session project is unavailable or changed. Rebind it explicitly.".into(),
+            )
         };
-        let dir = ["worktree_path", "project_dir"]
-            .into_iter()
-            .find_map(|field| {
-                meta[id][field]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(|path| (field, path))
-            });
-        let active = if dir.is_none() {
-            super::automation_mcp::active_project_dir_for_agent(self, agent_id).await?
-        } else {
-            None
-        };
-        let dir = dir.or_else(|| active.as_deref().map(|p| ("selected project", p)));
-        match home {
-            Some(home) => {
-                self.check_session_paths(
-                    meta[id]["project_dir"].as_str(),
-                    meta[id]["worktree_path"].as_str(),
-                )?;
-                let (field, raw) = dir.unwrap_or(("workspace", "."));
-                Ok(Some(home.resolve(field, raw)?))
-            }
-            None => Ok(dir
-                .map(|(_, p)| p)
-                .filter(|p| Path::new(p).is_dir())
-                .map(str::to_owned)
-                .or(default)),
+        if !map.is_object() || map.get(id).is_some_and(|meta| !meta.is_object()) {
+            return Err(invalid());
         }
+        let meta = &map[id];
+        if meta["deleted"] == true {
+            return Err(ServerError::NotFound(id.into()));
+        }
+        let mut cwd = None;
+        for field in ["worktree_path", "project_dir"] {
+            if meta[field].is_null() {
+                continue;
+            }
+            let path = meta[field]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            let checked = super::automation_mcp::validated_directory(self, agent_id, path)?;
+            if field == "project_dir"
+                && !meta["project_id"].is_null()
+                && meta["project_id"] != super::automation_mcp::local_project_id(&checked)
+            {
+                return Err(invalid());
+            }
+            cwd.get_or_insert(checked);
+        }
+        if !meta["project_id"].is_null() && meta["project_dir"].is_null() {
+            return Err(invalid());
+        }
+        if cwd.is_some() {
+            return Ok(SessionWorkspace {
+                cwd,
+                selected: None,
+                bound: true,
+            });
+        }
+        if let Some(path) =
+            super::automation_mcp::active_project_dir_for_agent(self, agent_id).await?
+        {
+            return Ok(SessionWorkspace {
+                selected: Some(super::automation_mcp::local_project_id(&path)),
+                cwd: Some(path),
+                bound: true,
+            });
+        }
+        let cwd = match home {
+            Some(home) => Some(home.resolve("workspace", ".")?),
+            None => default,
+        };
+        Ok(SessionWorkspace {
+            cwd,
+            selected: None,
+            bound: false,
+        })
     }
 }

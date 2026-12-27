@@ -3987,13 +3987,16 @@ mod tests {
         let home = tmp.path().join("home");
         let codex_dir = home.join(".codex").join("sessions").join("2026");
         fs::create_dir_all(&codex_dir).unwrap();
+        let project = tmp.path().join("source project");
+        fs::create_dir(&project).unwrap();
+        let header = json!({"type":"session_meta","payload":{"id":"thr-1","cwd":project,"git":{"branch":"main"}}});
         fs::write(
             codex_dir.join("rollout-thr-1.jsonl"),
-            concat!(
-                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thr-1\",\"cwd\":\"/repo\",\"git\":{\"branch\":\"main\"}}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Inspect UV layout\"}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Checked UV shells\"}}\n"
-            ),
+            [
+                header,
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Inspect UV layout"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"Checked UV shells"}}),
+            ].map(|row| format!("{row}\n")).concat(),
         )
         .unwrap();
 
@@ -4121,6 +4124,8 @@ mod tests {
             .unwrap()
             .to_owned();
         let run_id = fork_resp["run"]["id"].as_str().unwrap().to_owned();
+        let admitted = store1.get_task(&run_id).await.unwrap().unwrap();
+        assert_eq!(admitted.execution_dir.as_deref(), project.to_str());
         assert_eq!(
             fork_resp["cuemesh_session"]["forked_from"]["external_id"],
             "thr-1"
@@ -4444,18 +4449,20 @@ mod tests {
         let claude_dir = home.join(".claude/projects/repo");
         fs::create_dir_all(&codex_dir).unwrap();
         fs::create_dir_all(&claude_dir).unwrap();
+        let project = tmp.path().join("source project");
+        fs::create_dir(&project).unwrap();
         let codex_file = codex_dir.join("rollout-codex-1.jsonl");
-        let codex_raw = concat!(
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-1\",\"cwd\":\"/repo\"}}\n",
-            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Hello codex\"}}\n"
-        );
-        fs::write(&codex_file, codex_raw).unwrap();
+        let codex_raw = [
+            json!({"type":"session_meta","payload":{"id":"codex-1","cwd":project}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Hello codex"}}),
+        ].map(|row| format!("{row}\n")).concat();
+        fs::write(&codex_file, &codex_raw).unwrap();
         let claude_file = claude_dir.join("claude-uuid-42.jsonl");
-        let claude_raw = concat!(
-            "{\"type\":\"user\",\"sessionId\":\"claude-uuid-42\",\"cwd\":\"/repo\",\"message\":{\"content\":\"Hello claude\"}}\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"claude-uuid-42\",\"message\":{\"content\":\"Hi there\",\"model\":\"claude-sonnet\"}}\n"
-        );
-        fs::write(&claude_file, claude_raw).unwrap();
+        let claude_raw = [
+            json!({"type":"user","sessionId":"claude-uuid-42","cwd":project,"message":{"content":"Hello claude"}}),
+            json!({"type":"assistant","sessionId":"claude-uuid-42","message":{"content":"Hi there","model":"claude-sonnet"}}),
+        ].map(|row| format!("{row}\n")).concat();
+        fs::write(&claude_file, &claude_raw).unwrap();
 
         let reg = ExternalProviderRegistry::default_registry();
         let codex_sum = sample_summary("codex", "Codex", true);
@@ -4567,6 +4574,12 @@ mod tests {
         .expect("native claude resume");
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(resp1["agent_id"], "claude-dev");
+        let admitted = store
+            .get_task(resp1["run"]["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.execution_dir.as_deref(), project.to_str());
         assert_eq!(resp1["plan"]["mode"], "resume");
         assert_eq!(resp1["plan"]["bidirectional"], true);
         assert_eq!(

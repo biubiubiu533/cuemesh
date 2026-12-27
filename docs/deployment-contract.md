@@ -47,9 +47,12 @@ The project registry stays in the agent's private application data. With
 isolation enabled, `create_project` creates folders under `work/projects`
 by default and resolves relative roots and attachments under `work`.
 Selection, retries and name collisions revalidate the registered path.
-An empty thread pins the selected project when created. Explicit thread
-bindings take precedence over later selections. Remove or reattach a stale
-selection before using it. A coding run always needs an explicit registered
+New conversations and empty automation threads pin the selection at creation.
+An existing unbound session pins its first selected project when a turn is
+admitted. The task, deployment ledger and session pin commit together.
+Explicit thread bindings take precedence over later selections. A missing
+worktree blocks dispatch even if the project directory still exists. Rebind
+the session explicitly after checking the target. A coding run always needs an explicit registered
 project, write permission and a private worktree. It receives no automation
 endpoint. Isolated automation cannot dispatch actions on the host desktop.
 
@@ -216,6 +219,7 @@ service to verify the persisted contract and access policy.
 vx cargo test --locked -p cuemesh-server --lib -- deployment::tests execution_nodes:: automation_mcp:: plugin_capability:: notification::
 vx cargo build --locked -p cuemesh-cli --bin cuemesh
 vx python -I -B tests/e2e/deployment-contract.py --binary target/debug/cuemesh
+vx python -I -B tests/e2e/project-context.py --binary target/debug/cuemesh
 vx python -I -B tests/e2e/node-deployment.py --binary target/debug/cuemesh
 vx python -I -B tests/e2e/plugin-capability.py --binary target/debug/cuemesh
 vx python -I -B tests/e2e/memory-providers.py --binary target/debug/cuemesh MemoryContracts.test_sqlite_local MemoryContracts.test_sqlite_remote
