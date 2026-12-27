@@ -25,8 +25,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
     }
     connection.execute(
         &format!(
-            "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22)"
+            "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23)"
         ),
         params![
             task.id,
@@ -50,7 +50,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             task.completed_at,
             task.options_json,
             task.context,
-            task.waiting_reason
+            task.waiting_reason,
+            notification::outcome(connection, task, None)?
         ],
     )?;
     Ok(())
@@ -556,7 +557,7 @@ pub(super) fn finish(
             )?;
         }
     }
-    settle(&transaction, &task, output.map(|m| m.id.as_str()))?;
+    settle(&transaction, &task, output)?;
     transaction.commit()?;
     Ok(true)
 }
@@ -843,9 +844,9 @@ fn mark_uncertain(task: &mut TaskRecord) {
 fn settle(
     connection: &Connection,
     task: &TaskRecord,
-    message_id: Option<&str>,
+    output: Option<&MessageRecord>,
 ) -> Result<(), PersistError> {
-    update_finished(connection, task, message_id)?;
+    update_finished(connection, task, output)?;
     if task.completed_at.is_some() {
         // An in-flight provider write may have landed. Never replay it, but
         // allow later untouched inputs to resume after reconciliation.
@@ -937,7 +938,7 @@ pub(super) fn merged_context_json(
 fn update_finished(
     connection: &Connection,
     task: &TaskRecord,
-    message_id: Option<&str>,
+    output: Option<&MessageRecord>,
 ) -> Result<(), PersistError> {
     let waiting_reason = if task.completed_at.is_some() {
         None
@@ -948,7 +949,7 @@ fn update_finished(
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,
-         waiting_reason = ?8, context_json = ?9 WHERE id = ?6",
+         waiting_reason = ?8, context_json = ?9, notify_outcome = ?10 WHERE id = ?6",
         params![
             task.status,
             task.run_after,
@@ -958,16 +959,22 @@ fn update_finished(
             task.id,
             task.attempts,
             waiting_reason,
-            context_json
+            context_json,
+            notification::outcome(connection, task, output)?
         ],
     )?;
     if task.status == "retry_wait" {
         handoff::transition(connection, task, "waiting", None, &task.updated_at)?;
     }
+    if task.session_id.is_some() && (task.completed_at.is_some() || task.status == "retry_wait") {
+        notification::close_requests(connection, task)?;
+    }
     if task.completed_at.is_some() {
         let event_id = task_event_id(task, terminal_event(&task.status));
         let result = if task.status == "completed" {
-            message_id.unwrap_or(&event_id)
+            output
+                .map(|message| message.id.as_str())
+                .unwrap_or(&event_id)
         } else {
             &event_id
         };
@@ -980,7 +987,7 @@ fn update_finished(
         )?;
         work::finish_run(connection, task)?;
         if task.source == coding_thread::SOURCE {
-            coding_thread::report(connection, task, message_id)?;
+            coding_thread::report(connection, task, output.map(|message| message.id.as_str()))?;
         }
         crate::feed::project_terminal(connection, task)?;
         crate::sync::capture_run(connection, &task.id)?;

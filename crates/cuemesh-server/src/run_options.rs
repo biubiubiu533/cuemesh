@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RunOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) notification: Option<cuemesh_core::notification::NotificationPolicy>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     pub(super) tier: Option<String>,
@@ -166,6 +168,21 @@ pub(super) async fn get(
 }
 
 impl RunOptions {
+    pub(super) fn with_notification(
+        mut self,
+        notification: Option<cuemesh_core::notification::NotificationPolicy>,
+    ) -> Result<Self, ServerError> {
+        if let Some(policy) = notification {
+            if self.notification.is_some() {
+                return Err(ServerError::InvalidRequest(
+                    "declare notification either at the top level or in options".into(),
+                ));
+            }
+            self.notification = Some(policy);
+        }
+        Ok(self)
+    }
+
     pub(super) fn encode_for_model_api(
         &self,
         resolved: &cuemesh_manifest::ResolvedModelApi,
@@ -177,6 +194,7 @@ impl RunOptions {
             && self.permission_mode.is_none()
             && self.skill_ids.is_none()
             && self.ignore_rate_limit_hold.is_none()
+            && self.notification.is_none()
         {
             return Ok(None);
         }
@@ -253,6 +271,7 @@ impl RunOptions {
             && self.permission_mode.is_none()
             && self.skill_ids.is_none()
             && self.ignore_rate_limit_hold.is_none()
+            && self.notification.is_none()
         {
             return Ok(None);
         }

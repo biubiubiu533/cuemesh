@@ -1,6 +1,7 @@
 pub mod harness;
 pub mod library;
 pub mod mesh;
+pub mod notification;
 pub mod platform;
 pub mod runtime_registry;
 pub mod usage;

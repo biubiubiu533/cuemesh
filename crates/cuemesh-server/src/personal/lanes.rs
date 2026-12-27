@@ -122,6 +122,7 @@ pub(crate) async fn get_timeline(
 #[derive(Deserialize)]
 pub(crate) struct PersonalRunRequest {
     content: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default = "default_personal_source")]
     source: String,
     lane: Option<String>,
@@ -216,6 +217,7 @@ pub(crate) async fn start_personal_run(
     headers: HeaderMap,
     Json(req): Json<PersonalRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    let options = req.options.with_notification(req.notification)?;
     let session = ensure_personal_session(&state, &agent_id).await?;
     if let Some(parent) = req.parent_run_id.as_deref() {
         personal_target(&state, &session, parent).await?;
@@ -370,7 +372,7 @@ pub(crate) async fn start_personal_run(
             context: enriched_context,
             source: effective_source,
             key: conversations::request_key(&headers)?,
-            options: req.options,
+            options,
             thread_id: Some(resolved_lane_id.clone()),
             max_attempts: 1,
             run_after: None,

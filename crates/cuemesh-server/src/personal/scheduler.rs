@@ -236,6 +236,7 @@ pub async fn tick_scheduler_for(state: &AppState) {
                                 source: "schedule",
                                 key: None,
                                 options: crate::run_options::RunOptions {
+                                    notification: sched.notification.clone(),
                                     ignore_rate_limit_hold: sched.ignore_rate_limit_hold,
                                     ..Default::default()
                                 },
@@ -490,7 +491,10 @@ pub(crate) async fn dispatch_autonomy_task_inner(
             })),
             source: "autonomy",
             key: None,
-            options: Default::default(),
+            options: crate::run_options::RunOptions {
+                notification: item.notification,
+                ..Default::default()
+            },
             thread_id: Some(format!("{}:lane:bg_autonomy", session.id)),
             max_attempts: 1,
             run_after: None,
@@ -613,7 +617,10 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
         })),
         source: "proactive",
         key,
-        options,
+        options: crate::run_options::RunOptions {
+            notification: proactive_cfg.notification.clone(),
+            ..options
+        },
         thread_id: Some(format!("{}:lane:bg_proactive", session.id)),
         max_attempts: 1,
         run_after: None,
@@ -718,7 +725,10 @@ pub(crate) async fn dispatch_script_watch_event(
             })),
             source: "script_watcher",
             key: Some(&key),
-            options: Default::default(),
+            options: crate::run_options::RunOptions {
+                notification: watcher.notification.clone(),
+                ..Default::default()
+            },
             thread_id: Some(format!("{}:lane:watcher", session.id)),
             max_attempts: 1,
             run_after: None,

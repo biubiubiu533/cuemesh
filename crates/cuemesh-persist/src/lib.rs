@@ -27,6 +27,7 @@ mod inbox;
 pub mod issues;
 mod lineage;
 pub mod memory_fts;
+mod notification;
 mod postgres_store;
 pub mod provenance;
 mod reconciliation;
@@ -1431,6 +1432,7 @@ impl Store for RelationalStore {
             return Ok(false);
         }
         turns::write_event(&transaction, event)?;
+        notification::runtime_request(&transaction, task, event)?;
         match event.event_type.as_str() {
             "prompt.approval.requested" => handoff::transition(
                 &transaction,
@@ -1502,7 +1504,7 @@ impl Store for RelationalStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute(
-            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason"),
+            &format!("INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason, notify_outcome=excluded.notify_outcome"),
             params![
                 task.id,
                 task.session_id,
@@ -1526,6 +1528,7 @@ impl Store for RelationalStore {
                 task.options_json,
                 task.context,
                 task.waiting_reason,
+                notification::outcome(&connection, task, None)?,
             ],
         )?;
         Ok(())
