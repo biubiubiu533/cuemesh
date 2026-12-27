@@ -41,6 +41,7 @@ Two middlewares produce that extension:
   - Any request presenting an invalid or revoked `cm_acct_` credential is **always rejected with `401`** and never falls through to anonymous local mode.
   - Non-owner accounts (`roles = ["account-user"]`) are denied (`403 Forbidden`) access to `/api/v1/accounts` administration endpoints; they may only inspect their own identity at `GET /api/v1/accounts/me`.
 - **Anti-spoofing in Relay**: a non-default account is bound to its authenticated `Principal.tenant_id`. In the relay hub handshake, a client-supplied `x-cuemesh-tenant-id` only selects a tenant the presented credential already authorizes — the relay operator token may register any tenant, a `cmfed1` federation peer is pinned to its own local `relay.json` tenant, and a mismatching header is rejected with `403`.
+- **[External identity](../external-identity.md)**: an optional operator file binds verified OIDC and gateway subjects to existing isolated accounts. The internal subject `account:<id>` selects the account even when its mapped tenant ID differs. Configuring the file disables anonymous owner access. Token rotation also invalidates earlier external assertions.
 
 ### 4. Physical Storage & Runtime Partitioning
 

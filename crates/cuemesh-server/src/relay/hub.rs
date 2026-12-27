@@ -269,7 +269,7 @@ impl ActiveTunnel {
 ///    (`x-cuemesh-node-id`, `x-cuemesh-agent-uid`, `x-cuemesh-timestamp`,
 ///    `x-cuemesh-signature`) — a sovereign peer, whose tenant is pinned to the
 ///    tenant recorded in its own federation config.
-/// 3. An unauthenticated dev relay when `state.token` is unset.
+/// 3. An unauthenticated dev relay when neither owner nor external auth is set.
 ///
 /// The tenant is **never** taken from a client header on its own: a header can
 /// only select a tenant the presented credential already authorizes.
@@ -357,7 +357,7 @@ fn verify_tunnel_handshake(
         }
     }
 
-    if state.token.is_none() {
+    if state.token.is_none() && state.identity.is_none() {
         return Ok((
             node_id,
             requested_tenant

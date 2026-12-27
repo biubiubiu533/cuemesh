@@ -73,11 +73,9 @@ pub(crate) fn is_manifest_handoff_path(path: &str) -> bool {
     tail == "launch" || tail == "callback"
 }
 
-/// Every personal route reads or writes instance-wide state (the shared vault,
-/// connector registry, credential caches and installations), so account tokens
-/// must never reach them. The only exceptions are the GitHub App manifest
-/// launch/callback browser handoff, which is authorized by the signed state
-/// nonce checked in `authenticate` rather than by an account credential.
+/// The vault, connectors, credential caches and installations are owner-only.
+/// Mapped users can use the explicitly scoped memory handlers. The separate
+/// GitHub App browser handoff requires the signed state nonce.
 async fn require_personal_owner(
     State(state): State<AppState>,
     request: Request<Body>,
@@ -87,7 +85,7 @@ async fn require_personal_owner(
     let browser_handoff = request.method() == Method::GET
         && is_manifest_handoff_path(path)
         && github::has_valid_manifest_state(request.uri().query());
-    if browser_handoff {
+    if browser_handoff || crate::identity::mapped_memory_request(&request) {
         return next.run(request).await;
     }
     crate::collaboration::require_instance_owner(State(state), request, next).await

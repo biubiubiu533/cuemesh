@@ -4,7 +4,12 @@ The service selects a backend for explicit facts. Unbound agents retain the exis
 
 ## Call from a trusted client
 
-Use an account token or the configured owner token. Anonymous loopback, browser cookies and unscoped delegated tools cannot call the new record API. HTTP and MCP apply the same context principal gate. Mutation additionally requires account write. Never put the owner token in a browser extension.
+For HTTP records use the configured owner token or a mapped
+[external identity](external-identity.md) bearer. Isolated static account
+tokens can access retained facts through context recall and the MCP tool.
+Anonymous loopback, browser cookies and unscoped delegated tools cannot
+call the record API. Mutation additionally requires account write. Never
+put the owner token in a browser extension.
 
 ```python
 import json, os, urllib.request

@@ -195,6 +195,9 @@ struct AccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     token_hash: String,
+    /// Signed assertions issued at or before the last rotation cannot be reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_revoked_through: Option<i64>,
     created_at: String,
     updated_at: String,
     #[serde(default)]
@@ -329,6 +332,17 @@ impl AccountRegistry {
         None
     }
 
+    pub(crate) fn accepts_external(&self, id: &str, issued_at: Option<i64>) -> bool {
+        self.records.read().is_ok_and(|records| {
+            records.get(id).is_some_and(|record| {
+                !record.revoked
+                    && record
+                        .external_revoked_through
+                        .is_none_or(|cutoff| issued_at.is_some_and(|at| at > cutoff))
+            })
+        })
+    }
+
     pub fn list_accounts(&self) -> Vec<AccountPublicView> {
         let Ok(guard) = self.records.read() else {
             return Vec::new();
@@ -414,6 +428,7 @@ impl AccountRegistry {
             generation: Uuid::new_v4(),
             label,
             token_hash: sha256_hex(&plaintext),
+            external_revoked_through: None,
             created_at: ts.clone(),
             updated_at: ts,
             revoked: false,
@@ -458,6 +473,9 @@ impl AccountRegistry {
             )));
         }
         rec.token_hash = sha256_hex(&plaintext);
+        let cutoff = Utc::now().timestamp();
+        rec.external_revoked_through =
+            Some(rec.external_revoked_through.unwrap_or(cutoff).max(cutoff));
         rec.updated_at = now();
         save_records_to_dir(&base_dir, &guard)?;
         Ok(plaintext)
@@ -875,11 +893,14 @@ fn restrict_file_permissions(path: &FsPath) {
 /// Anything else is rejected with `401 Unauthorized`.
 pub(crate) async fn artifact_scope(
     State(state): State<AppState>,
-    headers: HeaderMap,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    if let Some(presented) = extract_presented_account_token(&headers, &request) {
+    if !identity::isolate_viewer_credentials(&state, request.headers_mut()) {
+        return unauthorized_response();
+    }
+    let headers = request.headers();
+    if let Some(presented) = extract_presented_account_token(headers, &request) {
         let Some(principal) = state.accounts.authenticate_token(&presented) else {
             return unauthorized_response();
         };
@@ -893,9 +914,9 @@ pub(crate) async fn artifact_scope(
         };
     }
 
-    if has_api_token(&state, &headers)
-        || web_chat::browser_authorized(&state, &headers)
-        || web_chat::browser_cookie_valid(&state, &headers)
+    if has_api_token(&state, headers)
+        || web_chat::browser_authorized(&state, headers)
+        || web_chat::browser_cookie_valid(&state, headers)
     {
         let mut principal = Principal::local_owner();
         principal.auth_method = AuthMethod::StaticToken;
@@ -906,7 +927,7 @@ pub(crate) async fn artifact_scope(
         return next.run(request).await;
     }
 
-    if let Some(account_id) = artifacts::capability_token_account(&headers, &request) {
+    if let Some(account_id) = artifacts::capability_token_account(headers, &request) {
         // The token segment only selects a scope; the handler still verifies the
         // HMAC with that account's derived key, so a forged segment cannot read
         // anything. `"default"` maps to the legacy root scope.
@@ -1030,14 +1051,26 @@ pub(crate) struct DeleteAccountQuery {
     confirm: Option<String>,
 }
 
-pub(crate) async fn get_me(axum::Extension(principal): axum::Extension<Principal>) -> Json<Value> {
-    Json(json!({
-        "account_id": principal.tenant_id,
+pub(crate) async fn get_me(
+    ScopedState(state): ScopedState,
+    axum::Extension(principal): axum::Extension<Principal>,
+) -> Json<Value> {
+    let mut view = json!({
+        "account_id": state.account_id,
         "subject_id": principal.subject_id,
         "roles": principal.roles,
         "scopes": principal.scopes,
         "auth_method": principal.auth_method,
-    }))
+    });
+    // Preserve the legacy response for local and static-token clients.
+    if matches!(
+        principal.auth_method,
+        AuthMethod::OidcJwt | AuthMethod::ExternalGateway
+    ) {
+        view["tenant_id"] = json!(principal.tenant_id);
+        view["workspace_id"] = json!(principal.workspace_id);
+    }
+    Json(view)
 }
 
 pub(crate) async fn list_accounts(
@@ -1752,6 +1785,7 @@ agents:
                 generation: Uuid::new_v4(),
                 label: None,
                 token_hash: "x".into(),
+                external_revoked_through: None,
                 created_at: now(),
                 updated_at: now(),
                 revoked: false,
