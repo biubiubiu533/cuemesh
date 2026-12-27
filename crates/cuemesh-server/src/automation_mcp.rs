@@ -814,6 +814,37 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     .await)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListPluginsArgs {
+    agent_id: Option<String>,
+    project: Option<String>,
+    host: Option<String>,
+    include_disabled: Option<bool>,
+}
+
+async fn list_plugins_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ListPluginsArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid list_plugins arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let agent_id = request
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&scope.agent);
+    crate::plugins::query_plugin_availability(
+        &scope.state,
+        agent_id,
+        request.project.as_deref(),
+        request.host.as_deref(),
+        request.include_disabled.unwrap_or(true),
+    )
+    .await
+}
+
 async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: ControlDesktopUiArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid control_desktop_ui arguments: {error}")))?;
@@ -1002,6 +1033,21 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "name": "get_workspace_environment",
             "description": "Inspect the live DCC Buddy Desktop environment: current workspace mode (muse/grok-bots/codex-dots), active sidebar view, open right-pane tabs, online DCC instances, project directory/branch, schedule count, hotspot count, and available UI control actions.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "list_plugins",
+            "description": "Read-only query of effective DCC Buddy plugin availability and diagnostics by agent, project, and host. Returns version, enabled state, readiness, and sanitized failure reasons/remediation without installing or activating plugins.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agentId": {"type": "string", "description": "Optional target agent ID (defaults to current session agent)"},
+                    "project": {"type": "string", "description": "Optional project filter or context label"},
+                    "host": {"type": "string", "description": "Optional target DCC host name to check live online readiness"},
+                    "includeDisabled": {"type": "boolean", "description": "Include disabled plugins in the inventory (default true)"}
+                },
+                "additionalProperties": false
+            },
             "annotations": {"readOnlyHint": true}
         },
         {
@@ -1216,6 +1262,7 @@ async fn rpc(
                     context_tool(&scope, name, args).await
                 }
                 "get_workspace_environment" => get_workspace_environment_tool(&scope, args).await,
+                "list_plugins" => list_plugins_tool(&scope, args).await,
                 "list_hotspots" => list_hotspots_tool(&scope, args).await,
                 "list_external_providers" => list_external_providers_tool(&scope, args).await,
                 "list_external_sessions" => list_external_sessions_tool(&scope, args).await,

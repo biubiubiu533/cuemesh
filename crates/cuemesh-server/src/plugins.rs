@@ -845,4 +845,260 @@ agents:
             "the two mcp_servers keys must differ"
         );
     }
+
+    #[test]
+    fn classify_plugin_diagnostic_covers_disabled_failed_and_ready() {
+        use crate::plugin_capability::EffectiveCapability;
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Disabled, true, true, false);
+        assert_eq!(readiness, "disabled");
+        assert!(reason.unwrap().starts_with("disabled:"));
+        assert!(remediation.is_some());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Declared, true, false, false);
+        assert_eq!(readiness, "failed");
+        assert!(reason.unwrap().starts_with("missing_dependency:"));
+        assert!(remediation.is_some());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Callable, true, true, false);
+        assert_eq!(readiness, "ready");
+        assert!(reason.is_none());
+        assert!(remediation.is_none());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Authorized, true, true, true);
+        assert_eq!(readiness, "offline_host");
+        assert!(reason.unwrap().starts_with("offline_host:"));
+        assert!(remediation.is_some());
+
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(EffectiveCapability::Unsupported, false, true, false);
+        assert_eq!(readiness, "unavailable");
+        assert!(reason.unwrap().starts_with("denied_access:"));
+        assert!(remediation.is_some());
+    }
+}
+
+/// Sanitized readiness and diagnostic classification for a single plugin entry.
+pub(super) fn classify_plugin_diagnostic(
+    capability: crate::plugin_capability::EffectiveCapability,
+    transport_supported: bool,
+    connectable: bool,
+    host_offline: bool,
+) -> (&'static str, Option<&'static str>, Option<&'static str>) {
+    use crate::plugin_capability::EffectiveCapability;
+    match capability {
+        EffectiveCapability::Unsupported => {
+            if !transport_supported {
+                (
+                    "unavailable",
+                    Some("denied_access: agent does not support MCP or plugin transport is unsupported"),
+                    Some("Use an agent with MCP support and a streamable-http plugin binding."),
+                )
+            } else {
+                (
+                    "unavailable",
+                    Some("unavailable: plugin is not supported in this runtime"),
+                    Some("Check the plugin manifest transport and agent capabilities."),
+                )
+            }
+        }
+        EffectiveCapability::Disabled => (
+            "disabled",
+            Some("disabled: plugin is installed or declared but disabled for this agent"),
+            Some("Enable the plugin for this agent in the Plugins view before using it."),
+        ),
+        EffectiveCapability::Declared => {
+            if !connectable {
+                (
+                    "failed",
+                    Some("missing_dependency: plugin endpoint or required credential is missing or invalid"),
+                    Some("Configure a valid HTTPS endpoint and required credentials in plugin settings."),
+                )
+            } else {
+                (
+                    "failed",
+                    Some("failed: plugin is declared but not connectable from this host"),
+                    Some("Verify the plugin endpoint configuration and network reachability."),
+                )
+            }
+        }
+        EffectiveCapability::Authorized if host_offline => (
+            "offline_host",
+            Some("offline_host: requested host is currently offline"),
+            Some("Start or reconnect the target host application and retry inspection."),
+        ),
+        EffectiveCapability::Authorized => ("authorized", None, None),
+        EffectiveCapability::Callable if host_offline => (
+            "offline_host",
+            Some("offline_host: requested host is currently offline"),
+            Some("Start or reconnect the target host application and retry inspection."),
+        ),
+        EffectiveCapability::Callable => ("ready", None, None),
+    }
+}
+
+/// Read-only projection of effective plugin availability and diagnostics for an
+/// agent, optional project, and optional host. Never installs or activates plugins.
+pub(super) async fn query_plugin_availability(
+    state: &AppState,
+    agent_id: &str,
+    project: Option<&str>,
+    host: Option<&str>,
+    include_disabled: bool,
+) -> Result<Value, ServerError> {
+    let installed = installed_map(state).await?;
+    let directory = state.directory.read().await.clone();
+    let overrides = state.store.plugin_overrides(agent_id).await.unwrap_or_default();
+    let agent = directory.agent(agent_id).ok();
+    let snap = state.surface_bridge.snapshot().await;
+
+    let host_filter = host.map(str::trim).filter(|s| !s.is_empty());
+    let host_offline = host_filter.is_some_and(|target| {
+        match &snap {
+            Some(s) => !s.online_dccs.iter().any(|d| d.eq_ignore_ascii_case(target)),
+            None => true,
+        }
+    });
+
+    let mut entries = Vec::new();
+    let mut ready_count = 0usize;
+    let mut authorized_count = 0usize;
+    let mut disabled_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut unavailable_count = 0usize;
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for entry in &directory.set().team.catalogs.mcp_servers {
+        seen_ids.insert(entry.id.clone());
+        let is_installed = installed.contains_key(&entry.id);
+        let version = installed
+            .get(&entry.id)
+            .map(|p| p.version.clone())
+            .or_else(|| entry.extra.get("version").and_then(Value::as_str).map(String::from));
+
+        let binding_enabled = agent.and_then(|a| {
+            a.mcp_servers
+                .items
+                .iter()
+                .find(|b| b.reference == entry.id)
+                .map(|b| b.enabled)
+        }).unwrap_or(None);
+
+        let transport_supported =
+            crate::plugin_capability::transport_supported(&directory, agent_id, entry);
+        let enabled = crate::plugin_capability::effective_enabled(&overrides, binding_enabled, &entry.id);
+        let connectable = crate::plugin_capability::connectable(entry);
+        let observed_callable =
+            crate::plugin_capability::observed_callable(&state.mcp_apps, agent_id, &entry.id).await;
+
+        let cap = crate::plugin_capability::effective_capability(
+            crate::plugin_capability::CapabilityGates {
+                transport_supported,
+                enabled,
+                connectable,
+                observed_callable,
+            },
+        );
+        let (readiness, reason, remediation) =
+            classify_plugin_diagnostic(cap, transport_supported, connectable, host_offline);
+
+        if !include_disabled && !enabled {
+            continue;
+        }
+        match readiness {
+            "ready" => ready_count += 1,
+            "authorized" => authorized_count += 1,
+            "disabled" => disabled_count += 1,
+            "failed" | "offline_host" => failed_count += 1,
+            _ => unavailable_count += 1,
+        }
+
+        entries.push(json!({
+            "id": entry.id,
+            "name": entry.name.as_deref().unwrap_or(&entry.id),
+            "version": version,
+            "source": entry.source.as_deref().unwrap_or(if is_installed { "installed" } else { "catalog" }),
+            "transport": entry.transport,
+            "agentId": agent_id,
+            "project": project,
+            "host": host_filter,
+            "installed": is_installed,
+            "enabled": enabled,
+            "capability": cap,
+            "readiness": readiness,
+            "reason": reason,
+            "remediation": remediation,
+        }));
+    }
+
+    for (id, plugin) in &installed {
+        if seen_ids.contains(id) {
+            continue;
+        }
+        let enabled = overrides.get(id).copied().unwrap_or(true);
+        if !include_disabled && !enabled {
+            continue;
+        }
+        let (readiness, reason, remediation) = if !enabled {
+            (
+                "disabled",
+                Some("disabled: plugin is installed but disabled for this agent"),
+                Some("Enable the plugin for this agent in the Plugins view before using it."),
+            )
+        } else if host_offline {
+            (
+                "offline_host",
+                Some("offline_host: requested host is currently offline"),
+                Some("Start or reconnect the target host application and retry inspection."),
+            )
+        } else {
+            (
+                "authorized",
+                Some("not_activated: plugin is installed but not yet loaded into the active catalog"),
+                Some("Reload the plugin registry or open the Plugins view to inspect activation status."),
+            )
+        };
+        match readiness {
+            "disabled" => disabled_count += 1,
+            "failed" | "offline_host" => failed_count += 1,
+            _ => authorized_count += 1,
+        }
+        entries.push(json!({
+            "id": id,
+            "name": id,
+            "version": plugin.version,
+            "source": "installed",
+            "transport": REMOTE_TRANSPORT,
+            "agentId": agent_id,
+            "project": project,
+            "host": host_filter,
+            "installed": true,
+            "enabled": enabled,
+            "capability": if !enabled { "disabled" } else { "authorized" },
+            "readiness": readiness,
+            "reason": reason,
+            "remediation": remediation,
+        }));
+    }
+
+    Ok(json!({
+        "agentId": agent_id,
+        "project": project,
+        "host": host_filter,
+        "hostOffline": host_offline,
+        "readOnly": true,
+        "summary": {
+            "total": entries.len(),
+            "ready": ready_count,
+            "authorized": authorized_count,
+            "disabled": disabled_count,
+            "failed": failed_count,
+            "unavailable": unavailable_count,
+        },
+        "plugins": entries,
+    }))
 }
