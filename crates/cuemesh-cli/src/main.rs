@@ -93,6 +93,12 @@ enum Command {
     },
     /// Run the HTTP service in the foreground.
     Serve(service::ServiceArgs),
+    /// Handle one execution request over stdio, with no listener.
+    NodeWorker {
+        /// Private Windows Sandbox mailbox identifier.
+        #[arg(long, hide = true)]
+        sandbox_request: Option<String>,
+    },
     /// Manage a background supervisor for this CUEMESH_HOME.
     Daemon {
         #[command(subcommand)]
@@ -197,6 +203,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Failure> {
         Command::Mcp(args) => mcp_stdio::run(args, cli.url).await?,
         Command::Check { dir } => check(&dir)?,
         Command::Serve(args) => return service::serve(args).await,
+        Command::NodeWorker { sandbox_request } => {
+            cuemesh_server::execution_nodes::serve_one(
+                Home::current().root(),
+                sandbox_request.as_deref(),
+            )
+            .await?;
+        }
         Command::Daemon { command } => daemon::run(command).await?,
         Command::Supervise(args) => supervisor::supervise(args).await?,
     }

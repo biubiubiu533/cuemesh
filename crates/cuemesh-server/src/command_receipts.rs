@@ -1150,7 +1150,19 @@ pub(crate) async fn run_commands(
         .and_then(|dir| dir.agent(&task.agent_id).ok());
     let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
     let acp_caps = acp_agent_capabilities_for(&state, &task.agent_id, session_id);
-    let capability = receipt_capability(agent, entrypoint, acp_caps.as_ref());
+    let capability = if task.kind == crate::execution_nodes::TASK_KIND {
+        ReceiptCapability {
+            status: ReceiptCapabilityStatus::Supported,
+            runtime: crate::execution_nodes::PROTOCOL.to_owned(),
+            source: "execution-node".into(),
+            supports_exit_code: true,
+            supports_output_artifact: false,
+            supports_elapsed_ms: true,
+            reason: None,
+        }
+    } else {
+        receipt_capability(agent, entrypoint, acp_caps.as_ref())
+    };
     let cursor = events.last().map(|ev| ev.seq).unwrap_or(-1);
     Ok(Json(json!({
         "run_id": task.id,

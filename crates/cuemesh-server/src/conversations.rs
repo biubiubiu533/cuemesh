@@ -136,6 +136,9 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "needs_reconciliation": task.needs_reconciliation(),
         "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
     });
+    if task.kind == crate::execution_nodes::TASK_KIND {
+        run["kind"] = json!(task.kind);
+    }
     if let Some(context) = &task.context {
         run["context"] = context.clone();
         if let Some(workspace) = context.get("workspace") {

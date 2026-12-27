@@ -241,6 +241,9 @@ pub async fn execute_local_mesh_request(
     resolved_node_id: String,
     resolved_alias: Option<String>,
 ) -> MeshDispatchResult {
+    if let Some(rejected) = crate::execution_nodes::reject_indirect(req) {
+        return rejected;
+    }
     if let Some((status, reason)) = local_node_contract_error(req) {
         return with_local_receipt(rejected(&resolved_node_id, true, status, reason), "local");
     }
@@ -276,6 +279,7 @@ pub async fn execute_local_mesh_request(
         .unwrap_or_else(|| "default".to_string());
 
     let result = match req.mode {
+        MeshDispatchMode::Execution => unreachable!("indirect execution rejected at admission"),
         MeshDispatchMode::Agent => {
             let session_id = crate::personal::personal_session_id(&agent_id);
             if state
@@ -508,6 +512,10 @@ async fn dispatch_from_roster(
     nodes: &[MeshNodeDescriptor],
     req: MeshDispatchRequest,
 ) -> MeshDispatchResult {
+    // Agent MCP, relay and batch requests carry no direct owner authorization.
+    if let Some(rejected) = crate::execution_nodes::reject_indirect(&req) {
+        return rejected;
+    }
     let target = match resolve(nodes, &req.target_node) {
         Ok(node) => node,
         Err(status) => {
@@ -749,7 +757,8 @@ pub async fn http_list_mesh_nodes(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, crate::ServerError> {
     let tenant_id = extract_tenant_id(&headers, &state)?;
-    let nodes = list_mesh_nodes(&state, &tenant_id).await;
+    let mut nodes = list_mesh_nodes(&state, &tenant_id).await;
+    crate::execution_nodes::extend_roster(&state, &headers, &tenant_id, &mut nodes)?;
     Ok(Json(json!({
         "ok": true,
         "tenant_id": tenant_id,
@@ -765,6 +774,10 @@ pub async fn http_dispatch_mesh_task(
     Json(req): Json<MeshDispatchRequest>,
 ) -> Result<impl IntoResponse, crate::ServerError> {
     let tenant_id = extract_tenant_id(&headers, &state)?;
+    if req.mode == MeshDispatchMode::Execution {
+        let res = crate::execution_nodes::dispatch(&state, &headers, &tenant_id, &req).await;
+        return Ok((crate::execution_nodes::http_status(&res), Json(res)));
+    }
     let res = dispatch_mesh_task(&state, &tenant_id, req).await;
     let code = if res.ok {
         StatusCode::OK
