@@ -10,6 +10,9 @@ const START: &str = "2010-01-01T00:00:00Z";
 const EXPIRE: &str = "2010-01-01T00:01:00Z";
 const END: &str = "2010-01-01T00:02:00Z";
 
+#[path = "handoff/guardrails.rs"]
+mod guardrails;
+
 fn task(id: &str, session: &str, source: &str) -> TaskRecord {
     serde_json::from_value(json!({
         "id":id,"session_id":session,"source":source,"kind":"prompt","agent_id":"fixture",
@@ -115,6 +118,7 @@ async fn contract(db: &dyn Store) {
         .admit_handoff_wake(&wake, &pending, "batch", "digest")
         .await
         .unwrap());
+    guardrails::approval_before_send(db, &wake).await;
     db.cancel_task(&wake.id, END).await.unwrap();
     assert!(!db
         .admit_handoff_wake(&wake, &pending, "batch", "digest")
@@ -157,6 +161,9 @@ async fn contract(db: &dyn Store) {
     assert!(declined.returned_to.is_none() && declined.result_ref.is_none());
     assert!(db.get_task(&third.id).await.unwrap().is_none());
     assert!(db.pending_handoff_sessions().await.unwrap().is_empty());
+    guardrails::workflow_session_ancestor(db, &link).await;
+    db.cancel_task("workflow", END).await.unwrap();
+    guardrails::sender_and_sibling_identity(db).await;
 }
 
 #[tokio::test]

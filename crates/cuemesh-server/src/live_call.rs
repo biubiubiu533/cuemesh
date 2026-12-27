@@ -11,6 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+mod execution;
 mod target;
 use target::DccTarget;
 pub mod video;
@@ -51,6 +52,13 @@ pub enum LiveCallError {
     CodexTooOld(String),
     DccTargetChanged,
     Forbidden,
+    ModelSelection {
+        status: StatusCode,
+        code: &'static str,
+        message: &'static str,
+        model: Option<String>,
+        revision: u64,
+    },
     ProviderMisconfigured(String),
     CallInProgress(String),
     BadOffer(String),
@@ -81,6 +89,7 @@ impl LiveCallError {
             Self::CodexTooOld(_) => "codex_outdated",
             Self::DccTargetChanged => "dcc_target_changed",
             Self::Forbidden => "forbidden",
+            Self::ModelSelection { code, .. } => code,
             Self::ProviderMisconfigured(_) => "provider_misconfigured",
             Self::CallInProgress(_) => "call_in_progress",
             Self::BadOffer(_) => "bad_offer",
@@ -109,6 +118,7 @@ impl LiveCallError {
         match self {
             Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::ModelSelection { status, .. } => *status,
             Self::CodexTooOld(_) => StatusCode::PRECONDITION_FAILED,
             Self::ProviderMisconfigured(_)
             | Self::CallInProgress(_)
@@ -138,7 +148,8 @@ impl LiveCallError {
     pub fn message(&self) -> &str {
         match self {
             Self::DccTargetChanged => "Select the active DCC instance and start a new call",
-            Self::Forbidden => "owner authorization is required for approval decisions",
+            Self::Forbidden => "owner authorization is required for this action",
+            Self::ModelSelection { message, .. } => message,
             Self::AuthRequired(m)
             | Self::CodexTooOld(m)
             | Self::ProviderMisconfigured(m)
@@ -164,18 +175,23 @@ impl LiveCallError {
             | Self::LiveVideoRejected(m) => m,
         }
     }
+
+    fn payload(&self) -> Value {
+        let mut data = json!({"code": self.code(), "error": self.message()});
+        if let Self::ModelSelection {
+            model, revision, ..
+        } = self
+        {
+            data["model"] = json!(model);
+            data["modelRevision"] = json!(revision);
+        }
+        data
+    }
 }
 
 impl IntoResponse for LiveCallError {
     fn into_response(self) -> Response {
-        (
-            self.status(),
-            Json(json!({
-                "code": self.code(),
-                "error": self.message(),
-            })),
-        )
-            .into_response()
+        (self.status(), Json(self.payload())).into_response()
     }
 }
 
@@ -533,12 +549,8 @@ pub(super) struct CreateLiveSessionRequest {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UpdateLiveSessionRequest {
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub effort: Option<String>,
-    #[serde(default)]
-    pub permission_mode: Option<String>,
+    #[serde(flatten)]
+    options: execution::Changes,
     #[serde(default)]
     pub live_video: Option<Value>,
 }
@@ -551,12 +563,8 @@ pub(super) struct UtteranceRequest {
     pub utterance_id: String,
     #[serde(default = "default_true")]
     pub r#final: bool,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub effort: Option<String>,
-    #[serde(default)]
-    pub permission_mode: Option<String>,
+    #[serde(flatten)]
+    options: execution::Changes,
 }
 
 fn default_true() -> bool {
@@ -1378,19 +1386,16 @@ struct ActiveCall {
     provider: String,
     voice: String,
     voice_model: Option<String>,
-    /// Dynamic brain model override forwarded into delegated CueMesh runs
-    /// (can be hot-swapped mid-call via `PATCH /api/v1/live/sessions/{call_id}`).
-    run_model: Mutex<Option<String>>,
-    run_effort: Mutex<Option<String>>,
-    run_permission_mode: Mutex<Option<String>>,
+    /// Atomically selected execution options, independent of the realtime transport.
+    execution: Mutex<execution::Execution>,
     context_receipt: Value,
     prompt_preview: String,
     upstream: Arc<dyn LiveUpstreamHandle>,
     events_tx: broadcast::Sender<LiveEvent>,
     /// Bounded replay buffer + monotonic sequence counter.
     history: Mutex<(u64, Vec<LiveEvent>)>,
-    /// Idempotent `utteranceId -> runId` mapping.
-    utterances: Mutex<HashMap<String, String>>,
+    /// A retry must not redispatch a turn or reapply an earlier model command.
+    utterances: Mutex<HashMap<String, execution::Utterance>>,
     /// Short-window text deduplication (`normalized_text -> unix_ms`) so
     /// frontend `POST /utterances` and server-side `codex` transcript pump
     /// never execute the same spoken sentence twice.
@@ -1441,7 +1446,7 @@ impl ActiveCall {
             let drain = guard.1.len() - 256;
             guard.1.drain(0..drain);
         }
-        drop(guard);
+        // Broadcast under the sequence lock so a later event cannot overtake this one.
         let _ = self.events_tx.send(item.clone());
         item
     }
@@ -1479,6 +1484,21 @@ impl LiveCallRegistry {
 
     pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
         self.by_session.lock().await.keys().cloned().collect()
+    }
+
+    /// A generic task can claim source "live". Only this registry can attest
+    /// that the live session actually admitted the named utterance run.
+    pub(crate) async fn owns_utterance_run(&self, session: &str, run: &str) -> bool {
+        let Some(id) = self.by_session.lock().await.get(session).cloned() else {
+            return false;
+        };
+        let Some(call) = self.calls.lock().await.get(&id).cloned() else {
+            return false;
+        };
+        let admitted = call.utterances.lock().await.values().any(|id| id == run);
+        admitted
+            && call.session_id == session
+            && !call.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Gracefully stop every active live call and terminate its upstream voice process tree.
@@ -1610,6 +1630,7 @@ pub(super) async fn get_config(
 
 pub(super) async fn patch_config(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(raw_patch): Json<Value>,
 ) -> Result<Json<LiveConfig>, LiveCallError> {
     let Some(obj) = raw_patch.as_object() else {
@@ -1617,6 +1638,9 @@ pub(super) async fn patch_config(
             "live config patch must be a JSON object".into(),
         ));
     };
+    if obj.contains_key("execution_model") {
+        accounts::require_owner(&principal)?;
+    }
     let (revision, _) = state.store.settings(LIVE_CONFIG_SCOPE).await?;
     let mut merged = load_live_config(&state).await?;
     let mut store_patch = serde_json::Map::new();
@@ -2112,6 +2136,12 @@ pub(super) async fn create_session(
         }
     }
 
+    // Reject incompatible overrides before replacing an existing call.
+    let execution =
+        execution::Execution::initial(&state, &session, &principal, &req, &live_cfg).await?;
+    let initial_model = &execution.model;
+    let initial_effort = &execution.effort;
+
     clear_stale_live_reconciliation(&state, &session.id).await;
     // Tag session metadata so clients can visually distinguish voice threads from normal chat threads.
     let _ = super::apply_session_meta_patch(
@@ -2178,17 +2208,6 @@ pub(super) async fn create_session(
             }
         }
     }
-
-    let initial_model = match normalize_optional_model(req.model.as_deref())
-        .or_else(|| normalize_optional_model(live_cfg.execution_model.as_deref()))
-    {
-        Some(m) => Some(m),
-        None => resolve_agent_default_model(&state, &session.agent_id).await,
-    };
-    let initial_effort = normalize_optional_effort(req.effort.as_deref())
-        .or_else(|| normalize_optional_effort(live_cfg.execution_effort.as_deref()));
-    let initial_permission_mode =
-        normalize_optional_permission_mode(req.permission_mode.as_deref());
 
     let (system_prompt, context_receipt) = build_live_voice_prompt(
         &state,
@@ -2312,9 +2331,7 @@ pub(super) async fn create_session(
         provider: negotiated.provider.clone(),
         voice: negotiated.voice.clone(),
         voice_model: voice_model.clone(),
-        run_model: Mutex::new(initial_model.clone()),
-        run_effort: Mutex::new(initial_effort.clone()),
-        run_permission_mode: Mutex::new(initial_permission_mode.clone()),
+        execution: Mutex::new(execution.clone()),
         context_receipt: context_receipt.clone(),
         prompt_preview,
         upstream: negotiated.handle,
@@ -2337,6 +2354,8 @@ pub(super) async fn create_session(
         active.video.lock().await.set_current(accepted.clone());
     }
 
+    // No client or early provider transcript can publish a selection before live.connected.
+    let initial_selection = active.execution.lock().await;
     {
         let mut by_session = state.live_calls.by_session.lock().await;
         if state.live_calls.is_shutting_down() {
@@ -2383,9 +2402,7 @@ pub(super) async fn create_session(
                         text,
                         utterance_id: utt_id.clone(),
                         r#final: true,
-                        model: None,
-                        effort: None,
-                        permission_mode: None,
+                        options: execution::Changes::default(),
                     }),
                 )
                 .await;
@@ -2470,6 +2487,7 @@ pub(super) async fn create_session(
         "agentId": session.agent_id,
         "provider": active.provider,
         "model": initial_model,
+        "modelRevision": execution.revision,
         "effort": initial_effort,
         "voice": active.voice,
         "voiceModel": active.voice_model,
@@ -2480,6 +2498,7 @@ pub(super) async fn create_session(
         connected_payload["liveVideo"] = json!(accepted);
     }
     active.emit("live.connected", connected_payload).await;
+    drop(initial_selection);
     if let Some(ref accepted) = accepted_video {
         if accepted.mode != video::LiveVideoMode::None {
             active.emit("live.video.negotiated", json!(accepted)).await;
@@ -2492,6 +2511,7 @@ pub(super) async fn create_session(
         "agentId": session.agent_id,
         "provider": active.provider,
         "model": initial_model,
+        "modelRevision": execution.revision,
         "effort": initial_effort,
         "sdp": negotiated.answer_sdp,
         "eventsUrl": format!("/api/v1/live/sessions/{call_id}/events"),
@@ -2522,17 +2542,24 @@ pub(super) async fn list_sessions(
             let h = call.history.lock().await;
             (h.0, h.1.len())
         };
-        let utterance_count = call.utterances.lock().await.len();
-        let model = call.run_model.lock().await.clone();
-        let effort = call.run_effort.lock().await.clone();
+        let utterance_count = call
+            .utterances
+            .lock()
+            .await
+            .values()
+            .filter(|u| u.run_id.is_some())
+            .count();
+        let execution = call.execution.lock().await.clone();
         let live_video = call.video.lock().await.snapshot();
         let mut item = json!({
             "callId": call.call_id,
             "sessionId": call.session_id,
             "agentId": call.agent_id,
             "provider": call.provider,
-            "model": model,
-            "effort": effort,
+            "model": execution.model,
+            "modelRevision": execution.revision,
+            "lastModelReceipt": execution.last_model_receipt,
+            "effort": execution.effort,
             "voice": call.voice,
             "voiceModel": call.voice_model,
             "contextReceipt": call.context_receipt,
@@ -2572,19 +2599,25 @@ pub(super) async fn get_session(
                 .collect();
         (h.0, tail)
     };
-    let utterances = call.utterances.lock().await.clone();
-    let model = call.run_model.lock().await.clone();
-    let effort = call.run_effort.lock().await.clone();
-    let permission_mode = call.run_permission_mode.lock().await.clone();
+    let utterances: HashMap<_, _> = call
+        .utterances
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(id, receipt)| Some((id.clone(), receipt.run_id.clone()?)))
+        .collect();
+    let execution = call.execution.lock().await.clone();
     let live_video = call.video.lock().await.snapshot();
     let mut payload = json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
         "provider": call.provider,
-        "model": model,
-        "effort": effort,
-        "permissionMode": permission_mode,
+        "model": execution.model,
+        "modelRevision": execution.revision,
+        "lastModelReceipt": execution.last_model_receipt,
+        "effort": execution.effort,
+        "permissionMode": execution.permission_mode,
         "voice": call.voice,
         "voiceModel": call.voice_model,
         "contextReceipt": call.context_receipt,
@@ -2601,6 +2634,7 @@ pub(super) async fn get_session(
 
 pub(super) async fn patch_session(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(call_id): Path<String>,
     Json(req): Json<UpdateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
@@ -2624,6 +2658,20 @@ pub(super) async fn patch_session(
     let video_ctrl = match req.live_video.as_ref() {
         Some(raw) => Some(video::parse_video_control_request(raw)?),
         None => None,
+    };
+    let update = if req.options.is_empty() {
+        None
+    } else {
+        match call
+            .stage_execution(&state, &principal, &req.options, None)
+            .await
+        {
+            Ok(update) => Some(update),
+            Err(err) => {
+                call.report_rejection(&err, None, false).await;
+                return Err(err);
+            }
+        }
     };
 
     let video_ctrl_result = if let Some(ctrl) = video_ctrl {
@@ -2817,37 +2865,12 @@ pub(super) async fn patch_session(
         None
     };
 
-    let options_updated =
-        req.model.is_some() || req.effort.is_some() || req.permission_mode.is_some();
-    if let Some(raw_model) = req.model.as_deref() {
-        let next_model = match normalize_optional_model(Some(raw_model)) {
-            Some(m) => Some(m),
-            None => resolve_agent_default_model(&state, &call.agent_id).await,
-        };
-        *call.run_model.lock().await = next_model;
-    }
-    if let Some(raw_effort) = req.effort.as_deref() {
-        *call.run_effort.lock().await = normalize_optional_effort(Some(raw_effort));
-    }
-    if let Some(raw_perm) = req.permission_mode.as_deref() {
-        *call.run_permission_mode.lock().await = normalize_optional_permission_mode(Some(raw_perm));
-    }
-
-    let model = call.run_model.lock().await.clone();
-    let effort = call.run_effort.lock().await.clone();
-    let permission_mode = call.run_permission_mode.lock().await.clone();
-    let mut payload = json!({
-        "callId": call.call_id,
-        "sessionId": call.session_id,
-        "agentId": call.agent_id,
-        "provider": call.provider,
-        "model": model,
-        "effort": effort,
-        "permissionMode": permission_mode,
-    });
-    if options_updated {
-        call.emit("live.options.updated", payload.clone()).await;
-    }
+    let mut payload = if let Some(update) = update {
+        let _admission = call.enter(&state).await?;
+        update.commit(&call, "client", None).await
+    } else {
+        call.execution.lock().await.payload(&call)
+    };
     if let Some(vctrl) = video_ctrl_result {
         payload["liveVideo"] = vctrl;
     }
@@ -2995,11 +3018,8 @@ pub(super) async fn post_utterance(
     // Idempotent replay check: retries with the same utteranceId must not re-run.
     {
         let seen = call.utterances.lock().await;
-        if let Some(existing_run_id) = seen.get(&req.utterance_id) {
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({ "accepted": true, "runId": existing_run_id })),
-            ));
+        if let Some(receipt) = seen.get(&req.utterance_id) {
+            return Ok(receipt.response());
         }
     }
 
@@ -3019,6 +3039,37 @@ pub(super) async fn post_utterance(
         }
     }
 
+    // Validate requests before reserving an echo. Model controls never enqueue
+    // work, so a fresh command can safely reselect a model within the window.
+    let spoken = execution::voice_model(text);
+    let staged = if spoken.is_some() || !req.options.is_empty() {
+        match call
+            .stage_execution(&state, &principal, &req.options, spoken)
+            .await
+        {
+            Err(err) => {
+                call.report_rejection(&err, Some(&req.utterance_id), spoken.is_some())
+                    .await;
+                return Err(err);
+            }
+            Ok(update) if spoken.is_some() => {
+                call.emit(
+                    "live.transcript.done",
+                    json!({
+                        "role":"user", "text":text, "utteranceId":req.utterance_id
+                    }),
+                )
+                .await;
+                return call
+                    .apply_voice_model(&state, update, &req.utterance_id)
+                    .await;
+            }
+            Ok(update) => Some(update),
+        }
+    } else {
+        None
+    };
+
     // Reserve a short echo window across the client and server transcript sources.
     let now_ms = Utc::now().timestamp_millis();
     let norm = text.to_lowercase();
@@ -3026,14 +3077,16 @@ pub(super) async fn post_utterance(
         let mut recent = call.recent_texts.lock().await;
         recent.retain(|_, ts| now_ms - *ts < 6_000);
         if recent.contains_key(&norm) {
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({ "accepted": true, "deduplicated": true })),
-            ));
+            let mut data = json!({"accepted":true, "deduplicated":true});
+            if let Some(update) = &staged {
+                data["model"] = json!(update.current.model);
+                data["modelRevision"] = json!(update.current.revision);
+            }
+            return Ok((StatusCode::ACCEPTED, Json(data)));
         }
         recent.insert(norm.clone(), now_ms);
     }
-    let outcome = submit_live_input(state, call.clone(), req, stopping, &principal).await;
+    let outcome = submit_live_input(state, call.clone(), req, stopping, &principal, staged).await;
     if outcome.is_err() {
         // Never release a reservation replaced by a newer successful turn.
         let mut recent = call.recent_texts.lock().await;
@@ -3050,6 +3103,7 @@ async fn submit_live_input(
     req: UtteranceRequest,
     stopping: bool,
     principal: &cuemesh_core::platform::Principal,
+    staged: Option<execution::Update<'_>>,
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
     let text = req.text.trim();
     call.emit(
@@ -3350,44 +3404,17 @@ async fn submit_live_input(
     } else {
         "workspace-write"
     };
-    let explicit_model = normalize_optional_model(req.model.as_deref());
-    if let Some(ref m) = explicit_model {
-        *call.run_model.lock().await = Some(m.clone());
-    }
-    let explicit_effort = normalize_optional_effort(req.effort.as_deref());
-    if let Some(ref e) = explicit_effort {
-        *call.run_effort.lock().await = Some(e.clone());
-    }
-    let explicit_perm = normalize_optional_permission_mode(req.permission_mode.as_deref());
-    if let Some(ref p) = explicit_perm {
-        *call.run_permission_mode.lock().await = Some(p.clone());
-    }
-    let effective_model = match explicit_model {
-        Some(m) => Some(m),
+    let update = match staged {
+        Some(update) => update,
         None => {
-            let stored = call.run_model.lock().await.clone();
-            match stored {
-                Some(m) => Some(m),
-                None => resolve_agent_default_model(&state, &session.agent_id).await,
-            }
+            call.stage_execution(&state, principal, &req.options, None)
+                .await?
         }
     };
-    let effective_effort = match explicit_effort {
-        Some(e) => Some(e),
-        None => call.run_effort.lock().await.clone(),
-    };
-    let effective_permission_mode = explicit_perm
-        .or(call.run_permission_mode.lock().await.clone())
-        .unwrap_or_else(|| default_permission_mode.to_owned());
-    let voice_options = build_voice_run_options(
-        &state,
-        &session.agent_id,
-        effective_model,
-        effective_effort,
-        &effective_permission_mode,
-    )
-    .await;
-    let voice_context = build_voice_turn_context(&state, &call, &req.utterance_id).await;
+    let voice_options = update.next.run_options(default_permission_mode);
+    let mut voice_context = build_voice_turn_context(&state, &call, &req.utterance_id).await;
+    voice_context["attrs"]["execution_model"] = json!(update.next.model);
+    voice_context["attrs"]["model_revision"] = json!(update.next.revision);
     let admission = cuemesh_persist::Admission::default();
     let prepared = conversations::prepare_turn(
         &state,
@@ -3410,9 +3437,20 @@ async fn submit_live_input(
         target.verify(&state).await?;
     }
     let _admission = call.enter(&state).await?;
+    if let Some(receipt) = call.utterances.lock().await.get(&req.utterance_id) {
+        return Ok(receipt.response());
+    }
     let (task, provenance) = prepared
         .commit(&state, Some(&req.utterance_id), &admission)
         .await?;
+    let receipt = execution::Utterance::new(&update.next, Some(task.id.clone()));
+    call.utterances
+        .lock()
+        .await
+        .insert(req.utterance_id.clone(), receipt.clone());
+    update
+        .commit(&call, "utterance", Some(&req.utterance_id))
+        .await;
     // A metadata failure cannot turn a committed command into a retry.
     if session_provenance::record_provenance_if_absent(&state, provenance)
         .await
@@ -3427,10 +3465,6 @@ async fn submit_live_input(
     state.scheduler_notify.notify_one();
 
     let prompt_preview: String = text.chars().take(48).collect();
-    call.utterances
-        .lock()
-        .await
-        .insert(req.utterance_id.clone(), task.id.clone());
     // Never overwrite a currently executing active_run when a second utterance is queued;
     // keep queued runs tracked in FIFO order so live `stop` / status queries can reach them
     // before their `prompt.started` arrives.
@@ -3451,12 +3485,15 @@ async fn submit_live_input(
         }
     }
 
-    spawn_reply_follower(state.clone(), call.clone(), task.id.clone(), prompt_preview);
+    spawn_reply_follower(
+        state.clone(),
+        call.clone(),
+        task.id.clone(),
+        prompt_preview,
+        receipt.clone(),
+    );
 
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({ "accepted": true, "runId": task.id })),
-    ))
+    Ok(receipt.response())
 }
 
 /// Interrupt the active backend turn while keeping the negotiated WebRTC
@@ -3568,97 +3605,6 @@ fn is_live_cancel_intent(text: &str) -> bool {
         "别查了",
     ];
     PATTERNS.iter().any(|p| low == *p)
-}
-
-async fn build_voice_run_options(
-    state: &AppState,
-    agent_id: &str,
-    requested_model: Option<String>,
-    requested_effort: Option<String>,
-    permission_mode: &str,
-) -> run_options::RunOptions {
-    let Ok(dir) = custom_agents::for_agent(state, agent_id).await else {
-        return run_options::RunOptions {
-            permission_mode: Some(permission_mode.into()),
-            ..Default::default()
-        };
-    };
-    let Ok(agent) = dir.agent(agent_id) else {
-        return run_options::RunOptions {
-            permission_mode: Some(permission_mode.into()),
-            ..Default::default()
-        };
-    };
-
-    let effort_choice = requested_effort.or_else(|| Some("low".into()));
-    let candidate = run_options::RunOptions {
-        model: requested_model.clone(),
-        effort: effort_choice.clone(),
-        tier: None,
-        permission_mode: Some(permission_mode.into()),
-        skill_ids: None,
-        ignore_rate_limit_hold: None,
-    };
-
-    if model_api::is_model_api_agent(agent) {
-        if let Ok(resolved) = dir.team().resolve_model_api(agent) {
-            if candidate.encode_for_model_api(&resolved, &[]).is_ok() {
-                return candidate;
-            }
-            let without_model = run_options::RunOptions {
-                model: None,
-                ..candidate
-            };
-            if without_model.encode_for_model_api(&resolved, &[]).is_ok() {
-                return without_model;
-            }
-        }
-        return run_options::RunOptions {
-            permission_mode: Some(permission_mode.into()),
-            ..Default::default()
-        };
-    }
-
-    let Some(entry) = agent.entrypoints.get("acp") else {
-        return run_options::RunOptions {
-            permission_mode: Some(permission_mode.into()),
-            ..Default::default()
-        };
-    };
-    let looks_like_codex = codex_app_server::matches(entry)
-        || entry
-            .command
-            .as_ref()
-            .is_some_and(|cmd| cmd.iter().any(|c| c.to_lowercase().contains("codex")));
-    if looks_like_codex || is_claude_cli(entry) {
-        if candidate.encode_with_skills(entry, &[]).is_ok() {
-            return candidate;
-        }
-        // Preserve the user-selected model independently even if effort fails validation.
-        let without_effort = run_options::RunOptions {
-            effort: None,
-            ..candidate.clone()
-        };
-        if without_effort.encode_with_skills(entry, &[]).is_ok() {
-            return without_effort;
-        }
-        let without_model = run_options::RunOptions {
-            model: None,
-            ..candidate
-        };
-        if without_model.encode_with_skills(entry, &[]).is_ok() {
-            return without_model;
-        }
-    }
-
-    run_options::RunOptions {
-        model: None,
-        effort: None,
-        tier: None,
-        permission_mode: Some(permission_mode.into()),
-        skill_ids: None,
-        ignore_rate_limit_hold: None,
-    }
 }
 
 /// Condense verbose shell command labels into calm, spoken-friendly tool progress descriptions.
@@ -4074,6 +4020,7 @@ fn spawn_reply_follower(
     call: Arc<ActiveCall>,
     run_id: String,
     prompt_preview: String,
+    receipt: execution::Utterance,
 ) {
     tokio::spawn(async move {
         let mut stream = conversations::subscribe(
@@ -4091,6 +4038,7 @@ fn spawn_reply_follower(
         let mut last_progress_push_ms: i64 = 0;
         let mut last_spoken_progress_ms: i64 = 0;
         let mut finalized = false;
+        let mut model_reported = false;
         let mut stream_closed = false;
         let mut health_tick = tokio::time::interval(Duration::from_secs(4));
         health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4139,9 +4087,15 @@ fn spawn_reply_follower(
                                 json!({
                                     "runId": run_id,
                                     "stage": "started",
+                                    "model": receipt.model,
+                                    "modelRevision": receipt.revision,
                                 }),
                             )
                             .await;
+                        }
+                        "prompt.options.accepted" | "prompt.options.rejected" => {
+                            receipt.report_model(&call, Some(&ev)).await;
+                            model_reported = true;
                         }
                         "prompt.tool.started" => {
                             let raw_label = ev
@@ -4312,6 +4266,9 @@ fn spawn_reply_follower(
                             call.upstream.append_speech(spoken_prompt).await;
                         }
                         "prompt.completed" => {
+                            if !model_reported {
+                                receipt.report_model(&call, None).await;
+                            }
                             finalize_live_run_success(
                                 &state,
                                 &call,
@@ -4329,6 +4286,9 @@ fn spawn_reply_follower(
                             break;
                         }
                         "prompt.failed" | "prompt.provider_failed" => {
+                            if !model_reported {
+                                receipt.report_model(&call, None).await;
+                            }
                             let msg = ev
                                 .data
                                 .get("error")
@@ -4344,6 +4304,9 @@ fn spawn_reply_follower(
                 _ = health_tick.tick() => {
                     if let Ok(Some(task)) = state.store.get_task(&run_id).await {
                         if terminal(&task.status) {
+                            if !model_reported && task.status != "cancelled" {
+                                receipt.report_model(&call, None).await;
+                            }
                             if task.status == "completed" {
                                 finalize_live_run_success(
                                     &state,
@@ -4492,6 +4455,7 @@ pub(super) async fn delete_session(
 #[cfg(test)]
 mod tests {
     mod dcc_target;
+    mod execution_model;
     mod hangup;
     mod interruption;
     mod live_video;
@@ -4610,6 +4574,8 @@ agents:
     entrypoints:
       acp:
         command: [echo]
+        protocol: codex-app-server
+        models: [gpt-5, gpt-5.4, provider-a/reasoning-1]
 "#,
         )
         .expect("write manifest");
@@ -5248,6 +5214,7 @@ agents:
       acp:
         command: [codex, app-server]
         protocol: codex-app-server
+        models: [gpt-5.4, workbuddy/hy4-eval]
 "#,
         )
         .expect("write manifest");

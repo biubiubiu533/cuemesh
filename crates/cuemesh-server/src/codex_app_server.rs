@@ -774,8 +774,16 @@ pub(super) async fn prompt<'a>(
         .map(str::to_owned)
         .or_else(|| entrypoint_cwd(entry));
     let explicit_resume_cwd = resume_cwd_override(entry, sink.task);
+    // A live model can advertise no effort control. In that case an effort
+    // saved for a different session model must not leak into its turn.
+    let live_override =
+        sink.task.source == "live" && run_opts.as_ref().is_some_and(|opts| opts.model.is_some());
     let (effective_model, effective_effort, enforce_selection_model, enforce_selection_effort) =
-        resolve_effective_model_and_effort(selection, run_opts.as_ref(), agent_default_model);
+        resolve_effective_model_and_effort(
+            selection.filter(|_| !live_override),
+            run_opts.as_ref(),
+            agent_default_model,
+        );
 
     let mut effective_entry = entry.clone();
     if let Some(command) = effective_entry.command.as_mut() {
@@ -1005,6 +1013,29 @@ pub(super) async fn prompt<'a>(
             3u32,
         )
     };
+
+    // Per-turn live overrides bypass saved session selections. Check both
+    // fresh and reused threads before allowing any user prompt to dispatch.
+    if live_override
+        && effective_model.is_some_and(|expected| thread_model.as_str() != Some(expected))
+    {
+        process.terminate().await;
+        let rejected = event(
+            &session_id_owned,
+            "prompt.options.rejected",
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "provider": "codex-app-server",
+                "model": thread_model.as_str().filter(|id| id.len() <= 128 && !id.chars().any(char::is_control)),
+                "reason": "model_mismatch",
+            }),
+        );
+        let _ = sink.store.append_prompt_delta(sink.task, &rejected).await;
+        return Err(ServerError::InvalidRequest(
+            "Codex did not confirm the live call's selected model. Refresh the catalog and select another model.".into(),
+        ));
+    }
 
     let verify_sandbox = !was_resumed || policy_plan.explicit_sandbox;
     let verify_approval = !was_resumed || policy_plan.explicit_approval_policy;
@@ -2017,14 +2048,14 @@ async fn initialize(launch: plugins::Launch<'_>) -> Result<AcpProcess, ServerErr
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Selection {
-    model: String,
+    pub(super) model: String,
     effort: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Model {
-    model: String,
+pub(super) struct Model {
+    pub(super) model: String,
     display_name: String,
     is_default: bool,
     hidden: bool,
@@ -2061,7 +2092,7 @@ struct CatalogSnapshot {
 }
 
 impl Catalogs {
-    async fn models(
+    pub(super) async fn models(
         &self,
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<Arc<Vec<Model>>, ServerError> {
@@ -2266,13 +2297,13 @@ async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, Ser
 }
 
 impl Model {
-    fn supports(&self, value: &str) -> bool {
+    pub(super) fn supports(&self, value: &str) -> bool {
         self.supported_reasoning_efforts
             .iter()
             .any(|effort| effort.reasoning_effort == value)
     }
 
-    fn default_effort(&self) -> Option<String> {
+    pub(super) fn default_effort(&self) -> Option<String> {
         self.supports(&self.default_reasoning_effort)
             .then(|| self.default_reasoning_effort.clone())
     }

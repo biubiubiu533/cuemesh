@@ -116,20 +116,19 @@ saved = call(owner, "super-agent/turns",
 assert saved["session_id"] and saved["run_id"]
 ```
 
-For the baseline service, test the owner's default account from the
-operator console. The shared personal routes in this version reject isolated
-account credentials with HTTP 401. Never substitute an owner credential in
-a user's client. Verify account-scoped records on builds that include
-[#151](https://github.com/dcc-mcp/cuemesh/issues/151) before enabling them.
+Use Alice's account token for explicitly saved memory records. Other
+personal routes such as installation and connector management remain
+owner-only. Older builds without scoped records may return HTTP 401.
+Never substitute an owner credential in a user's client.
 The returned source is the handle for exact reads and deletion.
 
 ```python
 route = "personal/maya/memory/records"
-ref = call(owner, route, {"op": "write", "source": "check-lighting-1",
+ref = call(alice, route, {"op": "write", "source": "check-lighting-1",
                           "text": "Use warm lighting"})["source"]
-assert call(owner, route, {"op": "search", "query": "lighting", "limit": 5})["hits"]
-assert call(owner, route, {"op": "read", "source": ref})["hit"]
-call(owner, route, {"op": "forget", "source": ref})
+assert call(alice, route, {"op": "search", "query": "lighting", "limit": 5})["hits"]
+assert call(alice, route, {"op": "read", "source": ref})["hit"]
+call(alice, route, {"op": "forget", "source": ref})
 ```
 
 The following calls rotate and then revoke the disposable account.

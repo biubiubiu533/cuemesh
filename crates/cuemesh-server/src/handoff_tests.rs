@@ -7,6 +7,9 @@ use cuemesh_persist::SqliteStore;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "handoff_tests/recovery.rs"]
+mod recovery;
+
 async fn fixture() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
