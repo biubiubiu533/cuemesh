@@ -1181,14 +1181,9 @@ pub(crate) async fn execute_prompt(
         .map_err(ModelApiError::into_server_error)?;
 
     // Compile history + personal memory using the same compile_turn_context pipeline as CLI runtimes
-    let messages_list = state.store.list_messages(session_id).await?;
-    let history = messages_list
-        .iter()
-        .position(|m| m.id == user.id)
-        .map(|pos| &messages_list[..pos])
-        .unwrap_or(&messages_list);
+    let history = crate::task_checkpoints::history(state, task, session_id, &user.id).await?;
     let (windowed_history, personal_mem_block, ctx_receipt) =
-        personal::compile_turn_context(state, &agent.id, history, &task.prompt);
+        personal::compile_turn_context(state, &agent.id, &history, &task.prompt);
     let ctx_event = event(
         session_id,
         "personal.context.assembled",
@@ -1281,6 +1276,13 @@ pub(crate) async fn execute_prompt(
     } else {
         None
     };
+    // A replacement was explicitly authorized for one new provider turn.
+    // Fence it *before* sending so a crash while waiting for HTTP headers
+    // cannot let recovery silently submit the approved replacement twice.
+    let rewind = crate::task_checkpoints::is_rewind(task);
+    if rewind {
+        sink.mark_dispatch(user).await?;
+    }
     let mut attempt = 0usize;
     let mut response = loop {
         let Some(attempt_timeout) = attempt_timeout(auxiliary_deadline, timeout_ms, Instant::now())
@@ -1321,6 +1323,7 @@ pub(crate) async fn execute_prompt(
             Ok(resp) => {
                 let status = resp.status();
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && !rewind
                     && attempt < MAX_RATE_LIMIT_RETRIES
                 {
                     let wait_secs = parse_retry_after(resp.headers())
@@ -1349,7 +1352,9 @@ pub(crate) async fn execute_prompt(
                     return Err(map_http_error(status, &headers, &err_body).into_server_error());
                 }
                 // Provider accepted the request: write durable prompt.started fence before streaming.
-                sink.mark_dispatch(user).await?;
+                if !rewind {
+                    sink.mark_dispatch(user).await?;
+                }
                 break resp;
             }
             Err(err) => {
@@ -1359,7 +1364,9 @@ pub(crate) async fn execute_prompt(
                     ModelApiError::Timeout(_) | ModelApiError::UpstreamUnavailable(_)
                 ) {
                     // Outcome is unconfirmed: fence via prompt.started + reconciliation, never retry.
-                    let _ = sink.mark_dispatch(user).await;
+                    if !rewind {
+                        let _ = sink.mark_dispatch(user).await;
+                    }
                     return Err(ServerError::ReconciliationRequired(format!(
                         "{}: {}",
                         task.id, mapped

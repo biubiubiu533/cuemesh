@@ -21,6 +21,7 @@ pub use sync::{
     SyncRecord, SyncResult, SyncRole, SyncStatus, MAX_CHANGE_PAGE_BYTES,
 };
 
+pub mod external_wakes;
 mod goals;
 mod handoff;
 pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};
@@ -36,6 +37,7 @@ mod resume;
 mod sqlite_migration;
 mod steer;
 pub use steer::{SteerInput, SteerStore};
+pub mod task_checkpoints;
 mod turns;
 mod usage;
 pub mod work;
@@ -104,7 +106,14 @@ pub struct RunCheckpoint {
 }
 
 #[async_trait]
-pub trait Store: work::WorkStore + SteerStore + Send + Sync {
+pub trait Store:
+    work::WorkStore
+    + SteerStore
+    + external_wakes::ExternalWakeStore
+    + task_checkpoints::CheckpointStore
+    + Send
+    + Sync
+{
     /// Local write notifications; remote writers are reconciled on a slow idle tick.
     fn event_topics(&self) -> Option<live::Topics<()>> {
         None
@@ -1453,6 +1462,7 @@ impl Store for RelationalStore {
         }
         turns::write_event(&transaction, event)?;
         notification::runtime_request(&transaction, task, event)?;
+        task_checkpoints::record_progress(&transaction, task, event)?;
         match event.event_type.as_str() {
             "prompt.approval.requested" => handoff::transition(
                 &transaction,
@@ -1823,6 +1833,13 @@ impl Store for RelationalStore {
             transaction.commit()?;
             return Ok(None);
         };
+        // A resource can be detached, revoked or reset after wake admission,
+        // including while the scheduler is waiting for a runtime slot.
+        if !external_wakes::claimable(&transaction, &task)? {
+            turns::cancel_one(&transaction, &task.id, now)?;
+            transaction.commit()?;
+            return Ok(None);
+        }
         // ADR 0007: a tree that already reached its goal admits nothing more.
         // Checked in the claim transaction so two workers cannot both slip under.
         if let Some(reason) = goals::enforce(&transaction, &task, now)? {
@@ -1959,6 +1976,7 @@ impl Store for RelationalStore {
         if read_settings(&transaction, &key)?.0 != revision {
             return Err(PersistError::StaleRevision);
         }
+        task_checkpoints::record_team(&transaction, task, at, &checkpoint)?;
         transaction.execute(
             "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
              ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
@@ -2444,7 +2462,7 @@ const READY_TASK_WHERE: &str = "status IN ('queued', 'retry_wait') AND attempts 
     AND (ready.source<>'handoff_wake' OR (
         NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
         AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
-            AND b.status IN ('running','cancel_requested'))))
+            AND b.status IN ('running','cancel_requested','needs_reconciliation'))))
     AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
         AND (blocker.status IN ('running', 'cancel_requested') OR
             ((blocker.status = 'retry_wait' OR (blocker.status = 'queued' AND blocker.run_after <= ?1))

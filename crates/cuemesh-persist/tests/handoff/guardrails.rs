@@ -2,6 +2,114 @@ use super::*;
 use cuemesh_core::{ApprovalRecord, MessageRecord};
 use cuemesh_persist::SteerInput;
 
+/// An explicitly authorized replacement must not escape the original
+/// delegation budget. The pending decision itself does not spend a slot.
+pub(super) async fn rewind_obeys_original_branch(db: &dyn Store) {
+    use cuemesh_persist::task_checkpoints::{RewindRequest, RuntimeBinding};
+
+    let parent = "rewind-parent";
+    let child = "rewind-child";
+    let original = "delegation";
+    session(db, parent, "main").await;
+    session(db, child, "worker").await;
+    delegate(db, parent, child, "worker", original, START)
+        .await
+        .unwrap();
+    let mut next = original.to_owned();
+    for round in 1..=3 {
+        let mut task = db
+            .claim_next_task(END, "2010-01-01T00:08:00Z", "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.id, next);
+        db.bind_checkpoint_runtime(
+            &task,
+            END,
+            RuntimeBinding {
+                fingerprint: "same-worker".into(),
+                execution_node: json!({"kind":"local"}),
+            },
+        )
+        .await
+        .unwrap();
+        let user = MessageRecord {
+            id: format!("msg_{}_user", task.id),
+            session_id: child.into(),
+            role: "user".into(),
+            content: task.prompt.clone(),
+            context: None,
+            seq: 0,
+            created_at: END.into(),
+        };
+        assert!(db.start_prompt_attempt(&task, &user).await.unwrap());
+        task.completed_at = Some(END.into());
+        task.updated_at = END.into();
+        task.status = "completed".into();
+        assert!(db.finish_claimed_task(&task, None, None).await.unwrap());
+        let item = db
+            .handoff(&format!("handoff_{}", task.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.root_id, "handoff_delegation");
+        assert_eq!(item.status, "completed");
+        assert_eq!(item.depth, 0);
+        let cp = db
+            .task_checkpoints(original, 0, 1)
+            .await
+            .unwrap()
+            .checkpoints
+            .remove(0);
+        next = format!("rewind_child_{round}");
+        let receipt = db
+            .rewind_task(RewindRequest {
+                task_id: original.into(),
+                checkpoint_id: cp.checkpoint_id.clone(),
+                key_digest: format!("retry-{round}"),
+                new_run_id: next.clone(),
+                at: END.into(),
+            })
+            .await
+            .unwrap();
+        assert!(receipt.needs_reconciliation);
+        assert_eq!(
+            db.managed_attempt(original).await.unwrap(),
+            Some((next.clone(), "needs_reconciliation".into()))
+        );
+        assert_eq!(db.handoffs(parent).await.unwrap().len(), round);
+        let decision = db.reconcile_rewind(&next, &cp.checkpoint_id, END).await;
+        if round < 3 {
+            assert_eq!(decision.unwrap().status, "queued");
+            assert_eq!(
+                db.managed_attempt(original).await.unwrap(),
+                Some((next.clone(), "queued".into()))
+            );
+            assert_eq!(
+                db.reconcile_rewind(&next, &cp.checkpoint_id, END)
+                    .await
+                    .unwrap()
+                    .status,
+                "queued"
+            );
+        } else {
+            let Err(PersistError::HandoffReturned { handoff_id, reason }) = decision else {
+                panic!("fourth dispatch must be refused");
+            };
+            assert_eq!(reason, ReturnReason::RoundTripLimit);
+            let refused = db.handoff(&handoff_id).await.unwrap().unwrap();
+            assert_eq!(refused.returned_to.as_deref(), Some(parent));
+            assert_eq!(refused.audit.len(), 1);
+            assert_eq!(
+                db.get_task(&next).await.unwrap().unwrap().status,
+                "cancelled"
+            );
+        }
+    }
+    assert_eq!(db.handoff_batch(parent).await.unwrap().len(), 4);
+    assert_eq!(db.list_messages(parent).await.unwrap().len(), 1);
+}
+
 pub(super) async fn approval_before_send(db: &dyn Store, wake: &TaskRecord) {
     let lease = "2010-01-01T00:04:00Z";
     let claimed = db

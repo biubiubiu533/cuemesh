@@ -236,13 +236,13 @@ pub struct WakeItem {
 
 const PENDING: &str =
     "wake_run_id IS NULL AND status IN ('completed','failed','cancelled','needs_input')";
-const IDLE: &str = "EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.report_session_id AND s.status='open')
+pub(super) const IDLE: &str = "EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.report_session_id AND s.status='open')
     AND NOT EXISTS(SELECT 1 FROM tasks f WHERE f.session_id=d.report_session_id
         AND f.status IN ('failed','cancelled') AND f.last_error=?1
         AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=f.id AND r.session_id=f.session_id))
     AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=d.report_session_id AND a.status='pending')
     AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.session_id=d.report_session_id
-        AND t.status IN ('queued','running','retry_wait','cancel_requested'))";
+        AND t.status IN ('queued','running','retry_wait','cancel_requested','needs_reconciliation'))";
 
 pub(super) fn pending(db: &Connection) -> Result<Vec<String>, PersistError> {
     // PostgreSQL locks every relation at statement planning time, even if the
@@ -315,11 +315,7 @@ pub(super) fn wake(
     if items.is_empty() || batch(&tx, session)? != items {
         return Ok(false);
     }
-    turns::admit_new(&tx, task, None)?;
-    tx.execute(
-        "INSERT INTO prompt_requests(session_id,key,fingerprint,task_id) VALUES (?1,?2,?3,?4)",
-        params![session, key, fingerprint, task.id],
-    )?;
+    admit_wake_in(&tx, task, None, key, fingerprint)?;
     for item in items {
         tx.execute(
             "UPDATE handoffs SET wake_run_id=?1 WHERE handoff_id=?2",
@@ -341,10 +337,14 @@ pub(super) fn defer_busy_wake(
     if task.source != "handoff_wake" {
         return Ok(false);
     }
+    if !external_wakes::claimable(db, task)? {
+        turns::cancel_one(db, &task.id, at)?;
+        return Ok(true);
+    }
     let blocked = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')
          OR EXISTS(SELECT 1 FROM tasks WHERE session_id=?1 AND id<>?2
-             AND status IN ('running','cancel_requested'))",
+             AND status IN ('running','cancel_requested','needs_reconciliation'))",
         params![task.session_id, task.id],
         |r| r.get::<bool>(0),
     )?;
@@ -358,4 +358,20 @@ pub(super) fn defer_busy_wake(
         )?;
     }
     Ok(blocked)
+}
+
+/// The caller rechecks its own outbox and records the wake ID under this lock.
+pub(super) fn admit_wake_in(
+    tx: &Connection,
+    task: &TaskRecord,
+    admission: Option<&Admission>,
+    key: &str,
+    fingerprint: &str,
+) -> Result<(), PersistError> {
+    turns::admit_new(tx, task, admission)?;
+    tx.execute(
+        "INSERT INTO prompt_requests(session_id,key,fingerprint,task_id) VALUES (?1,?2,?3,?4)",
+        params![task.session_id, key, fingerprint, task.id],
+    )?;
+    Ok(())
 }

@@ -26,6 +26,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("issues.sql"),
     include_str!("postgres/009_task_waiting_reason.sql"),
     include_str!("postgres/010_notification_policy.sql"),
+    include_str!("external_wakes.sql"),
+    include_str!("task_checkpoints.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -247,6 +249,10 @@ macro_rules! dispatch {
         $store.execute(move |engine| futures_executor::block_on($operation(engine $(, $arg)*))).await
     };
 }
+
+mod checkpoints;
+#[path = "external_wakes_postgres.rs"]
+mod external_wakes_postgres;
 
 #[async_trait]
 impl SteerStore for PostgresStore {

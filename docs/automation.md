@@ -231,20 +231,24 @@ webhook-signature: v1,<base64 HMAC-SHA256("<id>.<timestamp>." + body)>
 
 CueMesh verifies once and delivers to **every enabled trigger in the workspace
 whose `event_type` matches**. Each delivery is independent and deduplicated by
-`(trigger, webhook-id)`, exactly like the per-trigger ingress.
+`(trigger, webhook-id)`, exactly like the per-trigger ingress. The same signed
+event can [wake the run that started an external job](external-wakes.md).
+Bindings match the specific source, external ID and configured terminal events.
 
 | Status | Meaning |
 | --- | --- |
-| 202 | At least one trigger matched and every delivery was admitted or already present |
-| 200 | No enabled trigger matches this event type; nothing was admitted |
-| 409 | `webhook-id` was reused with different bytes for some trigger |
+| 202 | A trigger matched or a bound completion was recorded or replayed |
+| 200 | No trigger matched and the event scheduled no wake |
+| 409 | `webhook-id` was reused with different bytes for this source or a matching trigger |
 | 503 | Some delivery failed transiently; retry with the same `webhook-id` — delivered triggers deduplicate and only the failures run |
 | 202 with `failed: true` | Some trigger failed permanently (its bot is gone or its workflow is invalid). Retrying will not help; fix or disable that trigger |
 | 400 | More than 64 enabled triggers match the event type; nothing was delivered |
 | 401 | Missing headers, a stale timestamp (over 300 s), or no signature matches any configured secret |
 
-The body lists `deliveries[]` with each `trigger_id` and either its delivery
-receipt or its error.
+The body reports the trigger count in `matched` and lists `deliveries[]` with
+each `trigger_id` and its delivery receipt or error. `wakeups` counts the
+newly matched bindings on the original delivery. A retry returns that same
+count. This receipt does not imply that a model has run.
 
 **Rotating a secret without downtime:** add the new secret to the variable,
 restart CueMesh, switch producers (or dual-sign with both, space-separated in

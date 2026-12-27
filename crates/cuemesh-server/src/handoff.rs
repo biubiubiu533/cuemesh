@@ -83,17 +83,7 @@ async fn dispatch(state: &AppState, session_id: &str) -> Result<(), ServerError>
     let turn = conversations::prepare_turn(
         state,
         &session,
-        conversations::TurnRequest {
-            content: &content,
-            context: None,
-            options: Default::default(),
-            source: WAKE_SOURCE,
-            key: Some(&key),
-            thread_id: None,
-            max_attempts: 1,
-            run_after: None,
-            runtime_fallback: None,
-        },
+        conversations::prompt_request(&content, WAKE_SOURCE, Some(&key)),
         &Default::default(),
     )
     .await?;

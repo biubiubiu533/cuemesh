@@ -1,5 +1,5 @@
 # Requires PowerShell 7, cargo and PostgreSQL 16+ binaries (no running service needed).
-# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
+# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -CodingOnly | -ExternalWakesOnly | -SchedulerOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...'] [-UseVx]
 # Run as a normal user on platforms where initdb refuses to run as root.
 [CmdletBinding(DefaultParameterSetName='Full')]
 param(
@@ -8,6 +8,8 @@ param(
     [Parameter(ParameterSetName='Sync')][switch]$SyncOnly,
     [Parameter(ParameterSetName='Evolution')][switch]$EvolutionOnly,
     [Parameter(ParameterSetName='Coding')][switch]$CodingOnly,
+    [Parameter(ParameterSetName='ExternalWakes')][switch]$ExternalWakesOnly,
+    [Parameter(ParameterSetName='Scheduler')][switch]$SchedulerOnly,
     [switch]$UseVx,
     [string]$PgBin,
     [string]$Toolchain,
@@ -53,6 +55,9 @@ function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest, [string]$Pa
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = [bool]$RequiredTest
     $info.Environment['CUEMESH_TEST_POSTGRES_DSN'] = $dsn
+    $profileRoot = Join-Path $root ([Guid]::NewGuid().ToString('N'))
+    $info.Environment['CUEMESH_ACCOUNTS_DIR'] = Join-Path $profileRoot 'accounts'
+    $info.Environment['CUEMESH_PERSONAL_DIR'] = Join-Path $profileRoot 'personal'
     if ($UseVx) { $info.ArgumentList.Add('cargo') }
     if ($Toolchain) { $info.ArgumentList.Add("+$Toolchain") }
     foreach ($arg in (@('test', '--locked', '-p', $Package) + $TestArgs)) {
@@ -124,11 +129,22 @@ port = $port
         Invoke-RustTest @('--test', 'sync', 'postgres_sync_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_sync_contract'
         return
     }
+    Invoke-RustTest @('--test', 'external_wakes', 'postgres_external_wake_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_external_wake_contract'
+    if ($ExternalWakesOnly) { return }
     # The feed contract expects an empty global feed. Then test recovery while
     # the scheduler queue is still empty; run the resume fixtures afterwards.
     Invoke-RustTest @('--test', 'migrations', 'postgres_checks_history_and_retries_the_entire_pending_range', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'migrations', 'postgres_runtime_capacity_claim_waiting_reason_and_cancel_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'notifications', 'postgres_notification_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_notification_contract'
+    $checkpointTest = 'postgres_checkpoint_rewind_and_reconciliation'
+    Invoke-RustTest @('--test', 'task_checkpoints', $checkpointTest, '--', '--ignored', '--exact', '--format=pretty') $checkpointTest
+    $schedulerTest = 'postgres_scheduler_upgrade_and_rewind'
+    Invoke-RustTest @('--test', 'scheduler_integration', $schedulerTest, '--', '--ignored', '--exact', '--format=pretty') $schedulerTest
+    if ($SchedulerOnly) {
+        # The legacy handoff fixture owns the default schema and its queue.
+        Invoke-RustTest @('--test', 'handoff', 'postgres_handoff_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_handoff_contract'
+        return
+    }
     Invoke-RustTest @('--lib', 'feed::tests::postgres_feed_memory_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_uncertain_prompt_restart', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_runtime_fallback_requeue_and_side_effect_guard', '--', '--ignored', '--exact')

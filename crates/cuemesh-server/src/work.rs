@@ -887,7 +887,27 @@ async fn publish(
             "More than 64 enabled triggers match this event type; narrow the event types",
         ));
     }
-    let (mut conflict, mut retryable, mut failed) = (false, false, false);
+    // A signed source can report a result only to an existing binding. No
+    // session, target, approval or free-form event text crosses this boundary.
+    let wakes = state
+        .store
+        .receive_external_event(cuemesh_persist::external_wakes::ExternalEvent {
+            source_id: source.id,
+            event_key: hash(event_id.as_bytes()),
+            digest: digest.clone(),
+            external_id: fields.external_id.clone(),
+            event_type: event_type.clone(),
+        })
+        .await;
+    let (wakeups, mut retryable) = match wakes {
+        Ok(count) => (count, false),
+        Err(error @ (PersistError::Conflict(_) | PersistError::NotFound(_))) => {
+            return Err(error.into())
+        }
+        // Keep existing trigger deliveries independent of a transient outbox error.
+        Err(_) => (0, true),
+    };
+    let (mut conflict, mut failed) = (false, false);
     let mut results = Vec::with_capacity(triggers.len());
     for trigger in &triggers {
         match deliver(&state, trigger, &event_id, &digest, &fields).await {
@@ -907,7 +927,7 @@ async fn publish(
             }
         }
     }
-    if !triggers.is_empty() {
+    if !triggers.is_empty() || wakeups > 0 {
         state.scheduler_notify.notify_one();
     }
     // A retry is safe: delivered triggers deduplicate, so only failures re-run.
@@ -915,7 +935,7 @@ async fn publish(
         StatusCode::SERVICE_UNAVAILABLE
     } else if conflict {
         StatusCode::CONFLICT
-    } else if triggers.is_empty() {
+    } else if triggers.is_empty() && wakeups == 0 {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
@@ -926,6 +946,7 @@ async fn publish(
             "event_id": event_id,
             "event_type": event_type,
             "matched": triggers.len(),
+            "wakeups": wakeups,
             // Permanent per-trigger failures are reported but do not ask for a
             // retry: the owner must fix that trigger, not the producer resend.
             "failed": failed,

@@ -641,7 +641,7 @@ pub(super) async fn publish_delivery(
     .await;
 }
 
-fn base_commit(checkout: &Path) -> Option<String> {
+pub(super) fn base_commit(checkout: &Path) -> Option<String> {
     git_in(checkout, &["rev-parse", "HEAD"])
         .ok()
         .filter(|value| !value.is_empty())

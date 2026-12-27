@@ -100,12 +100,14 @@ pub(crate) fn insert(
     .evaluate(db, fingerprint)
 }
 
-/// A queued correction is a new dispatch on the original branch, even if
+/// A correction or approved rewind dispatches on the original branch, even if
 /// the sender has since changed agent or delegated other work.
 pub(crate) fn inherit(
     db: &Connection,
     parent: &str,
     task: &TaskRecord,
+    key: &str,
+    at: &str,
 ) -> Result<(), PersistError> {
     if !matches!(task.source.as_str(), "subagent" | "subagent_followup") {
         return Ok(());
@@ -138,11 +140,11 @@ pub(crate) fn inherit(
         attempt: &task.id,
         source: Some(&source),
         run: run.as_deref(),
-        key: &format!("steer:{}", task.id),
+        key,
         agent: &agent,
         session: task.session_id.as_deref(),
         instance: instance.as_deref(),
-        at: &task.created_at,
+        at,
     }
     .record(db, branch, Some(&sender), Some(&task.id))
 }

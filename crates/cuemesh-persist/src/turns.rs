@@ -23,6 +23,15 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             ));
         }
     }
+    insert_task_row(connection, task)
+}
+
+/// A held replacement can be recorded behind a session fence. It is never
+/// claimable until an explicit decision and the normal session checks.
+pub(super) fn insert_task_row(
+    connection: &Connection,
+    task: &TaskRecord,
+) -> Result<(), PersistError> {
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES
@@ -229,7 +238,7 @@ fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
     }
 }
 
-fn has_fresh_start_after(
+pub(super) fn has_fresh_start_after(
     connection: &Connection,
     session_id: &str,
     created_at: &str,
@@ -424,6 +433,15 @@ fn enqueue_in(
         )
     } else if task.source == "team-workflow" && task.kind == "prompt" {
         if let (Some((run, _)), Some((key, _))) = (parent, idempotency) {
+            // A rewind may win the race between reserving a team step and
+            // admitting its child. Never enqueue under a superseded parent.
+            if transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_rewinds WHERE previous_run_id=?1)",
+                [run],
+                |r| r.get::<bool>(0),
+            )? {
+                return Err(PersistError::Conflict("team attempt was superseded"));
+            }
             handoff::insert(&transaction, task, None, Some(run), key, None)
         } else {
             Ok(())
@@ -510,7 +528,10 @@ pub(super) fn stage_attempt(
             return Ok(false);
         }
     }
-    write_message(&transaction, message, Some(task))?;
+    let user = write_message(&transaction, message, Some(task))?;
+    // Some transports confirm prompt.started only after the provider accepts.
+    // The scheduler's rewind boundary must precede even that first request.
+    task_checkpoints::record_dispatch(&transaction, task, &user)?;
     if dispatch {
         task_event(&transaction, task, "prompt.started", &message.created_at)?;
     }
@@ -559,6 +580,9 @@ pub(super) fn finish(
         }
     }
     settle(&transaction, &task, output)?;
+    if task.kind == "prompt" && task.status == "completed" {
+        task_checkpoints::record_completion(&transaction, &task, output)?;
+    }
     transaction.commit()?;
     Ok(true)
 }
@@ -622,6 +646,7 @@ pub(super) fn cancel_one(
         return Ok(None);
     };
     // A stop can arrive after completion but before promotion of the next input.
+    external_wakes::stop_pending(transaction, id, at)?;
     transaction.execute(
         "UPDATE steer_inputs SET state='stopped' WHERE run_id=?1 AND state IN ('queued','next_turn')",
         [id],
@@ -636,7 +661,7 @@ pub(super) fn cancel_one(
             )?;
             task_event(transaction, &task, "prompt.cancel_requested", at)?;
         }
-        "queued" | "retry_wait" => {
+        "queued" | "retry_wait" | task_checkpoints::HELD => {
             task.status = "cancelled".into();
             task.last_error = None;
             task.waiting_reason = None;
@@ -725,7 +750,7 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
     Ok(count)
 }
 
-fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+pub(super) fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
     if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
         return Ok(false);
     }
@@ -842,7 +867,7 @@ fn mark_uncertain(task: &mut TaskRecord) {
     task.completed_at = Some(task.updated_at.clone());
 }
 
-fn settle(
+pub(super) fn settle_one(
     connection: &Connection,
     task: &TaskRecord,
     output: Option<&MessageRecord>,
@@ -861,7 +886,15 @@ fn settle(
         task,
         terminal_event(&task.status),
         &task.updated_at,
-    )?;
+    )
+}
+
+fn settle(
+    connection: &Connection,
+    task: &TaskRecord,
+    output: Option<&MessageRecord>,
+) -> Result<(), PersistError> {
+    settle_one(connection, task, output)?;
     if task.needs_reconciliation() {
         // Nothing already queued in the same transcript may act on a missing outcome.
         // Legacy retry_wait attempts WITH a dispatch marker must receive their own

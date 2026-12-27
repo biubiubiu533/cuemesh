@@ -249,6 +249,13 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     assert_eq!(
         number(
             &raw,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='task_checkpoints'"
+        ),
+        1
+    );
+    assert_eq!(
+        number(
+            &raw,
             "SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'waiting_reason'"
         ),
         1

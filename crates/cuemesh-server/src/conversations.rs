@@ -134,7 +134,7 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         // This run's original outcome is immutable. GET session /resume reports
         // whether an unacknowledged outcome still fences further work now.
         "original_outcome_unconfirmed": task.needs_reconciliation(),
-        "needs_reconciliation": task.needs_reconciliation(),
+        "needs_reconciliation": task.needs_reconciliation() || task.status == cuemesh_persist::task_checkpoints::HELD,
         "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
     });
     if let Some(policy) = task.notification() {
@@ -969,6 +969,23 @@ pub(super) async fn run_output(
         .session_id
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    if task_checkpoints::is_rewind(task) && task.status == "completed" {
+        if let Some(origin) = state
+            .store
+            .rewind_origin(&task.id)
+            .await?
+            .filter(|cp| cp.complete)
+        {
+            let message = origin
+                .receipts
+                .last()
+                .and_then(|r| r["message_id"].as_str());
+            return match message {
+                Some(id) => Ok(state.store.message_content(session_id, id).await?),
+                None => Ok(None),
+            };
+        }
+    }
     let id = assistant_id(task);
     Ok(state.store.message_content(session_id, &id).await?)
 }
@@ -1016,6 +1033,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         if task.source == cuemesh_persist::coding_thread::SOURCE {
             coding_run::check(state, &task, agent).await?;
         }
+        task_checkpoints::prepare_prompt(state, &task, &directory, agent).await?;
         match agent
             .entrypoints
             .get("acp")
@@ -1045,7 +1063,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let timestamp = now();
     task.updated_at = timestamp.clone();
     if let Err(error) = &outcome {
-        if runtime_fallback::from_context(task.context.as_ref()).is_some() {
+        if !task_checkpoints::is_rewind(&task)
+            && runtime_fallback::from_context(task.context.as_ref()).is_some()
+        {
             match fallback_decision(state, &task, error).await {
                 Ok(Some(runtime_fallback::Decision::Park(reason))) => {
                     state.runtime_sessions.unbind_task(&lane_key).await;
@@ -1135,7 +1155,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         .await;
     if let Err(error) = &committed {
         eprintln!("CueMesh could not persist run completion: {error}");
-    } else {
+    } else if matches!(committed, Ok(true)) {
         personal::record_turn_diary(state, &task, output.as_ref());
     }
     let completed = matches!(committed, Ok(true))
@@ -1161,11 +1181,14 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     {
         subagents::on_task_completed(state, &task, output.as_ref()).await;
     }
-    if usage.is_some() && !completed {
+    if usage.is_some() && (!completed || task_checkpoints::is_rewind(&task)) {
         if let Some(session) = task.session_id.as_deref() {
             let key = session_runtime::key(session, &task);
             discard_upstream(state, &task.agent_id, session, Some(&key)).await;
         }
+    }
+    if task_checkpoints::is_rewind(&task) {
+        state.runtime_sessions.forget_rewind(&lane_key).await;
     }
 }
 

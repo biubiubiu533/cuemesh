@@ -25,6 +25,17 @@ pub(super) fn acknowledge(
         ));
     }
     let tx = db.begin(true)?;
+    let result = acknowledge_in(&tx, session, run, note)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(super) fn acknowledge_in(
+    tx: &Connection,
+    session: &str,
+    run: &str,
+    note: &str,
+) -> Result<Value, PersistError> {
     let uncertain = tx.query_row(
         "SELECT CASE WHEN kind='prompt' AND status IN ('failed','cancelled') AND last_error=?3 THEN 1 ELSE 0 END FROM tasks WHERE id=?1 AND session_id=?2",
         params![run,session,cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r|r.get::<i64>(0),
@@ -46,7 +57,7 @@ pub(super) fn acknowledge(
         let at = now();
         tx.execute("INSERT INTO prompt_reconciliations(run_id,session_id,note,acknowledged_at) VALUES(?1,?2,?3,?4)",params![run,session,note,at])?;
         turns::write_event(
-            &tx,
+            tx,
             &EventRecord {
                 id: format!("evt_reconciled_{run}"),
                 session_id: session.into(),
@@ -56,9 +67,8 @@ pub(super) fn acknowledge(
                 created_at: at.clone(),
             },
         )?;
-        crate::sync::capture_run(&tx, run)?;
+        crate::sync::capture_run(tx, run)?;
         at
     };
-    tx.commit()?;
     Ok(receipt(session, run, note, &at))
 }

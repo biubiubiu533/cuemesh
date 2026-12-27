@@ -853,16 +853,20 @@ async fn replay_assignment(
 }
 
 async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Value, ServerError> {
+    let mut current = child.clone();
     let status = state
         .store
-        .get_task(&child.run_id)
+        .managed_attempt(&child.run_id)
         .await?
-        .map(|task| task.status);
+        .map(|(id, status)| {
+            current.run_id = id;
+            status
+        });
     let approvals = state
         .pending_run_approvals
         .for_session(&child.session_id)
         .await;
-    child_view(state, child, status, approvals).await
+    child_view(state, &current, status, approvals).await
 }
 
 async fn child_view(
@@ -1568,6 +1572,12 @@ pub(crate) async fn cancel_subagent(
         .iter()
         .find(|c| c.session_id == child_session_id)
         .ok_or_else(|| ServerError::NotFound(format!("subagent '{child_session_id}'")))?;
+    let primary = state
+        .store
+        .managed_attempt(&child.run_id)
+        .await?
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| child.run_id.clone());
     // Cancel ALL active and queued turns belonging to this child session (not
     // only the latest queued follow-up) so an in-flight earlier run stops too.
     let all_tasks = state.store.list_tasks().await?;
@@ -1577,13 +1587,17 @@ pub(crate) async fn cancel_subagent(
             t.session_id.as_deref() == Some(child_session_id)
                 && matches!(
                     t.status.as_str(),
-                    "running" | "queued" | "retry_wait" | "cancel_requested"
+                    "running"
+                        | "queued"
+                        | "retry_wait"
+                        | "cancel_requested"
+                        | cuemesh_persist::task_checkpoints::HELD
                 )
         })
         .map(|t| t.id)
         .collect();
-    if !target_run_ids.iter().any(|rid| rid == &child.run_id) {
-        target_run_ids.push(child.run_id.clone());
+    if !target_run_ids.contains(&primary) {
+        target_run_ids.push(primary.clone());
     }
     let mut cancelled_run_ids = Vec::new();
     let mut primary_status = String::new();
@@ -1591,18 +1605,18 @@ pub(crate) async fn cancel_subagent(
         match conversations::request_cancel(state, rid).await {
             Ok(t) => {
                 cancelled_run_ids.push(t.id.clone());
-                if rid == &child.run_id || primary_status.is_empty() {
+                if rid == &primary || primary_status.is_empty() {
                     primary_status = t.status;
                 }
             }
-            Err(_) if rid != &child.run_id => {}
+            Err(_) if rid != &primary => {}
             Err(err) => return Err(err),
         }
     }
     Ok(json!({
         "parent_session_id": meta.parent_session_id,
         "session_id": child.session_id,
-        "run_id": child.run_id,
+        "run_id": primary,
         "cancelled_run_ids": cancelled_run_ids,
         "label": child.label,
         "cancelled": true,

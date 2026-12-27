@@ -521,6 +521,9 @@ pub(super) fn start(
                     if handoff::dispatch_pending(&scoped).await.is_err() {
                         fault = Some(Fault::ScheduleDispatch);
                     }
+                    if external_wakes::dispatch_pending(&scoped).await.is_err() {
+                        fault = Some(Fault::ScheduleDispatch);
+                    }
                     // Holds are persisted on queued tasks so they survive a restart.
                     // Release expired or recovered holds in every account scope
                     // before claiming new work.

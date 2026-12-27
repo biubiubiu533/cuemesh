@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -52,9 +53,9 @@ def eventually(read, predicate, timeout, label):
 def service(exe, home, manifests, token):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('CUEMESH_', 'DCC_MCP_'))}
     env.update(CUEMESH_HOME=str(home), CUEMESH_TOKEN=token,
+               CUEMESH_ACCOUNTS_DIR=str(home / 'accounts'), CUEMESH_PERSONAL_DIR=str(home / 'personal'),
                CUEMESH_WEBHOOK_FANOUT=SOURCE_SECRET, CUEMESH_WEBHOOK_TRIGGER=TRIGGER_SECRET)
-    proc = subprocess.Popen([exe, 'serve', '--mode', 'local', '--dir', manifests, '--bind', '127.0.0.1:0'],
-                            env=env, stdin=subprocess.DEVNULL)
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     record = home / 'run' / 'cuemesh.endpoint.json'
 
     def endpoint():
@@ -66,13 +67,27 @@ def service(exe, home, manifests, token):
         except (FileNotFoundError, json.JSONDecodeError):
             return None
 
-    try:
-        bind = eventually(endpoint, bool, 15, 'endpoint')
-        yield 'http://' + bind, CueMeshClient('http://' + bind, token=token, timeout=30)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=15)
+    # Follow the fixture owner so the service shuts down its warm runtimes
+    # before Windows tries to remove their working directory.
+    with subprocess.Popen([sys.executable, '-I', '-c', 'import sys; sys.stdin.buffer.read()'],
+                          stdin=subprocess.PIPE, creationflags=flags) as owner:
+        with subprocess.Popen([exe, 'serve', '--mode', 'local', '--dir', manifests,
+                               '--bind', '127.0.0.1:0', '--owner-pid', str(owner.pid)],
+                              env=env, stdin=subprocess.DEVNULL, creationflags=flags) as proc:
+            try:
+                bind = eventually(endpoint, bool, 15, 'endpoint')
+                yield 'http://' + bind, CueMeshClient('http://' + bind, token=token, timeout=30)
+            finally:
+                owner.stdin.close()
+                try:
+                    owner.wait(timeout=15)
+                    status = proc.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    owner.kill()
+                    raise
+                if status:
+                    raise AssertionError(f'service exited with {status}')
 
 
 def publish(base, source_id, event_id, event, *, secret=SOURCE_SECRET, stamp=None, extra_signature=''):
@@ -242,6 +257,21 @@ def goals(c):
     print('PASS: goals over HTTP: remaining budget, child resolution, validation, deadline refusal.', flush=True)
 
 
+def automation_tool(mcp_url, name, arguments):
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+        }).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        reply = json.loads(resp.read())
+    assert not reply['result']['isError'], reply
+    return json.loads(reply['result']['content'][0]['text'])
+
+
 def codex_worker():
     """Fake Codex app-server that calls the per-run cuemesh_automation MCP URL
     passed via `-c mcp_servers.cuemesh_automation.url=...` during a turn."""
@@ -276,22 +306,22 @@ def codex_worker():
                 block.get('text', '') for block in msg.get('params', {}).get('input', [])
                 if isinstance(block, dict)
             )
-            if 'check dcc-mcp every 5 minutes' in prompt_text and '[Scheduled Task' not in prompt_text:
-                req = urllib.request.Request(
-                    mcp_url,
-                    data=json.dumps({
-                        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                        'params': {'name': 'create_schedule', 'arguments': {
-                            'name': 'dcc-mcp-5m', 'every_minutes': 5,
-                            'prompt': 'Check DCC-MCP status; quiet when normal.'
-                        }}
-                    }).encode('utf-8'),
-                    headers={'Content-Type': 'application/json'},
-                )
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    reply = json.loads(resp.read().decode('utf-8'))
-                assert not reply['result']['isError'], reply
-                body = json.loads(reply['result']['content'][0]['text'])
+            binding = re.search(r'bind-render (source_[a-f0-9]+)', prompt_text)
+            if 'CueMesh external task report.' in prompt_text:
+                assert 'render.ready' in prompt_text and 'external-title-marker' not in prompt_text
+                delta = 'Render ready'
+            elif binding:
+                item = automation_tool(mcp_url, 'bind_external_task', {
+                    'source_id': binding.group(1), 'external_id': 'render-v3',
+                    'terminal_events': ['render.ready', 'render.failed'],
+                })
+                assert item['external_id'] == 'render-v3' and item['wake_run_id'] is None, item
+                delta = 'Waiting for render-v3'
+            elif 'check DCC Buddy every 5 minutes' in prompt_text and '[Scheduled Task' not in prompt_text:
+                body = automation_tool(mcp_url, 'create_schedule', {
+                    'name': 'dcc-buddy-5m', 'every_minutes': 5,
+                    'prompt': 'Check DCC Buddy status and stay quiet when normal.',
+                })
                 delta = f"created {body['schedule']['id']}"
             else:
                 delta = 'scheduled check ok'
@@ -312,17 +342,65 @@ def agent_automation_mcp(c):
     endpoint, without ever holding the service token."""
     sid = c.create_session('codex-lead')['id']
     run = c.request('POST', f'/api/v1/sessions/{sid}/runs',
-                    body={'content': 'check dcc-mcp every 5 minutes'})
+                    body={'content': 'check DCC Buddy every 5 minutes',
+                          'context': {'kind': 'other', 'app': 'automation', 'task_class': 'other'}})
     done = eventually(lambda: c.run(run['id']),
                       lambda r: r['status'] in ('completed', 'failed', 'cancelled'),
                       30, 'codex automation turn')
     assert done['status'] == 'completed', done
     schedules = c.request('GET', '/api/v1/personal/codex-lead/schedules')['schedules']
     assert len(schedules) == 1, schedules
-    assert schedules[0]['name'] == 'dcc-mcp-5m', schedules[0]
+    assert schedules[0]['name'] == 'dcc-buddy-5m', schedules[0]
     assert schedules[0]['schedule_expr'] == '*/5 * * * *', schedules[0]
     assert schedules[0]['enabled'] is True, schedules[0]
     print('PASS: agent created a 5-minute schedule through per-run cuemesh_automation MCP.', flush=True)
+
+
+def external_wake(base, c):
+    """A scoped automation tool binds its own run. A signed result resumes it once."""
+    c.request('PUT', '/api/v1/workspaces/render', body={'name': 'Render'})
+    source = c.request('POST', '/api/v1/workspaces/render/event-sources',
+                       body={'secret_env': 'CUEMESH_WEBHOOK_FANOUT'})['id']
+    sid = c.create_session('codex-lead')['id']
+    run = c.request('POST', f'/api/v1/sessions/{sid}/runs', body={
+        'content': f'bind-render {source}', 'notification': 'silent',
+        'context': {'kind': 'other', 'app': 'renderer', 'task_class': 'other'}})['id']
+    path = f'/api/v1/runs/{run}/external-bindings'
+
+    def finished(run_id):
+        done = eventually(lambda: c.run(run_id), lambda item: item['status'] in
+                          ('completed', 'failed', 'cancelled'), 30, 'render turn')
+        assert done['status'] == 'completed' and done['session_id'] == sid, done
+        return done
+
+    finished(run)
+    binding, = c.request('GET', path)['bindings']
+    assert binding['run_id'] == run and binding['wake_run_id'] is None, binding
+    event = {'external_id': 'render-v3', 'title': 'external-title-marker', 'event_type': 'render.ready'}
+    status, progress = publish(base, source, 'progress', {**event, 'event_type': 'render.progress'})
+    assert (status, progress['wakeups']) == (200, 0), progress
+    for event_id, expected in [('ready', 1), ('ready', 1), ('late', 0)]:
+        status, receipt = publish(base, source, event_id, event)
+        assert status == (202 if expected else 200) and receipt['wakeups'] == expected, receipt
+    report = eventually(lambda: c.request('GET', path)['bindings'][0],
+                        lambda item: item['wake_run_id'], 30, 'wake admission')
+    wake = finished(report['wake_run_id'])
+    assert wake['source'] == 'handoff_wake' and wake['context']['task_class'] == 'other', wake
+    assert wake['notification'] == 'silent', wake
+    children = c.request('GET', f'/api/v1/runs/{run}/children')['children']
+    assert [link['run_id'] for link in children] == [wake['id']], children
+    print('PASS: agent bound its own render and a signed event woke the original session once.', flush=True)
+
+    checkpoints = c.request('GET', f'/api/v1/tasks/{run}/checkpoints')['checkpoints']
+    assert checkpoints[0]['name'] == 'before_side_effect' and checkpoints[-1]['complete'], checkpoints
+    args = {'checkpoint_id': checkpoints[-1]['checkpoint_id'], 'idempotency_key': 'restore-render'}
+    restored = c.request('POST', f'/api/v1/tasks/{run}/rewind', body=args)
+    assert restored == c.request('POST', f'/api/v1/tasks/{run}/rewind', body=args)
+    assert restored['status'] == 'completed' and restored['previous_attempt_id'] == run, restored
+    replacement = c.run(restored['attempt_id'])
+    assert replacement['output'] == c.run(run)['output'] == 'Waiting for render-v3', replacement
+    assert replacement['notification'] == 'silent' and not c.request('GET', path)['bindings']
+    print('PASS: explicit rewind kept the silent result and retired the old binding.', flush=True)
 
 
 def scenario(exe, root):
@@ -346,6 +424,7 @@ def scenario(exe, root):
         lineage(c)
         goals(c)
         agent_automation_mcp(c)
+        external_wake(base, c)
 
 
 def main():

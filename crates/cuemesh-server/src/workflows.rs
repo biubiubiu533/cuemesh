@@ -466,6 +466,8 @@ async fn prompt_child(
 
 async fn advance(state: &AppState, task: &TaskRecord) -> Result<Advance, ServerError> {
     let submission = submission(task)?;
+    task_checkpoints::prepare_team(state, task, &submission.workflow, &submission.instance_id)
+        .await?;
     let (mut revision, mut checkpoint) = checkpoint(state, &task.id).await?;
     if let Some(error) = checkpoint
         .results
@@ -522,12 +524,25 @@ async fn advance(state: &AppState, task: &TaskRecord) -> Result<Advance, ServerE
                 save(state, task, &mut revision, &checkpoint).await?;
                 let receipt = timeout(
                     Duration::from_secs(75),
-                    state.dcc_mcp_adapter.call_team_tool(
+                    state.dcc_mcp_adapter.call_team_tool_guarded(
                         agent,
                         &submission.workflow.app,
                         &submission.instance_id,
                         tool,
                         arguments,
+                        || async {
+                            if matches!(
+                                state
+                                    .store
+                                    .renew_task_lease(task, &now(), &timestamp_after_seconds(120))
+                                    .await,
+                                Ok(true)
+                            ) {
+                                Ok(())
+                            } else {
+                                Err(AdapterError::Failed("Team run lost its lease".into()))
+                            }
+                        },
                     ),
                 )
                 .await

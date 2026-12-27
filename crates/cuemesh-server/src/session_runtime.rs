@@ -5,6 +5,14 @@ use std::borrow::Cow;
 /// each secondary lane to its session while retaining the ordinary session
 /// key for options, resets and single-lane conversations.
 pub(super) fn key<'a>(session: &'a str, task: &TaskRecord) -> Cow<'a, str> {
+    if task_checkpoints::is_rewind(task) {
+        return Cow::Owned(format!(
+            "rewind:{}:{session}:{}:{}",
+            session.len(),
+            task.id,
+            task.lease_generation
+        ));
+    }
     match task.thread_id.as_deref() {
         Some(thread) if thread != session => {
             Cow::Owned(format!("lane:{}:{session}:{thread}", session.len()))
@@ -49,6 +57,11 @@ impl Sessions {
             *handle.task.lock().await = None;
             *handle.worktree_cwd.lock().await = None;
         }
+    }
+
+    /// Rewind lanes are private to a single claim and will never be reused.
+    pub(super) async fn forget_rewind(&self, id: &str) {
+        self.0.lock().await.remove(id);
     }
 
     pub(super) async fn bound_task(&self, id: &str) -> Option<TaskRecord> {

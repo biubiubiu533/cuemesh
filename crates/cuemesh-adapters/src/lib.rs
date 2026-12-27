@@ -852,6 +852,27 @@ impl DccMcpAdapter {
         tool: &str,
         arguments: Value,
     ) -> Result<Value, AdapterError> {
+        self.call_team_tool_guarded(agent, app, instance_id, tool, arguments, || {
+            std::future::ready(Ok(()))
+        })
+        .await
+    }
+
+    /// Discovery and skill loading can each outlive a scheduler lease. Ask
+    /// the caller to confirm ownership immediately before either mutation.
+    pub async fn call_team_tool_guarded<F, Fut>(
+        &self,
+        agent: &AgentManifest,
+        app: &str,
+        instance_id: &str,
+        tool: &str,
+        arguments: Value,
+        check: F,
+    ) -> Result<Value, AdapterError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<(), AdapterError>>,
+    {
         let base_url = self.endpoint_for(agent);
         let instances = self.live_instances_at(&base_url).await?;
         let (_, short) = scoped_dcc_instance(&instances, app, instance_id)?;
@@ -861,8 +882,10 @@ impl DccMcpAdapter {
             .ok_or_else(|| {
                 AdapterError::Unsupported("Tool skill is outside this agent's bindings".into())
             })?;
+        check().await?;
         self.load_gateway_skill(&base_url, instance_id, app, &skill)
             .await?;
+        check().await?;
         let result = self.call_gateway_tool(&base_url, &slug, &arguments).await?;
         verify_dcc_receipt(&result, instance_id)?;
         Ok(result)

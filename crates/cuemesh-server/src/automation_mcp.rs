@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) mod coding_thread;
 mod tracker_connections;
+#[path = "external_wakes_mcp.rs"]
+mod wake_tools;
 
 /// Most schedules one agent may hold, so a looping turn cannot grow without bound.
 pub(crate) const MAX_SCHEDULES: usize = 50;
@@ -1181,7 +1183,12 @@ async fn read_external_session_tool(scope: &Scope, args: Value) -> Result<Value,
     Ok(payload)
 }
 
-fn tools(can_recall: bool, can_read_external_sessions: bool, can_connect: bool) -> Value {
+fn tools(
+    can_recall: bool,
+    can_read_external_sessions: bool,
+    can_connect: bool,
+    can_bind_external: bool,
+) -> Value {
     let mut catalog = json!({ "tools": [
         {
             "name": "create_schedule",
@@ -1519,6 +1526,9 @@ fn tools(can_recall: bool, can_read_external_sessions: bool, can_connect: bool) 
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
         }));
         list.extend(coding_thread::tools());
+    }
+    if can_bind_external {
+        wake_tools::extend(catalog["tools"].as_array_mut().expect("static tool list"));
     }
     catalog
 }
@@ -2247,7 +2257,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
         capability_version_match(service_version, negotiated_client_version.as_deref());
 
     let can_connect = tracker_connections::authorized(scope).await;
-    let listed = tools(can_recall, can_read_external_sessions, can_connect);
+    let can_bind_external = wake_tools::available(scope).await;
+    let listed = tools(
+        can_recall,
+        can_read_external_sessions,
+        can_connect,
+        can_bind_external,
+    );
     let available: Vec<String> = listed["tools"]
         .as_array()
         .map(|arr| {
@@ -2258,6 +2274,9 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
         .unwrap_or_default();
 
     let mut unavailable = Vec::new();
+    if !can_bind_external {
+        wake_tools::unavailable(&mut unavailable);
+    }
     if !can_read_external_sessions {
         let state = if session_active {
             "filtered"
@@ -2446,6 +2465,13 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
                 "freshness": freshness_label
             },
             "collaboration": collaboration,
+            "external_tasks": {
+                "read": can_bind_external,
+                "write": can_bind_external,
+                "state": if can_bind_external { "available" } else { "filtered" },
+                "scope": "run",
+                "freshness": freshness_label
+            },
             "schedules": {
                 "read": session_active,
                 "write": session_active,
@@ -2556,11 +2582,13 @@ async fn rpc(
             scope.recall().await.is_ok(),
             scope.can_read_external_sessions(),
             tracker_connections::authorized(&scope).await,
+            wake_tools::available(&scope).await,
         ),
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
             let args = if args.is_null() { json!({}) } else { args };
             let outcome = match request["params"]["name"].as_str().unwrap_or_default() {
+                name if wake_tools::handles(name) => wake_tools::call(&scope, name, args).await,
                 "create_schedule" => create(&scope, args).await,
                 "list_schedules" => list(&scope, args).await,
                 "delete_schedule" => delete(&scope, args).await,

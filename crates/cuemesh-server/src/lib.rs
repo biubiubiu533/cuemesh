@@ -22,6 +22,7 @@ mod evolution_engine;
 pub mod execution_nodes;
 mod external_import;
 mod external_sessions;
+mod external_wakes;
 mod federation;
 mod feishu;
 mod gateway;
@@ -79,6 +80,7 @@ mod super_agent_mcp;
 mod superagent;
 mod surface_bridge;
 mod sync;
+mod task_checkpoints;
 mod task_workspace;
 mod thread_recall;
 mod tool_activity;
@@ -962,6 +964,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
+        .merge(task_checkpoints::routes())
         .route("/api/v1/scheduler", get(scheduler::get))
         .route(
             "/api/v1/schedules",
@@ -993,6 +996,7 @@ pub fn router(state: AppState) -> Router {
             get(command_receipts::run_commands),
         )
         .route("/api/v1/runs/{id}/children", get(run_children))
+        .merge(external_wakes::router())
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route(
@@ -2987,6 +2991,11 @@ async fn prompt_acp_session(
             "A coding thread cannot resume an external transcript".into(),
         ));
     }
+    if task_checkpoints::is_rewind(task) && resolved_external_resume.is_some() {
+        return Err(ServerError::Conflict(
+            "a rewind cannot reopen a later external thread".into(),
+        ));
+    }
     if model_api::is_model_api_agent(agent) {
         return model_api::execute_prompt(state, &directory, agent, task, session_id, user).await;
     }
@@ -3023,14 +3032,15 @@ async fn prompt_acp_session(
         // In particular, do not load agent memory or a compaction checkpoint.
         json!([{ "type": "text", "text": task.prompt }])
     } else if include_history {
-        let messages = state.store.list_messages(session_id).await?;
-        let raw_history = messages
-            .iter()
-            .position(|message| message.id == user_message_id)
-            .map(|position| &messages[..position])
-            .unwrap_or(&messages);
-        let (effective_history, _) =
-            context_budget::apply_compaction_checkpoint(state, session_id, raw_history).await;
+        let raw_history =
+            task_checkpoints::history(state, task, session_id, user_message_id).await?;
+        let effective_history = if task_checkpoints::is_rewind(task) {
+            raw_history
+        } else {
+            context_budget::apply_compaction_checkpoint(state, session_id, &raw_history)
+                .await
+                .0
+        };
         let history = effective_history.as_slice();
         let (windowed_history, personal_mem_block, ctx_receipt) =
             personal::compile_turn_context(state, agent_id, history, &task.prompt);

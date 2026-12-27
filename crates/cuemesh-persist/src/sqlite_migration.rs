@@ -11,7 +11,19 @@ const STEPS: &[Step] = &[
     subscription_migration::upgrade_sqlite,
     task_waiting_reason,
     notification_policy,
+    external_wakes,
+    task_checkpoints,
 ];
+
+fn external_wakes(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("external_wakes.sql"))?;
+    Ok(())
+}
+
+fn task_checkpoints(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("task_checkpoints.sql"))?;
+    Ok(())
+}
 
 fn version(connection: &rusqlite::Connection) -> Result<usize, PersistError> {
     let version: i32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;

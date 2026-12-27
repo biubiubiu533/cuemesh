@@ -322,7 +322,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
         };
         // A refused correction commits only its return and receipt. Keep the
         // scheduler transaction usable for unrelated lanes and later inputs.
-        match handoff::inherit(tx, &parent, &task) {
+        match handoff::inherit(tx, &parent, &task, &format!("steer:{}", task.id), at) {
             Ok(()) => {}
             Err(PersistError::HandoffReturned { .. }) => {
                 tx.execute(
