@@ -853,19 +853,6 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
             scope.session_id.clone(),
         )
         .await?;
-    let updated_snapshot = if ev.action == "set_hotspot_like" {
-        match (
-            ev.params.get("id").and_then(Value::as_str),
-            ev.params.get("liked").and_then(Value::as_bool),
-        ) {
-            (Some(id), Some(liked)) => {
-                Some(scope.state.surface_bridge.set_hotspot_liked(id, liked).await)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
     let root = workspace_root(&scope.state, &scope.agent);
     append_trace_event(
         &root,
@@ -881,7 +868,6 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
         "dispatched": true,
         "seq": ev.seq,
         "action": ev.action,
-        "updatedSnapshot": updated_snapshot,
         "params": ev.params,
         "deliveredSubscribers": delivered,
     }))

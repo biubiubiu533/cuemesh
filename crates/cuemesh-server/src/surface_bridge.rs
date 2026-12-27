@@ -262,6 +262,14 @@ impl SurfaceBridgeRegistry {
         session_id: Option<String>,
     ) -> Result<(SurfaceActionEvent, usize), ServerError> {
         let validated_params = validate_surface_action(action, params)?;
+        if action == "set_hotspot_like" {
+            if let (Some(id), Some(liked)) = (
+                validated_params.get("id").and_then(Value::as_str),
+                validated_params.get("liked").and_then(Value::as_bool),
+            ) {
+                self.set_hotspot_liked(id, liked).await;
+            }
+        }
         let mut guard = self.history.lock().await;
         guard.0 += 1;
         let ev = SurfaceActionEvent {
@@ -1058,6 +1066,26 @@ mod tests {
 
         assert!(bridge.set_hotspot_liked("item-2", false).await);
         let snap = bridge.snapshot().await.unwrap();
+        assert!(!snap.hotspots[1].liked);
+
+        // Dispatch path must update the snapshot cache synchronously before broadcasting.
+        let mut rx = bridge.tx.subscribe();
+        let (ev, delivered) = bridge
+            .dispatch(
+                "set_hotspot_like",
+                json!({ "id": "item-1", "liked": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivered, 1);
+        assert_eq!(ev.action, "set_hotspot_like");
+        let received = rx.recv().await.unwrap();
+        assert_eq!(received.action, "set_hotspot_like");
+        let snap = bridge.snapshot().await.unwrap();
+        assert!(snap.hotspots[0].liked, "dispatch must update snapshot before broadcast");
         assert!(!snap.hotspots[1].liked);
     }
 }
