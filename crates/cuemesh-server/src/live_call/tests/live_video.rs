@@ -1,5 +1,9 @@
 //! Fixture-driven contract tests and controlled-peer tests for `liveVideoV1`.
 use super::*;
+
+mod guards;
+mod lifecycle;
+mod native;
 use axum::routing::get;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -67,6 +71,7 @@ struct ControlledPeerBackend {
     caps: Option<video::LiveVideoConfigV1>,
     answer_provider: String,
     answer_sdp: String,
+    echo: Option<fn(&video::LiveVideoNegotiation) -> video::LiveVideoAccepted>,
     captured_requests: Arc<Mutex<Vec<NegotiateRequest>>>,
     stopped: Arc<AtomicBool>,
     video_stop_calls: Arc<AtomicUsize>,
@@ -83,10 +88,27 @@ impl ControlledPeerBackend {
         answer_provider: &str,
         answer_sdp: &str,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::fixture(caps, answer_provider, answer_sdp))
+    }
+
+    fn h264() -> Self {
+        Self::fixture(
+            load_caps_profile("webrtc_h264_verified"),
+            "openai",
+            ANSWER_SDP_H264_RECV,
+        )
+    }
+
+    fn fixture(
+        caps: Option<video::LiveVideoConfigV1>,
+        answer_provider: &str,
+        answer_sdp: &str,
+    ) -> Self {
+        Self {
             caps,
             answer_provider: answer_provider.to_owned(),
             answer_sdp: answer_sdp.to_owned(),
+            echo: None,
             captured_requests: Arc::new(Mutex::new(Vec::new())),
             stopped: Arc::new(AtomicBool::new(false)),
             video_stop_calls: Arc::new(AtomicUsize::new(0)),
@@ -95,7 +117,7 @@ impl ControlledPeerBackend {
             congest_stop_gate: None,
             server_utterances: Mutex::new(None),
             server_video_events: Mutex::new(None),
-        })
+        }
     }
 
     fn with_congested_stop(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
@@ -125,6 +147,10 @@ impl LiveCallBackend for ControlledPeerBackend {
     ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>> {
         Box::pin(async move {
             let voice = req.voice.clone();
+            let live_video = self
+                .echo
+                .zip(req.live_video.as_ref())
+                .map(|(echo, req)| echo(req));
             self.captured_requests.lock().await.push(req);
             Ok(NegotiatedUpstream {
                 provider: self.answer_provider.clone(),
@@ -138,7 +164,7 @@ impl LiveCallBackend for ControlledPeerBackend {
                     last_stop_reason: self.last_stop_reason.clone(),
                 }),
                 server_utterances: self.server_utterances.lock().await.take(),
-                live_video: None,
+                live_video,
                 server_video_events: self.server_video_events.lock().await.take(),
             })
         })
@@ -213,7 +239,10 @@ async fn live_config_exposes_honest_unverified_capabilities_and_blocks_patch_spo
 
     let (status, body, _) = send_json(&app, "GET", "/api/v1/live/config", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["liveVideoV1"]["version"], 1);
+    assert_eq!(
+        body["liveVideoV1"],
+        json!(load_caps_profile("stock_unverified").unwrap())
+    );
     let caps = body["liveVideoV1"]["capabilities"].as_array().unwrap();
     assert!(!caps.is_empty());
     for entry in caps {
@@ -268,16 +297,16 @@ async fn fixtures_request_and_answer_negotiation_matrix_passes() {
         let route = case["route"].as_str().unwrap();
         let caps = load_caps_profile(profile);
 
-        let answer_sdp = if profile == "image_frames_only_verified" {
-            ans_doc["answers"]["image_frames_audio_only_sdp"]["sdp"]
-                .as_str()
-                .unwrap()
-        } else {
-            ans_doc["answers"]["webrtc_video_h264_recvonly"]["sdp"]
-                .as_str()
-                .unwrap()
-        };
-        let peer = ControlledPeerBackend::new(caps, "openai", answer_sdp);
+        let ans = &ans_doc["answers"][case["answerProfile"].as_str().unwrap()];
+        let mut backend = ControlledPeerBackend::fixture(
+            caps,
+            ans["provider"].as_str().unwrap(),
+            ans["sdp"].as_str().unwrap(),
+        );
+        if ans["frameInputConfirmed"] == true {
+            backend.echo = Some(guards::frame_ack);
+        }
+        let peer = Arc::new(backend);
         let mut state = test_state(peer.clone()).await;
         let dcc_worker = if route == "/api/v1/live/dcc-sessions" {
             Some(start_dcc_registry(&mut state).await)
@@ -316,9 +345,16 @@ async fn fixtures_request_and_answer_negotiation_matrix_passes() {
                 );
             }
             if expected["state"] == "active" {
+                let limits = &actual["limits"];
                 assert!(
-                    actual["limits"].is_object(),
+                    limits.is_object(),
                     "fixture case {id}: active share needs limits"
+                );
+                let duration = actual["expiresAtMs"].as_i64().unwrap()
+                    - actual["negotiatedAtMs"].as_i64().unwrap();
+                assert!(
+                    duration > 0
+                        && duration <= limits["maxShareDurationSec"].as_i64().unwrap() * 1000
                 );
             }
         }
@@ -326,6 +362,8 @@ async fn fixtures_request_and_answer_negotiation_matrix_passes() {
         // Verify provider never received handles/secrets and execution model stays separate.
         let captured = peer.captured_requests.lock().await;
         assert_eq!(captured.len(), 1, "fixture case {id}");
+        let diagnostic = format!("{:?}", captured[0]);
+        assert!(!diagnostic.contains("v=0") && !diagnostic.contains("system_prompt"));
         if id == "webrtc_video_h264_offer" {
             assert_eq!(captured[0].voice_model.as_deref(), Some("gpt-live-1.2"));
             assert_eq!(body["model"], "gpt-5.4");
@@ -356,16 +394,25 @@ async fn fixtures_rejection_matrix_enforces_typed_errors_and_redaction() {
             ans["provider"].as_str().unwrap(),
             ans["sdp"].as_str().unwrap(),
         );
-        let state = test_state(peer.clone()).await;
+        let route = case["route"].as_str().unwrap_or("/api/v1/live/sessions");
+        let mut state = test_state(peer.clone()).await;
+        let registry = if route == "/api/v1/live/dcc-sessions" {
+            Some(start_dcc_registry(&mut state).await)
+        } else {
+            None
+        };
         let app = router(state.clone());
-
-        let (status, body, raw) = send_json(
-            &app,
-            "POST",
-            "/api/v1/live/sessions",
-            Some(case["request"].clone()),
-        )
-        .await;
+        let (status, body, raw) =
+            send_json(&app, "POST", route, Some(case["request"].clone())).await;
+        if let Some(worker) = registry {
+            worker.abort();
+        }
+        if let Some(expected) = case["expectProviderCalled"].as_bool() {
+            assert_eq!(
+                peer.captured_requests.lock().await.len(),
+                usize::from(expected)
+            );
+        }
         assert_eq!(
             status.as_u16(),
             case["expectStatus"].as_u64().unwrap() as u16,
@@ -403,6 +450,40 @@ async fn fixtures_rejection_matrix_enforces_typed_errors_and_redaction() {
     }
 }
 
+#[test]
+fn shared_video_profiles_are_versioned_and_exercised() {
+    let fixtures = [
+        CAPS_FIXTURE,
+        REQ_FIXTURE,
+        ANS_FIXTURE,
+        REJ_FIXTURE,
+        STOP_FIXTURE,
+    ]
+    .map(|raw| serde_json::from_str::<Value>(raw).unwrap());
+    for fixture in &fixtures {
+        assert_eq!(fixture["schemaVersion"], video::LIVE_VIDEO_VERSION);
+    }
+    let [caps, requests, answers, rejections, _] = &fixtures;
+    let mut unused = answers["answers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect::<std::collections::BTreeSet<_>>();
+    for case in requests["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(rejections["cases"].as_array().unwrap())
+    {
+        let profile = case["capabilityProfile"].as_str().unwrap();
+        let answer = case["answerProfile"].as_str().unwrap();
+        assert!(caps["capabilities"][profile].is_object());
+        assert!(answers["answers"][answer].is_object());
+        unused.retain(|name| name.as_str() != answer);
+    }
+    assert!(unused.is_empty(), "untested signaling profiles: {unused:?}");
+}
+
 #[tokio::test]
 async fn fixtures_stop_controls_cover_pause_stop_duplicate_revoke_expire_disconnect_and_mismatch() {
     let stop_doc: Value = serde_json::from_str(STOP_FIXTURE).unwrap();
@@ -410,11 +491,11 @@ async fn fixtures_stop_controls_cover_pause_stop_duplicate_revoke_expire_disconn
 
     for case in cases {
         let id = case["id"].as_str().unwrap();
-        let peer = ControlledPeerBackend::new(
-            load_caps_profile("webrtc_h264_verified"),
-            "openai",
-            ANSWER_SDP_H264_RECV,
-        );
+        let mut backend = ControlledPeerBackend::h264();
+        if case["holdPeerAck"] == true {
+            backend = backend.with_congested_stop(Arc::new(tokio::sync::Notify::new()));
+        }
+        let peer = Arc::new(backend);
         let state = test_state(peer.clone()).await;
         let app = router(state);
 
@@ -459,6 +540,8 @@ async fn fixtures_stop_controls_cover_pause_stop_duplicate_revoke_expire_disconn
             let lv = &pbody["liveVideo"];
             assert_eq!(lv["state"], case["expectState"], "stop case {id}");
             assert_eq!(lv["duplicate"], case["expectDuplicate"], "stop case {id}");
+            assert_eq!(lv["acknowledged"], true, "stop case {id}");
+            assert_eq!(lv["ackMode"], case["expectAckMode"], "stop case {id}");
             if let Some(ignored) = case.get("expectIgnored") {
                 assert_eq!(&lv["ignored"], ignored, "stop case {id}");
             }
@@ -488,27 +571,10 @@ async fn fixtures_stop_controls_cover_pause_stop_duplicate_revoke_expire_disconn
 async fn congested_stop_fences_locally_and_ignores_late_peer_events() {
     let stop_gate = Arc::new(tokio::sync::Notify::new());
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let base = ControlledPeerBackend::new(
-        load_caps_profile("webrtc_h264_verified"),
-        "openai",
-        ANSWER_SDP_H264_RECV,
-    );
     let peer = Arc::new(
-        ControlledPeerBackend {
-            caps: base.caps.clone(),
-            answer_provider: base.answer_provider.clone(),
-            answer_sdp: base.answer_sdp.clone(),
-            captured_requests: base.captured_requests.clone(),
-            stopped: base.stopped.clone(),
-            video_stop_calls: base.video_stop_calls.clone(),
-            video_pause_calls: base.video_pause_calls.clone(),
-            last_stop_reason: base.last_stop_reason.clone(),
-            congest_stop_gate: None,
-            server_utterances: Mutex::new(None),
-            server_video_events: Mutex::new(None),
-        }
-        .with_congested_stop(stop_gate.clone())
-        .with_video_events(ev_rx),
+        ControlledPeerBackend::h264()
+            .with_congested_stop(stop_gate.clone())
+            .with_video_events(ev_rx),
     );
     let state = test_state(peer.clone()).await;
     let app = router(state.clone());
@@ -563,8 +629,11 @@ async fn congested_stop_fences_locally_and_ignores_late_peer_events() {
     assert_eq!(stop_body["liveVideo"]["ackMode"], "local_fenced");
     assert_eq!(stop_body["liveVideo"]["generationInvalidated"], true);
 
-    // Late peer event on the closed binding is silently ignored.
-    ev_tx
+    // The monitor retires the peer stream as soon as the binding is fenced.
+    timeout(Duration::from_secs(1), ev_tx.closed())
+        .await
+        .unwrap();
+    assert!(ev_tx
         .send(video::LiveVideoPeerEvent {
             share_id: "share_congest_01".into(),
             generation: 1,
@@ -572,8 +641,7 @@ async fn congested_stop_fences_locally_and_ignores_late_peer_events() {
             state: Some("active".into()),
             reason: None,
         })
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+        .is_err());
 
     let (_, session_view, _) = send_json(&app, "GET", &path, None).await;
     let events = session_view["recentEvents"].as_array().unwrap();
@@ -644,22 +712,7 @@ async fn congested_stop_fences_locally_and_ignores_late_peer_events() {
 #[tokio::test]
 async fn video_share_does_not_regress_jpeg_upload_transcripts_sse_interrupt_or_hangup() {
     let (utt_tx, utt_rx) = mpsc::unbounded_channel();
-    let peer = Arc::new(
-        ControlledPeerBackend {
-            caps: load_caps_profile("webrtc_h264_verified"),
-            answer_provider: "openai".into(),
-            answer_sdp: ANSWER_SDP_H264_RECV.into(),
-            captured_requests: Arc::new(Mutex::new(Vec::new())),
-            stopped: Arc::new(AtomicBool::new(false)),
-            video_stop_calls: Arc::new(AtomicUsize::new(0)),
-            video_pause_calls: Arc::new(AtomicUsize::new(0)),
-            last_stop_reason: Arc::new(Mutex::new(None)),
-            congest_stop_gate: None,
-            server_utterances: Mutex::new(None),
-            server_video_events: Mutex::new(None),
-        }
-        .with_utterances(utt_rx),
-    );
+    let peer = Arc::new(ControlledPeerBackend::h264().with_utterances(utt_rx));
     let state = test_state(peer.clone()).await;
     let app = router(state.clone());
     let session = open_session_for_agent(&state, "voxy").await.unwrap();
@@ -727,14 +780,31 @@ async fn video_share_does_not_regress_jpeg_upload_transcripts_sse_interrupt_or_h
     assert_eq!(u1_status, StatusCode::ACCEPTED);
     let run_id = u1["runId"].as_str().unwrap().to_owned();
 
-    // Server transcript pump also dispatches cleanly while video share is active.
+    // Retrying the client request and receiving the same final transcript
+    // from the peer must not enqueue two more turns.
+    let (_, retry, _) = send_json(
+        &app,
+        "POST",
+        &format!("{path}/utterances"),
+        Some(json!({"text":"Describe the viewport","utteranceId":"utt_reg_1","final":true})),
+    )
+    .await;
+    assert_eq!(retry["runId"], run_id);
+    utt_tx.send("Describe the viewport".into()).unwrap();
     utt_tx.send("Count selected meshes".into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
+    let call = state.live_calls.calls.lock().await[&call_id].clone();
+    timeout(Duration::from_secs(4), async {
         loop {
-            if state.store.list_tasks().await.unwrap().len() >= 2 {
+            if call
+                .queued_runs
+                .lock()
+                .await
+                .iter()
+                .any(|run| run.prompt_preview == "Count selected meshes")
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -768,6 +838,15 @@ async fn video_share_does_not_regress_jpeg_upload_transcripts_sse_interrupt_or_h
     assert_eq!(stop_status, StatusCode::OK);
     assert_eq!(stop_body["liveVideo"]["state"], "stopped");
     let tasks = state.store.list_tasks().await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    for task in &tasks {
+        let context = task.context.as_ref().unwrap();
+        assert_eq!(context["attrs"]["call_id"], call_id);
+        let raw = context.to_string();
+        assert!(
+            !raw.contains("share_reg_01") && !raw.contains("m=video") && !raw.contains("liveVideo")
+        );
+    }
     let second_task = tasks.iter().find(|t| t.id != run_id).unwrap();
     assert_eq!(second_task.status, "queued");
     assert!(!peer.stopped.load(Ordering::SeqCst));
@@ -810,56 +889,56 @@ async fn video_share_does_not_regress_jpeg_upload_transcripts_sse_interrupt_or_h
     .unwrap()
     .unwrap();
     let sse_raw = String::from_utf8_lossy(&sse_bytes);
-    assert!(sse_raw.contains("event: live.video.negotiated"));
-    assert!(sse_raw.contains("event: live.interrupted"));
-    assert!(sse_raw.contains("event: live.video.stopped"));
-    assert!(sse_raw.contains("event: live.closed"));
+    let ids: Vec<u64> = sse_raw
+        .lines()
+        .filter_map(|line| line.strip_prefix("id: "))
+        .map(|id| id.parse().unwrap())
+        .collect();
+    assert!(!ids.is_empty() && ids.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    assert_eq!(sse_raw.matches("event: live.transcript.done").count(), 2);
+    for name in [
+        "live.video.negotiated",
+        "live.interrupted",
+        "live.video.stopped",
+        "live.closed",
+    ] {
+        assert_eq!(sse_raw.matches(&format!("event: {name}")).count(), 1);
+    }
     assert!(!sse_raw.contains("v=0"));
     assert!(!sse_raw.contains("ice-pwd"));
     assert!(!sse_raw.contains("windowHandle"));
     assert!(!sse_raw.contains("grantSecret"));
 }
 
-#[test]
-fn sdp_video_parser_keeps_audio_direction_isolated_from_video() {
-    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=recvonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=rtpmap:98 VP8/90000\r\n";
-    let sec = video::parse_sdp_video_section(sdp).expect("video section present");
-    assert_eq!(sec.port, 9);
-    // Audio's `a=recvonly` must not leak into video; RFC 4566 default is sendrecv.
-    assert_eq!(sec.direction, video::VideoDirection::SendRecv);
-    // Payload type 98 is not listed on the m=video line, so only H264 is accepted.
-    assert_eq!(sec.codecs, vec!["H264".to_string()]);
-
-    let session_inactive = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=inactive\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n";
-    let err = video::validate_answer_sdp_for_video(session_inactive, "H264")
-        .expect_err("session-level inactive must reject video");
-    assert_eq!(err.code(), "live_video_inactive");
+#[tokio::test]
+async fn sdp_video_parser_keeps_audio_direction_isolated_from_video() {
+    let mut offer = guards::video_offer();
+    // The audio direction does not override the default sendrecv on video.
+    let sdp = OFFER_SDP_H264
+        .replace("a=sendrecv", "a=recvonly")
+        .replace("a=sendonly", "a=rtpmap:98 VP8/90000");
+    offer["sdp"] = json!(sdp);
+    let peer = Arc::new(ControlledPeerBackend::h264());
+    let app = router(test_state(peer.clone()).await);
+    let (status, _, _) =
+        send_json(&app, "POST", "/api/v1/live/sessions", Some(offer.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    // An unlisted payload cannot establish codec support.
+    offer["sdp"] = json!(sdp
+        .replace("H264/90000", "VP8/90000")
+        .replace("98 VP8", "98 H264"));
+    let (_, err, _) = send_json(&app, "POST", "/api/v1/live/sessions", Some(offer.clone())).await;
+    assert_eq!(err["code"], "live_video_codec_mismatch");
+    offer["sdp"] = json!(sdp.replace("t=0 0", "t=0 0\r\na=inactive"));
+    let (_, err, _) = send_json(&app, "POST", "/api/v1/live/sessions", Some(offer)).await;
+    assert_eq!(err["code"], "live_video_inactive");
+    assert_eq!(peer.captured_requests.lock().await.len(), 1);
 }
 
 #[tokio::test]
 async fn concurrent_double_stop_returns_idempotent_duplicate_response() {
     let stop_gate = Arc::new(tokio::sync::Notify::new());
-    let base = ControlledPeerBackend::new(
-        load_caps_profile("webrtc_h264_verified"),
-        "openai",
-        ANSWER_SDP_H264_RECV,
-    );
-    let peer = Arc::new(
-        ControlledPeerBackend {
-            caps: base.caps.clone(),
-            answer_provider: base.answer_provider.clone(),
-            answer_sdp: base.answer_sdp.clone(),
-            captured_requests: base.captured_requests.clone(),
-            stopped: base.stopped.clone(),
-            video_stop_calls: base.video_stop_calls.clone(),
-            video_pause_calls: base.video_pause_calls.clone(),
-            last_stop_reason: base.last_stop_reason.clone(),
-            congest_stop_gate: None,
-            server_utterances: Mutex::new(None),
-            server_video_events: Mutex::new(None),
-        }
-        .with_congested_stop(stop_gate.clone()),
-    );
+    let peer = Arc::new(ControlledPeerBackend::h264().with_congested_stop(stop_gate.clone()));
     let state = test_state(peer.clone()).await;
     let app = router(state.clone());
 
@@ -958,22 +1037,7 @@ async fn concurrent_pause_and_stop_or_revoke_never_resurrects_binding() {
     for action in ["stop", "revoke"] {
         for iter in 0..16 {
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-            let peer = Arc::new(
-                ControlledPeerBackend {
-                    caps: load_caps_profile("webrtc_h264_verified"),
-                    answer_provider: "openai".into(),
-                    answer_sdp: ANSWER_SDP_H264_RECV.into(),
-                    captured_requests: Arc::new(Mutex::new(Vec::new())),
-                    stopped: Arc::new(AtomicBool::new(false)),
-                    video_stop_calls: Arc::new(AtomicUsize::new(0)),
-                    video_pause_calls: Arc::new(AtomicUsize::new(0)),
-                    last_stop_reason: Arc::new(Mutex::new(None)),
-                    congest_stop_gate: None,
-                    server_utterances: Mutex::new(None),
-                    server_video_events: Mutex::new(None),
-                }
-                .with_video_events(ev_rx),
-            );
+            let peer = Arc::new(ControlledPeerBackend::h264().with_video_events(ev_rx));
             let state = test_state(peer).await;
             let app = router(state.clone());
             let share_id = format!("share_race_{action}_{iter}");
@@ -1044,8 +1108,10 @@ async fn concurrent_pause_and_stop_or_revoke_never_resurrects_binding() {
                     send_json(&app2, "PATCH", &path2, Some(stop_patch)).await
                 }
             );
-            // Allow the peer event task to drain any queued event.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Monitor teardown is the barrier for any queued peer event.
+            timeout(Duration::from_secs(2), ev_tx.closed())
+                .await
+                .unwrap();
 
             assert_eq!(
                 stop_res.0,
@@ -1085,14 +1151,15 @@ async fn concurrent_pause_and_stop_or_revoke_never_resurrects_binding() {
             }
 
             // Send a late peer paused event after closure and verify it is ignored.
-            let _ = ev_tx.send(video::LiveVideoPeerEvent {
-                share_id: share_id.clone(),
-                generation: 1,
-                event: "paused".into(),
-                state: Some("paused".into()),
-                reason: Some("late_peer_paused".into()),
-            });
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(ev_tx
+                .send(video::LiveVideoPeerEvent {
+                    share_id: share_id.clone(),
+                    generation: 1,
+                    event: "paused".into(),
+                    state: Some("paused".into()),
+                    reason: Some("late_peer_paused".into()),
+                })
+                .is_err());
 
             let (_, view, _) = send_json(&app, "GET", &path, None).await;
             assert_eq!(view["liveVideo"]["state"], "stopped");

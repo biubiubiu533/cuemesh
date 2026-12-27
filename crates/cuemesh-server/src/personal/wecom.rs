@@ -520,11 +520,9 @@ pub(crate) async fn probe_wecom_credentials(bot_id: &str, secret: &str) -> Wecom
                 errmsg: if ok {
                     None
                 } else {
-                    Some(
-                        errmsg.unwrap_or_else(|| {
-                            format!("WeCom rejected credentials (errcode={errcode:?})")
-                        }),
-                    )
+                    Some(errmsg.unwrap_or_else(|| {
+                        format!("WeCom rejected credentials (errcode={errcode:?})")
+                    }))
                 },
                 ws_url,
                 latency_ms,
@@ -605,13 +603,18 @@ async fn run_personal_wecom_connector(
                         if frame.pointer("/headers/req_id").and_then(Value::as_str)
                             == Some(sub_req_id.as_str())
                         {
-                            let errcode = frame.get("errcode").and_then(Value::as_i64).unwrap_or(-1);
+                            let errcode =
+                                frame.get("errcode").and_then(Value::as_i64).unwrap_or(-1);
                             let errmsg = frame
                                 .get("errmsg")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            return Some((errcode, errmsg));
+                            return Some((
+                                errcode,
+                                errmsg,
+                                crate::live_updates::bridge_interval(&frame),
+                            ));
                         }
                     }
                     Message::Ping(payload) => writer.send(Message::Pong(payload)).await.ok()?,
@@ -623,8 +626,8 @@ async fn run_personal_wecom_connector(
         })
         .await;
 
-        match ack {
-            Ok(Some((0, _))) => {
+        let ping_interval = match ack {
+            Ok(Some((0, _, interval))) => {
                 retry_delay = Duration::from_secs(2);
                 update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
                     s.ws_connected = true;
@@ -632,8 +635,9 @@ async fn run_personal_wecom_connector(
                     s.last_connected_at = Some(now());
                     s.last_error = None;
                 });
+                interval
             }
-            Ok(Some((code, msg))) => {
+            Ok(Some((code, msg, _))) => {
                 update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
                     s.ws_connected = false;
                     s.ws_state = "auth_failed".to_string();
@@ -657,13 +661,12 @@ async fn run_personal_wecom_connector(
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
                 continue;
             }
-        }
+        };
 
         let replies = ReplyWindow::new();
         let lease = replies.lease(&shutdown_rx);
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
-        heartbeat.tick().await;
+        let mut heartbeat = crate::live_updates::bridge_heartbeat(ping_interval);
 
         loop {
             tokio::select! {
@@ -778,10 +781,7 @@ async fn handle_personal_wecom_frame(
     let Some(event_id) = body.get("msgid").and_then(Value::as_str) else {
         return;
     };
-    let Some(request_id) = frame
-        .pointer("/headers/req_id")
-        .and_then(Value::as_str)
-    else {
+    let Some(request_id) = frame.pointer("/headers/req_id").and_then(Value::as_str) else {
         return;
     };
 
@@ -1039,7 +1039,8 @@ pub(crate) async fn begin_wecom_scan_install(
                     let status = resp.status();
                     if !status.is_success() {
                         generate_error = Some("generate_failed".to_string());
-                        error_detail = Some(format!("WeCom /ai/qc/generate returned HTTP {status}"));
+                        error_detail =
+                            Some(format!("WeCom /ai/qc/generate returned HTTP {status}"));
                     } else if let Ok(val) = resp.json::<Value>().await {
                         let data = val.get("data").unwrap_or(&val);
                         if let (Some(sc), Some(au)) = (
@@ -1439,11 +1440,9 @@ pub(crate) async fn register_wecom_byo(
     if req.verify && mode == "aibot_longconn" {
         let probe = probe_wecom_credentials(&req.bot_id, &req.secret).await;
         if !probe.ok {
-            return Err(ServerError::InvalidRequest(
-                probe
-                    .errmsg
-                    .unwrap_or_else(|| "WeCom credentials verification failed".to_string()),
-            ));
+            return Err(ServerError::InvalidRequest(probe.errmsg.unwrap_or_else(
+                || "WeCom credentials verification failed".to_string(),
+            )));
         }
         probe_result = Some(probe);
     }

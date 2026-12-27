@@ -416,13 +416,16 @@ async fn reconnecting_sidebar_replays_from_cursor_without_duplicate_admission() 
     )
     .await;
     assert_eq!(sse_status, StatusCode::OK);
-    let frame_events: Vec<&str> = frames.iter().map(|f| f.event.as_str()).collect();
+    let (control_frames, data_frames): (Vec<_>, Vec<_>) =
+        frames.iter().partition(|f| f.event == "live.config");
+    assert_eq!(control_frames.len(), 1);
+    let frame_events: Vec<&str> = data_frames.iter().map(|f| f.event.as_str()).collect();
     assert_eq!(
         frame_events,
         vec!["message.created", "prompt.started", "prompt.completed"]
     );
     let mut prev_id = cursor;
-    for frame in &frames {
+    for frame in &data_frames {
         let seq: i64 = frame.id.as_deref().unwrap().parse().unwrap();
         assert!(seq > prev_id);
         prev_id = seq;

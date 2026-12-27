@@ -140,15 +140,17 @@ pub(crate) fn migrate_in(connection: &Connection) -> Result<(), PersistError> {
 }
 
 fn ensure_search_text_column(connection: &Connection) -> Result<bool, PersistError> {
-    let exists = match connection {
-        Connection::Sqlite(_) => connection.query_row(
+    let exists = if connection.sqlite().is_some() {
+        connection.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('issue_records') WHERE name='search_text'",
-            params![], |row| row.get::<i64>(0),
-        )? > 0,
-        Connection::Postgres(_) => connection.query_row(
+            params![],
+            |row| row.get::<i64>(0),
+        )? > 0
+    } else {
+        connection.query_row(
             "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='issue_records' AND column_name='search_text'",
             params![], |row| row.get::<i64>(0),
-        )? > 0,
+        )? > 0
     };
     if !exists {
         connection.execute(

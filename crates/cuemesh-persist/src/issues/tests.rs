@@ -6,7 +6,7 @@ use std::cell::RefCell;
 thread_local! { static STATEMENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
 
 fn setup() -> Connection {
-    let connection = Connection::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
+    let connection = Connection::sqlite_connection(rusqlite::Connection::open_in_memory().unwrap());
     connection.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE workspace_settings(key TEXT PRIMARY KEY,revision INTEGER,value TEXT);
         CREATE TABLE approvals(id TEXT PRIMARY KEY,session_id TEXT,run_id TEXT,status TEXT,summary TEXT,created_at TEXT,decided_at TEXT,decided_by TEXT);").unwrap();
@@ -372,7 +372,7 @@ fn retention_preserves_newest_ids_for_tied_timestamps() {
 
 fn traced<T>(db: &mut Connection, operation: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
     STATEMENTS.with(|v| v.borrow_mut().clear());
-    if let Connection::Sqlite(sqlite) = db {
+    if let Some(sqlite) = db.sqlite() {
         sqlite.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             Some(|event| {
@@ -383,7 +383,7 @@ fn traced<T>(db: &mut Connection, operation: impl FnOnce(&Connection) -> T) -> (
         );
     }
     let value = operation(db);
-    if let Connection::Sqlite(sqlite) = db {
+    if let Some(sqlite) = db.sqlite() {
         sqlite.trace_v2(TraceEventCodes::empty(), None);
     }
     let statements = STATEMENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));

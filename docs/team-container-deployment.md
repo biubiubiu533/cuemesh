@@ -24,7 +24,9 @@ forwarding an identity header or enabling sync turns on tenant isolation.
 **Baseline.** The [Containerfile](../Containerfile) runs `cuemesh` as UID
 10001. Keep `/var/lib/cuemesh` writable and persistent. The default database
 is `/var/lib/cuemesh/data/cuemesh.db`. Mount operator-controlled manifests
-at `/app/manifests`. Keep their credentials and any account encryption key
+at `/app/manifests`. The CLI reads and writes the account registry in
+`$CUEMESH_HOME/accounts`. An explicit `CUEMESH_ACCOUNTS_DIR` takes precedence.
+Use separate directories for separate homes. Keep their credentials and any account encryption key
 outside the image and checkout. Back up the volume and encryption keys
 separately. Test a restore before onboarding users.
 
@@ -42,6 +44,15 @@ at an authenticated proxy before accepting remote traffic. Do not expose the
 owner token to browsers or place it in a query string. See the
 [PostgreSQL guide](postgresql.md) for a central database. Keep the volume
 even when the main database is remote.
+
+**Upgrading an older service.** Older builds could write to a profile-level
+`.cuemesh/accounts` even with a custom home. Stop the old service and back
+up the entire account directory before migrating. Check the registry against
+the expected account list and verify its ownership. Point
+`CUEMESH_ACCOUNTS_DIR` at that verified location or copy the complete directory
+to the new home. Never provision an existing user's ID over an unregistered
+data directory. Restore missing or inconsistent registration data from a
+trusted backup first.
 
 **Additional features.** Verify tenant-scoped PostgreSQL, migration and
 quotas against [#173](https://github.com/dcc-mcp/cuemesh/issues/173).
