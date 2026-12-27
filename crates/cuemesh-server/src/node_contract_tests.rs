@@ -18,6 +18,9 @@ use tower::ServiceExt;
 
 const OWNER_TOKEN: &str = "context-owner-token";
 
+#[path = "run_control/owner_tests.rs"]
+mod run_control_owner_tests;
+
 async fn insert_running_task(state: &AppState, run_id: &str) {
     let ts = crate::now();
     let lease_until = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
@@ -41,6 +44,7 @@ async fn insert_running_task(state: &AppState, run_id: &str) {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             options_json: None,
             context: None,
             prompt: "verify run approval".into(),

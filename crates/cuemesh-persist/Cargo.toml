@@ -15,13 +15,14 @@ futures-executor = "0.3"
 native-tls = "0.2"
 postgres = "0.19.14"
 postgres-native-tls = "0.5.3"
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+tempfile = "3"
 tokio.workspace = true
 url = "2"
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["trace"] }
-tempfile = "3"

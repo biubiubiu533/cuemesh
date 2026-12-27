@@ -1,12 +1,16 @@
+pub mod artifact_catalog;
 pub mod backup;
 mod bots;
 pub mod coding_thread;
 pub mod context_index;
 pub mod history_embeddings;
 pub mod live;
+pub use sync::hybrid;
 mod local_model;
 pub use local_model::local_agent_model;
 mod db;
+mod deployment;
+pub use deployment::{deployment_key, stage_session_project};
 mod feed;
 mod subscription_migration;
 mod subscriptions;
@@ -21,6 +25,7 @@ pub use sync::{
     SyncRecord, SyncResult, SyncRole, SyncStatus, MAX_CHANGE_PAGE_BYTES,
 };
 
+pub mod external_wakes;
 mod goals;
 mod handoff;
 pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};
@@ -31,19 +36,23 @@ pub mod memory_fts;
 mod notification;
 mod postgres_store;
 pub mod provenance;
+pub mod quota;
 mod reconciliation;
 mod resume;
+pub mod run_control;
 mod sqlite_migration;
 mod steer;
 pub use steer::{SteerInput, SteerStore};
+pub mod task_checkpoints;
 mod turns;
 mod usage;
+pub mod user_tasks;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use goals::{Admission, Goal, GoalLimits, GoalUsage, GOAL_LIMIT_ERROR};
 pub use inbox::{InboxEdit, InboxFilter};
 pub use lineage::{RunLink, ABANDON, REQUEST_CANCEL};
-pub use postgres_store::PostgresStore;
+pub use postgres_store::{ImportReport, PostgresStore};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -103,10 +112,51 @@ pub struct RunCheckpoint {
     pub value: Value,
 }
 
+/// Trusted account administration, separate from normal tenant operations.
+/// A local store uses a different file for each account and has no such handle.
 #[async_trait]
-pub trait Store: work::WorkStore + SteerStore + Send + Sync {
+pub trait TenantStorage: Send + Sync {
+    fn validate_role(&self) -> Result<(), PersistError>;
+    /// Only a verified hub grant may project the operator's central memory
+    /// tables. This capability cannot be used as an ordinary account store.
+    fn hub_memories(
+        &self,
+        binding: &hybrid::Binding,
+        team: hybrid::TeamAccess,
+    ) -> Result<Arc<dyn hybrid::HybridStore>, PersistError>;
+    async fn open_tenant(
+        &self,
+        principal: &cuemesh_core::platform::Principal,
+    ) -> Result<Arc<dyn Store>, PersistError>;
+    async fn purge_tenant(&self, tenant: &str) -> Result<(), PersistError>;
+}
+
+#[async_trait]
+pub trait Store:
+    work::WorkStore
+    + SteerStore
+    + hybrid::HybridStore
+    + external_wakes::ExternalWakeStore
+    + task_checkpoints::CheckpointStore
+    + user_tasks::UserTaskStore
+    + run_control::ControlStore
+    + Send
+    + Sync
+{
     /// Local write notifications; remote writers are reconciled on a slow idle tick.
     fn event_topics(&self) -> Option<live::Topics<()>> {
+        None
+    }
+
+    /// Local deployments keep the existing account-private sidecar files.
+    fn artifact_catalog(
+        &self,
+        _space: artifact_catalog::Space,
+    ) -> Option<artifact_catalog::Catalog> {
+        None
+    }
+
+    fn tenants(&self) -> Option<&dyn TenantStorage> {
         None
     }
 
@@ -401,6 +451,13 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         task: &TaskRecord,
         message: &MessageRecord,
     ) -> Result<bool, PersistError>;
+    /// Record a completed or uncertain provider send. This is evidence,
+    /// never permission to start an action while the run is taken over.
+    async fn record_sent_prompt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError>;
     async fn append_prompt_delta(
         &self,
         task: &TaskRecord,
@@ -456,7 +513,30 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         lease_until: &str,
         lease_owner: &str,
         exclude_runtimes: &[String],
-    ) -> Result<Option<TaskRecord>, PersistError>;
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        Ok(self
+            .claim_scheduled(now, lease_until, lease_owner, exclude_runtimes, None)
+            .await?
+            .map(|(task, _)| task))
+    }
+
+    async fn claim_scheduled(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_runtimes: &[String],
+        limits: Option<quota::Limits>,
+    ) -> Result<Option<(TaskRecord, quota::Subject)>, PersistError>;
+
+    async fn admit_quota(
+        &self,
+        subject: &quota::Subject,
+        resource: quota::Resource,
+        limits: quota::Limits,
+        utc_seconds: i64,
+    ) -> Result<Option<quota::Rejection>, PersistError>;
+
     /// Synchronize `waiting_for_runtime_capacity` across eligible queued/retry_wait tasks
     /// for the currently saturated runtime/agent keys and return their ordered task ids.
     async fn sync_waiting_for_runtime_capacity(
@@ -701,6 +781,8 @@ pub struct RelationalStore {
 pub type SqliteStore = RelationalStore;
 
 impl RelationalStore {
+    pub const SCHEMA_VERSION: usize = sqlite_migration::SCHEMA_VERSION;
+
     fn from_connection(connection: Connection, reads: Option<ReadPool>) -> Self {
         Self {
             events: connection.events.clone(),
@@ -1429,7 +1511,12 @@ impl Store for RelationalStore {
         task: &TaskRecord,
         message: &MessageRecord,
     ) -> Result<bool, PersistError> {
-        turns::stage_attempt(&mut *self.connection()?, task, message, false)
+        turns::stage_attempt(
+            &mut *self.connection()?,
+            task,
+            message,
+            turns::PromptStage::Prepare,
+        )
     }
 
     async fn start_prompt_attempt(
@@ -1437,7 +1524,25 @@ impl Store for RelationalStore {
         task: &TaskRecord,
         message: &MessageRecord,
     ) -> Result<bool, PersistError> {
-        turns::stage_attempt(&mut *self.connection()?, task, message, true)
+        turns::stage_attempt(
+            &mut *self.connection()?,
+            task,
+            message,
+            turns::PromptStage::BeforeSend,
+        )
+    }
+
+    async fn record_sent_prompt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        turns::stage_attempt(
+            &mut *self.connection()?,
+            task,
+            message,
+            turns::PromptStage::AlreadySent,
+        )
     }
 
     async fn append_prompt_delta(
@@ -1447,24 +1552,8 @@ impl Store for RelationalStore {
     ) -> Result<bool, PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if turns::active_task(&transaction, task, &event.created_at)?.as_deref() != Some("running")
-        {
+        if !turns::append_delta(&transaction, task, event, &event.created_at)? {
             return Ok(false);
-        }
-        turns::write_event(&transaction, event)?;
-        notification::runtime_request(&transaction, task, event)?;
-        match event.event_type.as_str() {
-            "prompt.approval.requested" => handoff::transition(
-                &transaction,
-                task,
-                "needs_input",
-                Some(&event.id),
-                &event.created_at,
-            )?,
-            "prompt.approval.resolved" => {
-                handoff::transition(&transaction, task, "running", None, &event.created_at)?
-            }
-            _ => {}
         }
         transaction.commit()?;
         Ok(true)
@@ -1523,8 +1612,22 @@ impl Store for RelationalStore {
 
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
+        // Explicit workers own an attempt from creation. Insert its immutable
+        // snapshot and receipt atomically, without a prompt or a scheduler lease.
+        if task.kind == "node_execution" && task.deployment_admission.is_some() {
+            let transaction = connection.begin(true)?;
+            turns::insert_task(&transaction, task)?;
+            deployment::claim(
+                &transaction,
+                &mut task.clone(),
+                task.attempts,
+                task.lease_generation,
+            )?;
+            transaction.commit()?;
+            return Ok(());
+        }
         connection.execute(
-            &format!("INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason, notify_outcome=excluded.notify_outcome"),
+            &format!("INSERT INTO tasks({TASK_COLUMNS}, notify_outcome, quota_subject) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23, ?24) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason, notify_outcome=excluded.notify_outcome"),
             params![
                 task.id,
                 task.session_id,
@@ -1549,6 +1652,7 @@ impl Store for RelationalStore {
                 task.context,
                 task.waiting_reason,
                 notification::outcome(&connection, task, None)?,
+                quota::Subject::current().as_str(),
             ],
         )?;
         Ok(())
@@ -1790,24 +1894,38 @@ impl Store for RelationalStore {
             .await
     }
 
-    async fn claim_next_task_excluding(
+    async fn admit_quota(
+        &self,
+        subject: &quota::Subject,
+        resource: quota::Resource,
+        limits: quota::Limits,
+        utc_seconds: i64,
+    ) -> Result<Option<quota::Rejection>, PersistError> {
+        quota::admit(&*self.connection()?, subject, resource, limits, utc_seconds)
+    }
+
+    async fn claim_scheduled(
         &self,
         now: &str,
         lease_until: &str,
         lease_owner: &str,
         exclude_runtimes: &[String],
-    ) -> Result<Option<TaskRecord>, PersistError> {
+        limits: Option<quota::Limits>,
+    ) -> Result<Option<(TaskRecord, quota::Subject)>, PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         turns::recover_expired(&transaction, now)?;
         steer::schedule_followups(&transaction, now)?;
         let _ = sync_capacity_waiting_in(&transaction, now, exclude_runtimes)?;
+        if let Some(limits) = limits {
+            quota::refresh_waiting(&transaction, now, limits)?;
+        }
         let exclude: Vec<&str> = exclude_runtimes
             .iter()
             .map(String::as_str)
             .filter(|item| !item.is_empty())
             .collect();
-        let sql = claim_ready_task_sql(exclude.len());
+        let sql = claim_ready_task_sql(exclude.len(), limits);
         let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
             Box::new(now.to_owned()),
             Box::new(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.to_owned()),
@@ -1817,12 +1935,24 @@ impl Store for RelationalStore {
         }
         let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
         let task = transaction
-            .query_row(&sql, refs.as_slice(), task_from_row)
+            .query_row(&sql, refs.as_slice(), |row| {
+                Ok((
+                    task_from_row(row)?,
+                    quota::Subject::restored(row.named("quota_subject")?),
+                ))
+            })
             .optional()?;
-        let Some(mut task) = task else {
+        let Some((mut task, subject)) = task else {
             transaction.commit()?;
             return Ok(None);
         };
+        // A resource can be detached, revoked or reset after wake admission,
+        // including while the scheduler is waiting for a runtime slot.
+        if !external_wakes::claimable(&transaction, &task)? {
+            turns::cancel_one(&transaction, &task.id, now)?;
+            transaction.commit()?;
+            return Ok(None);
+        }
         // ADR 0007: a tree that already reached its goal admits nothing more.
         // Checked in the claim transaction so two workers cannot both slip under.
         if let Some(reason) = goals::enforce(&transaction, &task, now)? {
@@ -1841,7 +1971,11 @@ impl Store for RelationalStore {
              waiting_reason = NULL WHERE id = ?6",
             params![attempts, lease_until, lease_owner, now, generation, task.id],
         )?;
+        deployment::claim(&transaction, &mut task, attempts, generation)?;
         handoff::transition(&transaction, &task, "running", None, now)?;
+        if limits.is_some() {
+            quota::record_dispatch(&transaction, &subject)?;
+        }
         transaction.commit()?;
         task.status = "running".to_string();
         task.attempts = attempts;
@@ -1851,7 +1985,7 @@ impl Store for RelationalStore {
         task.worker_id = Some(lease_owner.to_string());
         task.updated_at = now.to_string();
         task.waiting_reason = None;
-        Ok(Some(task))
+        Ok(Some((task, subject)))
     }
 
     async fn sync_waiting_for_runtime_capacity(
@@ -1959,6 +2093,7 @@ impl Store for RelationalStore {
         if read_settings(&transaction, &key)?.0 != revision {
             return Err(PersistError::StaleRevision);
         }
+        task_checkpoints::record_team(&transaction, task, at, &checkpoint)?;
         transaction.execute(
             "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
              ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
@@ -2226,18 +2361,9 @@ impl Store for RelationalStore {
     ) -> Result<bool, PersistError> {
         let connection = self.connection()?;
         let transaction = connection.begin(true)?;
-        let changed = transaction.execute(
-            "UPDATE approvals SET status=?1, decided_at=?2, decided_by=?3 WHERE id=?4 AND status='pending'",
-            params![approval.status, approval.decided_at, approval.decided_by, approval.id],
-        )?;
-        if changed == 1 {
-            transaction.execute(
-                "DELETE FROM issue_approval_links WHERE approval_id=?1",
-                [&approval.id],
-            )?;
-        }
+        let changed = run_control::decide_pending_in(&transaction, approval)?;
         transaction.commit()?;
-        Ok(changed == 1)
+        Ok(changed)
     }
 
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError> {
@@ -2419,6 +2545,7 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         thread_id: row.get(5)?,
         worker_id: row.get(6)?,
         execution_dir: row.get(7)?,
+        deployment_admission: None,
         prompt: row.get(8)?,
         status: row.get(9)?,
         attempts: row.get(10)?,
@@ -2441,10 +2568,11 @@ const READY_TASK_WHERE: &str = "status IN ('queued', 'retry_wait') AND attempts 
     AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
         AND t.status IN ('failed','cancelled') AND t.last_error=?2
         AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
+    AND NOT EXISTS (SELECT 1 FROM run_takeovers h WHERE h.run_id=ready.id)
     AND (ready.source<>'handoff_wake' OR (
         NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
         AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
-            AND b.status IN ('running','cancel_requested'))))
+            AND b.status IN ('running','cancel_requested','needs_reconciliation'))))
     AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
         AND (blocker.status IN ('running', 'cancel_requested') OR
             ((blocker.status = 'retry_wait' OR (blocker.status = 'queued' AND blocker.run_after <= ?1))
@@ -2476,19 +2604,20 @@ fn numbered_placeholders(start_index: usize, count: usize) -> String {
         .join(", ")
 }
 
-fn claim_ready_task_sql(exclude_count: usize) -> String {
-    if exclude_count == 0 {
-        return format!(
-            "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE {READY_TASK_WHERE}
-             ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
-        );
-    }
-    let placeholders = numbered_placeholders(3, exclude_count);
+fn claim_ready_task_sql(exclude_count: usize, limits: Option<quota::Limits>) -> String {
+    let filter = if exclude_count == 0 {
+        String::new()
+    } else {
+        let placeholders = numbered_placeholders(3, exclude_count);
+        format!(
+            "AND ready.agent_id NOT IN ({placeholders})
+                 AND {TASK_CONTEXT_RUNTIME_SQL} NOT IN ({placeholders})"
+        )
+    };
+    let order = limits.map_or_else(|| " ORDER BY ".into(), quota::fair_order);
     format!(
-        "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE {READY_TASK_WHERE}
-         AND ready.agent_id NOT IN ({placeholders})
-         AND {TASK_CONTEXT_RUNTIME_SQL} NOT IN ({placeholders})
-         ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+        "SELECT {TASK_COLUMNS}, quota_subject FROM tasks AS ready WHERE {READY_TASK_WHERE}
+         {filter} {order} run_after ASC, created_at ASC, id ASC LIMIT 1"
     )
 }
 
@@ -2860,6 +2989,7 @@ mod tests {
                 thread_id: Some("thread".to_string()),
                 worker_id: None,
                 execution_dir: None,
+                deployment_admission: None,
                 options_json: None,
                 context: None,
                 prompt: "hello".to_string(),
@@ -2944,6 +3074,7 @@ mod tests {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "Workflow".into(),
             options_json: None,
             context: Some(serde_json::json!({"instance_id":"blender-a"})),
@@ -3108,6 +3239,7 @@ mod tests {
                 thread_id: Some(id.into()),
                 worker_id: None,
                 execution_dir: None,
+                deployment_admission: None,
                 prompt: "edit scene".into(),
                 options_json: None,
                 context: Some(attrs),
@@ -3272,6 +3404,7 @@ mod tests {
                         thread_id: None,
                         worker_id: None,
                         execution_dir: None,
+                        deployment_admission: None,
                         options_json: None,
                         context: None,
                     },
@@ -3326,7 +3459,7 @@ mod tests {
     #[tokio::test]
     async fn claim_excluding_preserves_session_fifo_filters_context_runtime_and_clears_on_cancel() {
         // Verify generated SQL translates cleanly for PostgreSQL with zero unnumbered `?`.
-        assert!(!db::pg_sql(&claim_ready_task_sql(2)).contains('?'));
+        assert!(!db::pg_sql(&claim_ready_task_sql(2, None)).contains('?'));
         assert!(!db::pg_sql(&waiting_ready_task_sql(2)).contains('?'));
 
         let store = SqliteStore::open_memory().unwrap();
@@ -3455,6 +3588,7 @@ mod tests {
             thread_id: Some("session".into()),
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "inspect".into(),
             options_json: Some(json!({"model": "sonnet"}).to_string()),
             context: None,
@@ -3588,6 +3722,7 @@ mod tests {
             thread_id: Some("session".into()),
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "inspect".into(),
             options_json: None,
             context: None,

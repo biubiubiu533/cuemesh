@@ -118,14 +118,14 @@ pub(crate) fn isolate_viewer_credentials(state: &AppState, headers: &mut HeaderM
     }
 }
 
-/// Ok(false) means the existing local / static authentication path owns
-/// this request. An explicit failed bearer never returns Ok(false).
+/// None delegates to local/static authentication. A failed bearer always
+/// returns an error. Successful mappings use the common admission middleware.
 pub(crate) async fn scope_request(
     state: &AppState,
     request: &mut Request<Body>,
-) -> Result<bool, ServerError> {
+) -> Result<Option<(AppState, Principal)>, ServerError> {
     if state.identity.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let headers = request.headers();
     let explicit = credential_count(headers);
@@ -146,7 +146,7 @@ pub(crate) async fn scope_request(
         {
             return Err(ServerError::Unauthorized);
         }
-        return Ok(false);
+        return Ok(None);
     }
     if explicit > 1 {
         return Err(ServerError::Unauthorized);
@@ -155,7 +155,7 @@ pub(crate) async fn scope_request(
         || has_api_token(state, headers)
         || extract_account_credential(headers).is_some()
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     let principal = authenticate(state, headers).await?;
@@ -184,9 +184,5 @@ pub(crate) async fn scope_request(
     if let Some(auth) = request.headers_mut().get_mut(header::AUTHORIZATION) {
         auth.set_sensitive(true);
     }
-    request.extensions_mut().insert(principal);
-    request
-        .extensions_mut()
-        .insert(accounts::ScopedAppState(scoped));
-    Ok(true)
+    Ok(Some((scoped, principal)))
 }

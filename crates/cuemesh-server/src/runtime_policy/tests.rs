@@ -8,18 +8,6 @@ use tower::ServiceExt;
 
 const OWNER_TOKEN: &str = "policy-test-owner-token";
 
-fn resolve_test_python() -> String {
-    if let Ok(out) = std::process::Command::new("python")
-        .arg("--version")
-        .output()
-    {
-        if out.status.success() {
-            return "python".into();
-        }
-    }
-    "python3".into()
-}
-
 fn build_app_state(dir: &std::path::Path, yaml: &str) -> (AppState, Arc<SqliteStore>) {
     std::fs::write(dir.join("team.cuemesh.yaml"), yaml).unwrap();
     let dir_obj = Directory::new(ManifestSet::load(dir).unwrap());
@@ -252,7 +240,7 @@ for raw in sys.stdin:
 "#,
     )
     .unwrap();
-    let python = resolve_test_python();
+    let python = crate::agent_env::fixture_python();
     let yaml = format!(
         r#"
 apiVersion: cuemesh.dev/v1
@@ -333,6 +321,7 @@ agents:
     }))
     .unwrap();
     let out = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
         None,
         None,
         &entry_a,
@@ -407,6 +396,7 @@ agents:
         .await
         .unwrap());
     let _ = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
         None,
         None,
         &entry_a,
@@ -470,6 +460,7 @@ agents:
         .await
         .unwrap());
     let _ = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
         None,
         None,
         &entry_a,
@@ -540,6 +531,7 @@ agents:
     }))
     .unwrap();
     let err = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
         None,
         None,
         &entry_broaden,
@@ -608,6 +600,7 @@ agents:
         explicit_claude_mode: false,
     };
     let err_d2 = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
         None,
         None,
         &entry_broaden,
@@ -655,6 +648,7 @@ agents:
         explicit_claude_mode: false,
     };
     let err_d3 = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
         None,
         None,
         &entry_broaden,
@@ -728,7 +722,7 @@ print(json.dumps({
 "#,
     )
     .unwrap();
-    let python = resolve_test_python();
+    let python = crate::agent_env::fixture_python();
     let yaml = format!(
         r#"
 apiVersion: cuemesh.dev/v1
@@ -1254,7 +1248,7 @@ print(json.dumps({
 "#,
     )
     .unwrap();
-    let python = resolve_test_python();
+    let python = crate::agent_env::fixture_python();
     let yaml = format!(
         r#"
 apiVersion: cuemesh.dev/v1

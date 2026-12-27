@@ -147,7 +147,15 @@ async fn discover_all_skills(state: &AppState) -> Vec<DiscoveredSkill> {
             .steps
             .iter()
             .enumerate()
-            .map(|(i, s)| format!("{}. `{}` (agent=`{}`): {}", i + 1, s.id, s.agent_id, s.label))
+            .map(|(i, s)| {
+                format!(
+                    "{}. `{}` (agent=`{}`): {}",
+                    i + 1,
+                    s.id,
+                    s.agent_id,
+                    s.label
+                )
+            })
             .collect();
         let body = format!(
             "---\nname: {id}\ndescription: Declarative CueMesh workflow '{}' for {} ({} steps).\n---\n\n# {}\n\nApp: `{}`\nWorkflow ID: `{}`\n\n## Steps\n{}\n\n## Example Input\n```json\n{}\n```\n",
@@ -184,12 +192,18 @@ async fn discover_all_skills(state: &AppState) -> Vec<DiscoveredSkill> {
             .plugin_config("skills-provider")
             .and_then(|c| c["include_live_dcc_skills"].as_bool())
             .unwrap_or(false);
-    if include_dcc {
+    if include_dcc && state.require_dcc(None, crate::Operation::Read).is_ok() {
         if let Ok(instances) = state.dcc_mcp_adapter.live_instances().await {
             for inst in instances.into_iter().take(8) {
                 let Some(inst_id) = inst["instance_id"].as_str() else {
                     continue;
                 };
+                if state
+                    .require_dcc(Some(inst_id), crate::Operation::Read)
+                    .is_err()
+                {
+                    continue;
+                }
                 let app = inst["dcc_type"].as_str().unwrap_or("dcc");
                 if let Ok(dcc_skills) = state.dcc_mcp_adapter.instance_skills(inst_id).await {
                     for sk in dcc_skills {
@@ -510,7 +524,10 @@ pub(crate) async fn handle_resources_read(
         return match skill.backing {
             SkillBacking::Dynamic { body } => {
                 if rel_path != "SKILL.md" {
-                    return Err((-32002, format!("Dynamic skill has no resource '{rel_path}'")));
+                    return Err((
+                        -32002,
+                        format!("Dynamic skill has no resource '{rel_path}'"),
+                    ));
                 }
                 Ok(json!({
                     "contents": [{
@@ -528,7 +545,9 @@ pub(crate) async fn handle_resources_read(
                 let mime = guess_mime(&target);
                 let item = match String::from_utf8(bytes.clone()) {
                     Ok(text) => json!({ "uri": uri, "mimeType": mime, "text": text }),
-                    Err(_) => json!({ "uri": uri, "mimeType": mime, "blob": STANDARD.encode(&bytes) }),
+                    Err(_) => {
+                        json!({ "uri": uri, "mimeType": mime, "blob": STANDARD.encode(&bytes) })
+                    }
                 };
                 Ok(json!({ "contents": [item] }))
             }
@@ -545,13 +564,14 @@ pub(crate) async fn handle_directory_read(
     if !state.harness.kernel.is_enabled("skills-provider") {
         return Err((-32601, "skills-provider plugin is disabled".into()));
     }
-    let uri = params
-        .get("uri")
-        .and_then(Value::as_str)
-        .ok_or((-32602, "resources/directory/read requires params.uri".into()))?;
-    let rest = uri
-        .strip_prefix("skill://")
-        .ok_or((-32602, "resources/directory/read expects a skill:// URI".into()))?;
+    let uri = params.get("uri").and_then(Value::as_str).ok_or((
+        -32602,
+        "resources/directory/read requires params.uri".into(),
+    ))?;
+    let rest = uri.strip_prefix("skill://").ok_or((
+        -32602,
+        "resources/directory/read expects a skill:// URI".into(),
+    ))?;
     let (skill_id, rel_dir) = match rest.split_once('/') {
         Some((id, sub)) => (id, sub.trim_end_matches('/')),
         None => (rest, ""),

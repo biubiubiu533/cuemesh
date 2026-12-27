@@ -149,6 +149,7 @@ impl Fixture {
             thread_id: None,
             worker_id: None,
             execution_dir: Some(self.worktree(id).to_string_lossy().into_owned()),
+            deployment_admission: None,
             prompt: "fixture prompt".into(),
             options_json: None,
             context: Some(json!({})),

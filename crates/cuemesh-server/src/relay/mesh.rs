@@ -234,6 +234,90 @@ fn with_local_receipt(mut res: MeshDispatchResult, execution_node: &str) -> Mesh
     res
 }
 
+fn check_mesh_access(
+    state: &AppState,
+    request: &MeshDispatchRequest,
+    execution_node: &str,
+    relay: Option<(&str, &str)>,
+) -> Result<(), crate::ServerError> {
+    use crate::Operation;
+    let policy = state.policy()?;
+    let op = match request.mode {
+        MeshDispatchMode::Execution => return Err(crate::ServerError::Forbidden),
+        MeshDispatchMode::Agent => Operation::Change,
+        MeshDispatchMode::McpTool | MeshDispatchMode::DccAction => {
+            let name = request
+                .tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("memory_search");
+            policy.check_tool("cuemesh", name)?;
+            policy.operation("cuemesh", name)
+        }
+    };
+    if state.isolation.is_some() && (relay.is_some() || execution_node != "local") {
+        return Err(crate::ServerError::AccessDenied(
+            "Remote execution lacks an account workspace binding".into(),
+        ));
+    }
+    policy.node(execution_node).require(op)?;
+    if let Some((tenant, node)) = relay {
+        policy.relay(tenant, node).require(op)?;
+    }
+    if let Some(id) = request.agent_id.as_deref() {
+        policy.runtime(id.trim()).require(op)?;
+    }
+    if matches!(request.mode, MeshDispatchMode::DccAction) {
+        policy.dcc(request.dcc_instance_id.as_deref()).require(op)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn node_views(
+    state: &AppState,
+    nodes: &[MeshNodeDescriptor],
+) -> Result<Vec<serde_json::Value>, crate::ServerError> {
+    let policy = state.policy()?;
+    Ok(nodes
+        .iter()
+        .map(|node| {
+            let mut value = json!(node);
+            let mut access = policy.node(execution_target_of(node).unwrap_or(&node.node_id));
+            let direct = node.transports.iter().any(|t| {
+                matches!(t, cuemesh_core::mesh::NodeTransportKind::Custom(kind)
+                if kind == "ssh" || kind == "windows_sandbox")
+            });
+            if direct || node.is_local {
+                if let Some(instance) = node
+                    .capabilities
+                    .iter()
+                    .find_map(|c| c.strip_prefix("execution_instance:"))
+                {
+                    let (device, decision) = crate::execution_nodes::node_access(
+                        &policy,
+                        if node.is_local {
+                            "local"
+                        } else {
+                            &node.node_id
+                        },
+                        instance,
+                        state.isolation.is_some(),
+                    );
+                    access = decision;
+                    value["device_id"] = json!(device);
+                }
+            } else {
+                let device = format!("relay:{}/{}", node.tenant_id, node.node_id);
+                access = access.restrict(policy.relay(&node.tenant_id, &node.node_id));
+                value["device_id"] = json!(device);
+            }
+            access.annotate(&mut value);
+            value
+        })
+        .collect())
+}
+
 /// Execute a mesh dispatch request directly on THIS workstation.
 pub async fn execute_local_mesh_request(
     state: &AppState,
@@ -262,6 +346,12 @@ pub async fn execute_local_mesh_request(
             "local",
         );
     }
+    if let Err(error) = check_mesh_access(state, req, "local", None) {
+        return with_local_receipt(
+            rejected(&resolved_node_id, true, "denied", &error.to_string()),
+            "local",
+        );
+    }
     let agent_id = req
         .agent_id
         .as_deref()
@@ -275,55 +365,27 @@ pub async fn execute_local_mesh_request(
                 .into_iter()
                 .next()
                 .map(|a| a.id)
-        })
-        .unwrap_or_else(|| "default".to_string());
+        });
 
     let result = match req.mode {
         MeshDispatchMode::Execution => unreachable!("indirect execution rejected at admission"),
         MeshDispatchMode::Agent => {
+            let Some(agent_id) = agent_id else {
+                return with_local_receipt(
+                    rejected(
+                        &resolved_node_id,
+                        true,
+                        "denied",
+                        "deployment contract: no runtime is configured on this worker",
+                    ),
+                    "local",
+                );
+            };
             let session_id = crate::personal::personal_session_id(&agent_id);
-            if state
-                .store
-                .get_session(&session_id)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                let ts = now();
-                let session = crate::SessionRecord {
-                    id: session_id.clone(),
-                    agent_id: agent_id.clone(),
-                    status: "open".to_string(),
-                    created_at: ts.clone(),
-                    updated_at: ts,
-                    closed_at: None,
-                };
-                if let Err(err) = state.store.upsert_session(&session).await {
-                    return with_local_receipt(
-                        MeshDispatchResult {
-                            ok: false,
-                            resolved_node_id,
-                            resolved_alias,
-                            resolved_instance_id: Some(state.instance_id.clone()),
-                            transport: NodeTransportKind::Local,
-                            task_id: None,
-                            session_id: Some(session_id),
-                            status: "failed".to_string(),
-                            output: None,
-                            error: Some(format!("failed to ensure personal session: {err}")),
-                            execution_node: None,
-                            desktop_capability: None,
-                            local_fallback: None,
-                        },
-                        "local",
-                    );
-                }
-            }
             let ts = now();
             let task_id = format!("mesh_task_{}", Uuid::new_v4().simple());
             let thread_id = format!("mesh:{resolved_node_id}");
-            let task = TaskRecord {
+            let mut task = TaskRecord {
                 id: task_id.clone(),
                 session_id: Some(session_id.clone()),
                 agent_id: agent_id.clone(),
@@ -332,6 +394,7 @@ pub async fn execute_local_mesh_request(
                 thread_id: Some(thread_id),
                 worker_id: Some(resolved_node_id.clone()),
                 execution_dir: None,
+                deployment_admission: None,
                 options_json: None,
                 context: Some(json!({
                     "app": "mesh",
@@ -355,6 +418,45 @@ pub async fn execute_local_mesh_request(
                 updated_at: ts,
                 completed_at: None,
             };
+            let admission = async {
+                let mut session_workspace = None;
+                if state.isolation.is_some() {
+                    let workspace = state
+                        .session_workspace(&session_id, &agent_id, None)
+                        .await?;
+                    task.execution_dir = workspace.cwd.clone();
+                    session_workspace = Some(workspace);
+                }
+                crate::deployment::admit_prompt(state, &mut task, session_workspace).await?;
+                // Refused work cannot leave behind a session for a guessed
+                // runtime or one that was disabled on the receiving node.
+                if state.store.get_session(&session_id).await?.is_none() {
+                    state
+                        .store
+                        .upsert_session(&crate::SessionRecord {
+                            id: session_id.clone(),
+                            agent_id: agent_id.clone(),
+                            status: "open".into(),
+                            created_at: task.created_at.clone(),
+                            updated_at: task.created_at.clone(),
+                            closed_at: None,
+                        })
+                        .await?;
+                }
+                Ok::<_, crate::ServerError>(())
+            }
+            .await;
+            if let Err(error) = admission {
+                let code = if matches!(error, crate::ServerError::Persist(_)) {
+                    "failed"
+                } else {
+                    "denied"
+                };
+                return with_local_receipt(
+                    rejected(&resolved_node_id, true, code, &error.to_string()),
+                    "local",
+                );
+            }
             let idempotency = req
                 .idempotency_key
                 .as_deref()
@@ -584,6 +686,14 @@ async fn dispatch_from_roster(
         }
     };
     let pinned_reject = |code: &str, reason: &str| reject(code, reason, Some(pinned_node.as_str()));
+    if let Err(error) = check_mesh_access(
+        state,
+        &req,
+        &pinned_node,
+        (!target.is_local).then_some((tenant_id, &target.node_id)),
+    ) {
+        return pinned_reject("denied", &error.to_string());
+    }
 
     // Pin the inferred target on the outbound request before any remote work is
     // enqueued. Otherwise a worker that accepts `execution_node: None` can
@@ -759,6 +869,7 @@ pub async fn http_list_mesh_nodes(
     let tenant_id = extract_tenant_id(&headers, &state)?;
     let mut nodes = list_mesh_nodes(&state, &tenant_id).await;
     crate::execution_nodes::extend_roster(&state, &headers, &tenant_id, &mut nodes)?;
+    let nodes = node_views(&state, &nodes)?;
     Ok(Json(json!({
         "ok": true,
         "tenant_id": tenant_id,
@@ -814,6 +925,8 @@ pub async fn http_local_execute(
     let res = execute_local_mesh_request(&state, &req, node_id, cfg.alias).await;
     let code = if res.ok {
         StatusCode::OK
+    } else if res.status == "denied" {
+        StatusCode::FORBIDDEN
     } else if res.status == "instance_changed" {
         StatusCode::CONFLICT
     } else if matches!(

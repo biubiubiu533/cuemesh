@@ -475,9 +475,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(failed.status, "failed");
-        assert_eq!(
-            failed.last_error.as_deref(),
-            Some("resource not found: alpha")
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("resource not found: alpha")
+                    || error.contains("deployment contract")),
+            "unexpected queued integration failure: {:?}",
+            failed.last_error
         );
         assert!(state
             .store

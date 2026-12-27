@@ -383,11 +383,18 @@ pub(super) async fn get_operation(
 }
 
 fn device(state: &AppState) -> Value {
-    json!({
+    let mut value = json!({
         "id": "local", "instance_id": state.instance_id, "mode": state.mode,
         "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
         "status": "available", "storage": "localfs",
-    })
+    });
+    if let Ok(policy) = state.policy() {
+        policy.node("local").annotate(&mut value);
+    } else {
+        value["access_mode"] = json!("disabled");
+        value["access_source"] = json!("policy_unavailable");
+    }
+    value
 }
 
 pub(super) async fn list_devices(State(state): State<AppState>) -> Json<Value> {
@@ -462,14 +469,21 @@ async fn connection_view(
         .set()
         .mcp_catalog(plugin)
         .ok_or_else(|| ServerError::NotFound("MCP binding".into()))?;
-    let (enabled, effective) =
-        crate::plugin_capability::effective_capability_for(state, agent, binding, entry, overrides)
-            .await;
+    let ceiling = state.policy()?.plugin(agent, plugin);
+    let (enabled, effective) = crate::plugin_capability::effective_capability_for(
+        state, agent, binding, entry, overrides, &ceiling,
+    )
+    .await;
+    let can_toggle = ceiling.access_mode != crate::resource_access::Mode::Disabled
+        && plugins::require_binding(directory, &agent.id, plugin).is_ok();
+    let access = ceiling.binding(plugin, enabled);
     Ok(json!({
+        "access_mode": access.access_mode,
+        "access_source": access.access_source,
         "id": connection_id(&agent.id, plugin), "kind": "mcp_binding",
         "agent_id": agent.id, "plugin_id": plugin, "name": entry.name.as_ref().unwrap_or(plugin),
         "enabled": enabled,
-        "can_toggle": plugins::require_binding(directory, &agent.id, plugin).is_ok(),
+        "can_toggle": can_toggle,
         "health_status": match effective {
             crate::plugin_capability::EffectiveCapability::Callable => "callable",
             _ => "unknown",

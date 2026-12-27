@@ -28,6 +28,48 @@ and relay dispatch keep their own execution paths.
   have a degraded status because listing runs no probes. Use a successful
   prepare or status receipt as readiness evidence for that run.
 
+## Admission and resource access
+
+The controller and worker must both support the mandatory deployment
+admission in the node request and its digest in the reply. Upgrade them
+together. A missing or mismatched grant blocks work, including reconnects
+to tasks created before this contract. Review old worktrees individually.
+The controller stores one attempt with generation zero because explicit
+node tasks have no scheduler lease. Inspect `GET /api/v1/runs/{run_id}` for
+the contract sent to the worker and its command environment.
+
+The [resource policy](deployment-contract.md) applies before transport and
+again on the worker. Use the exact target under `execution_nodes` and
+`allowed_execution_nodes`, the runtime ID `cuemesh.node.v1`, and the device
+ID `execution:<node_id>/<instance_id>` reported by the mesh inventory.
+For example, revoke `execution:ssh:lab-linux/worker-01` by placing that ID
+in `revoked_devices`. A read-only node can report status and read files on
+an existing attempt. Preparing a checkout, running a command, finishing,
+reclaiming and tearing down all require write access. The selected loopback
+URL is the MCP resource key. A bound DCC gateway also checks the shared
+`dcc` mode and the exact `dcc_instances` entry. The worker's own named
+tool grant and bearer remain mandatory. Narrowing a policy affects the next
+operation. Broadening it cannot add resources to a previous admission.
+
+In ordinary operation `node_repository` records the selected node's base
+repository. The worker binds its generated task checkout in the workspace
+receipt. Git ownership is checked separately from OS containment. With
+`CUEMESH_ISOLATION_ROOT` enabled, only a local repository under the
+authenticated owner's workspace is eligible. The local worker uses that
+account's home and worktree root. The current wire protocol cannot attest
+a matching tenant home on an SSH host or guest. CueMesh refuses these
+targets before starting SSH or Windows Sandbox. A remote relay is also
+ineligible for isolated runs.
+
+The offline gate runs the shipping CLI against a temporary Git repository
+and a loopback MCP provider. It checks the failed SSH attempt, then delivers
+the controller's admission over local stdio to fresh worker processes. This
+exercises reconnects and denial before dispatch without a live SSH host.
+
+```sh
+vx python -I -B tests/e2e/node-deployment.py --binary target/debug/cuemesh
+```
+
 ## Provision the worker
 
 Install the same CueMesh release on both machines. Substitute the output

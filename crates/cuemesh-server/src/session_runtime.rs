@@ -5,6 +5,14 @@ use std::borrow::Cow;
 /// each secondary lane to its session while retaining the ordinary session
 /// key for options, resets and single-lane conversations.
 pub(super) fn key<'a>(session: &'a str, task: &TaskRecord) -> Cow<'a, str> {
+    if task_checkpoints::is_rewind(task) {
+        return Cow::Owned(format!(
+            "rewind:{}:{session}:{}:{}",
+            session.len(),
+            task.id,
+            task.lease_generation
+        ));
+    }
     match task.thread_id.as_deref() {
         Some(thread) if thread != session => {
             Cow::Owned(format!("lane:{}:{session}:{thread}", session.len()))
@@ -51,6 +59,11 @@ impl Sessions {
         }
     }
 
+    /// Rewind lanes are private to a single claim and will never be reused.
+    pub(super) async fn forget_rewind(&self, id: &str) {
+        self.0.lock().await.remove(id);
+    }
+
     pub(super) async fn bound_task(&self, id: &str) -> Option<TaskRecord> {
         let handle = { self.0.lock().await.get(id).cloned() };
         match handle {
@@ -70,6 +83,7 @@ impl Sessions {
 
 #[derive(Default)]
 pub(super) struct RuntimeSession {
+    deployment_key: Option<String>,
     agent_id: Option<String>,
     upstream: Option<String>,
     cwd: Option<String>,
@@ -85,17 +99,36 @@ impl RuntimeSession {
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<String, ServerError> {
         let bound = state.runtime_sessions.bound_task(session).await;
+        let mut deployment_key = state
+            .deployment
+            .as_ref()
+            .map(|_| deployment::session_key(bound.as_ref()))
+            .transpose()?;
+        // Disable followed by re-enable may leave the exact same catalog and
+        // policy. An old proxy must stay dead and the next turn needs a new
+        // session. In-memory revisions belong to this process, not the ledger.
+        if !agent.mcp_servers.items.is_empty() {
+            let mut revisions = Vec::new();
+            for binding in &agent.mcp_servers.items {
+                let id = &binding.reference;
+                revisions.push((id, state.mcp_apps.revision(&agent.id, id).await));
+            }
+            deployment_key = Some(digest(&json!([deployment_key, revisions])));
+        }
         let bound_cwd = state.runtime_sessions.bound_worktree_cwd(session).await;
         let cwd = state
             .task_cwd(bound.as_ref(), bound_cwd.as_deref(), entry)
-            .await
+            .await?
             .or_else(|| {
                 managed_stdio(entry)
                     .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
                     .flatten()
             });
         if let Some(upstream) = &self.upstream {
-            if self.agent_id.as_deref() == Some(agent.id.as_str()) && self.cwd == cwd {
+            if self.agent_id.as_deref() == Some(agent.id.as_str())
+                && self.cwd == cwd
+                && self.deployment_key == deployment_key
+            {
                 return Ok(upstream.clone());
             }
             // A prior turn on this session ran on a different agent (e.g. after
@@ -130,6 +163,7 @@ impl RuntimeSession {
             })?
             .to_owned();
         self.agent_id = Some(agent.id.clone());
+        self.deployment_key = deployment_key;
         self.upstream = Some(upstream.clone());
         self.cwd = cwd;
         if managed_stdio(entry) {
@@ -163,6 +197,7 @@ impl RuntimeSession {
 
     pub(super) async fn disconnect(&mut self, state: &AppState, agent: &str, session: &str) {
         self.prompted = false;
+        self.deployment_key = None;
         self.cwd = None;
         let owner = self.agent_id.take();
         let owner_agent = owner.as_deref().unwrap_or(agent);
@@ -215,14 +250,14 @@ pub(super) fn managed_stdio(entry: &cuemesh_manifest::Entrypoint) -> bool {
 }
 
 pub(super) async fn get_options(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(options(&state, &id, None).await?))
 }
 
 pub(super) async fn set_option(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(option): Json<SetAcpOption>,
 ) -> Result<Json<Value>, ServerError> {
@@ -237,6 +272,16 @@ async fn options(
     update: Option<SetAcpOption>,
 ) -> Result<Value, ServerError> {
     let session = ensure_session(state, id).await?;
+    let directory = custom_agents::for_agent(state, &session.agent_id).await?;
+    let agent = directory.agent(&session.agent_id)?;
+    state.require_runtime(
+        agent,
+        if update.is_some() {
+            Operation::Change
+        } else {
+            Operation::Read
+        },
+    )?;
     if session.status != "open" {
         return Err(ServerError::InvalidRequest("Session is closed".into()));
     }
@@ -253,8 +298,6 @@ async fn options(
             "Session runtime is busy".into(),
         ));
     };
-    let directory = custom_agents::for_agent(state, &session.agent_id).await?;
-    let agent = directory.agent(&session.agent_id)?;
     if let Some(entry) = agent.entrypoints.get("acp") {
         if let Some(adapter) = state.runtime_options.resolve(agent, entry) {
             let options = adapter

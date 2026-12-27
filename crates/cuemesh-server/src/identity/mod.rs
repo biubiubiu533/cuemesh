@@ -48,6 +48,9 @@ impl AppState {
     /// Select an operator-owned identity file without changing the environment.
     pub fn with_identity_file(mut self, path: PathBuf) -> Result<Self, AdapterError> {
         self.identity = Some(ExternalIdentity::open(path)?);
+        if self.quotas.is_none() {
+            self.quotas = crate::quotas::Policy::load(true).map_err(AdapterError::Failed)?;
+        }
         Ok(self)
     }
 }
@@ -97,13 +100,41 @@ impl ExternalIdentity {
 /// The internal subject is stable across providers. A tenant id is not
 /// necessarily an account id, and artifact-capability principals are not users.
 pub(crate) fn account_id(principal: &Principal) -> Option<&str> {
-    let id = principal.subject_id.strip_prefix("account:")?;
+    let id = principal.mapped_account_id()?;
     accounts::validate_account_id(id).ok()?;
-    match principal.auth_method {
-        AuthMethod::StaticToken if principal.tenant_id == id => Some(id),
-        AuthMethod::OidcJwt | AuthMethod::ExternalGateway => Some(id),
-        _ => None,
+    Some(id)
+}
+
+/// Map credentials to the physical account. Keep the external tenant and
+/// workspace labels on the original Principal for authorization and audit.
+/// Machine capabilities can select storage, never a mapped human identity.
+pub(crate) fn storage_account(principal: &Principal) -> Option<&str> {
+    if let Some(id) = account_id(principal) {
+        return Some(id);
     }
+    let id = principal.tenant_id.as_str();
+    let subject = principal.subject_id.as_str();
+    let valid = match principal.auth_method {
+        AuthMethod::Loopback | AuthMethod::StaticToken
+            if subject == cuemesh_core::platform::LOCAL_OWNER_SUBJECT =>
+        {
+            id == accounts::DEFAULT_ACCOUNT_ID && principal.has_role("owner")
+        }
+        AuthMethod::StaticToken if subject.starts_with("member:") => {
+            accounts::validate_account_id(id).is_ok() && subject.len() > "member:".len()
+        }
+        AuthMethod::ExternalGateway if subject.starts_with("gateway:") => {
+            principal.roles.iter().any(|role| role == "gateway")
+        }
+        AuthMethod::ExternalGateway if subject.strip_prefix("artifact-capability:") == Some(id) => {
+            principal
+                .roles
+                .iter()
+                .any(|role| role == "artifact-capability")
+        }
+        _ => false,
+    };
+    (valid && !id.is_empty()).then_some(id)
 }
 
 struct Verifier<'a> {

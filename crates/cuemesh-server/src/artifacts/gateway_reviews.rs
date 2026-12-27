@@ -5,7 +5,7 @@
 use super::types::{guess_mime_from_path, valid_relative_file_path, CreateCommentRequest};
 use crate::AppState;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -30,7 +30,7 @@ pub struct GatewayReviewsQuery {
 /// DCC-MCP Gateway (`dcc_type = "gateway"`) without duplicating `publications.sqlite3`,
 /// and attaches CueMesh comment counts and single-port mobile-safe links.
 pub async fn list_gateway_reviews(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Query(query): Query<GatewayReviewsQuery>,
 ) -> Response {
     let mut args = serde_json::Map::new();
@@ -51,6 +51,9 @@ pub async fn list_gateway_reviews(
         json!(query.limit.unwrap_or(20).clamp(1, 100)),
     );
 
+    if let Err(err) = state.require_dcc(None, crate::Operation::Read) {
+        return err.into_response();
+    }
     let raw = match state
         .dcc_mcp_adapter
         .call_discovered_capability(
@@ -127,7 +130,7 @@ pub async fn list_gateway_reviews(
 /// single-port proxy (avoiding `:9765` mobile firewall blocks and `frame-ancestors 'none'`
 /// iframe blocks), and appends non-destructive CueMesh review comments.
 pub async fn read_gateway_review(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<GatewayReviewsQuery>,
 ) -> Response {
@@ -137,6 +140,9 @@ pub async fn read_gateway_review(
         args.insert("version".into(), json!(ver));
     }
 
+    if let Err(err) = state.require_dcc(None, crate::Operation::Read) {
+        return err.into_response();
+    }
     let raw = match state
         .dcc_mcp_adapter
         .call_discovered_capability(
@@ -193,7 +199,7 @@ pub async fn read_gateway_review(
 /// Streams an immutable attachment from Gateway `/reviews/{id}/{version}/{name}`
 /// over CueMesh's single authenticated HTTP port.
 pub async fn proxy_gateway_review_file(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((id, version, name)): Path<(String, i64, String)>,
 ) -> Response {
     if !valid_relative_file_path(&name) {
@@ -202,6 +208,9 @@ pub async fn proxy_gateway_review_file(
             Json(json!({ "error": "invalid attachment path" })),
         )
             .into_response();
+    }
+    if let Err(err) = state.require_dcc(None, crate::Operation::Read) {
+        return err.into_response();
     }
     match state
         .dcc_mcp_adapter
@@ -236,7 +245,7 @@ pub async fn proxy_gateway_review_file(
 /// `GET /api/v1/gateway/reviews/{id}/comments` & `POST /api/v1/gateway/reviews/{id}/comments`
 /// Non-destructive external comment & approval overlay for immutable Gateway reviews.
 pub async fn list_gateway_review_comments(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Response {
     let Ok(store) = state.artifact_store() else {
@@ -257,7 +266,7 @@ pub async fn list_gateway_review_comments(
 }
 
 pub async fn post_gateway_review_comment(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Json(req): Json<CreateCommentRequest>,
 ) -> Response {
@@ -295,7 +304,7 @@ pub struct FileStreamQuery {
 /// HDR `.exr` textures, and `.mp4` turntables inside permitted workspace directories,
 /// enabling smooth mobile Safari/Chrome & desktop WebGL previews over HTTP.
 pub async fn stream_workspace_file(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Query(query): Query<FileStreamQuery>,
 ) -> Response {

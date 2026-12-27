@@ -5,6 +5,10 @@ follow-up creates a handoff alongside its queued run. The parent's existing
 subagent index is committed with that run. The ledger is local to the owning
 account. There is no separate roster.
 
+For a render job, export or other out-of-process result, use an
+[external binding](external-wakes.md). Its report uses the same scheduler
+and approval checks and has its own cancellation and delivery record.
+
 ## Try it offline
 
 From the repository root in PowerShell, run the loopback model fixture and

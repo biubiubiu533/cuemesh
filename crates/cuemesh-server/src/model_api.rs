@@ -1080,6 +1080,18 @@ fn parse_non_streaming_body(
     Ok((text, usage))
 }
 
+async fn record_provider_send(
+    sink: DeltaSink<'_>,
+    user: &MessageRecord,
+) -> Result<(), ServerError> {
+    let mut marker = user.clone();
+    marker.created_at = now();
+    if !sink.store.record_sent_prompt(sink.task, &marker).await? {
+        return Err(ServerError::ReconciliationRequired(sink.task.id.clone()));
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute_prompt(
     state: &AppState,
     directory: &Directory,
@@ -1181,14 +1193,9 @@ pub(crate) async fn execute_prompt(
         .map_err(ModelApiError::into_server_error)?;
 
     // Compile history + personal memory using the same compile_turn_context pipeline as CLI runtimes
-    let messages_list = state.store.list_messages(session_id).await?;
-    let history = messages_list
-        .iter()
-        .position(|m| m.id == user.id)
-        .map(|pos| &messages_list[..pos])
-        .unwrap_or(&messages_list);
+    let history = crate::task_checkpoints::history(state, task, session_id, &user.id).await?;
     let (windowed_history, personal_mem_block, ctx_receipt) =
-        personal::compile_turn_context(state, &agent.id, history, &task.prompt);
+        personal::compile_turn_context(state, &agent.id, &history, &task.prompt);
     let ctx_event = event(
         session_id,
         "personal.context.assembled",
@@ -1207,9 +1214,13 @@ pub(crate) async fn execute_prompt(
             content: m.content.clone(),
         })
         .collect();
+    let content = match user_tasks::turn_checkpoint(state, task).await? {
+        Some(checkpoint) => format!("{checkpoint}\n\n{}", task.prompt),
+        None => task.prompt.clone(),
+    };
     turn_messages.push(ModelTurnMessage {
         role: "user".into(),
-        content: task.prompt.clone(),
+        content,
     });
 
     let base_instructions = settings::instructions(state, agent).await?;
@@ -1281,8 +1292,43 @@ pub(crate) async fn execute_prompt(
     } else {
         None
     };
+    // A replacement was explicitly authorized for one new provider turn.
+    // Fence it *before* sending so a crash while waiting for HTTP headers
+    // cannot let recovery silently submit the approved replacement twice.
+    let rewind = crate::task_checkpoints::is_rewind(task);
+    if rewind {
+        sink.mark_dispatch(user).await?;
+    }
     let mut attempt = 0usize;
     let mut response = loop {
+        // Recheck before each provider attempt, including rate-limit retries.
+        // Waiting for a hand-back still counts against an auxiliary deadline.
+        let ready = crate::run_control::wait_for_runtime(sink.store, sink.task);
+        if let Some(deadline) = auxiliary_deadline {
+            tokio::time::timeout_at(deadline.into(), ready)
+                .await
+                .map_err(|_| {
+                    ModelApiError::Timeout("auxiliary turn timed out during takeover".into())
+                        .into_server_error()
+                })??;
+        } else {
+            ready.await?;
+        }
+        // Charge every attempt before sending, including retries. Database
+        // admission shares the auxiliary turn deadline with provider I/O.
+        let admission = crate::quotas::model_attempt(state);
+        if let Some(deadline) = auxiliary_deadline {
+            tokio::time::timeout_at(deadline.into(), admission)
+                .await
+                .map_err(|_| {
+                    ModelApiError::Timeout(format!(
+                        "auxiliary turn exceeded {timeout_ms}ms during quota admission"
+                    ))
+                    .into_server_error()
+                })??;
+        } else {
+            admission.await?;
+        }
         let Some(attempt_timeout) = attempt_timeout(auxiliary_deadline, timeout_ms, Instant::now())
         else {
             // Budget exhausted before dispatch: no fence or reconciliation needed.
@@ -1317,10 +1363,18 @@ pub(crate) async fn execute_prompt(
                 }
             }
         }
+        // A parent report can be superseded until its durable dispatch
+        // boundary. Claim that boundary before HTTP, including the late
+        // approval check. A retry for a 429 is part of the same attempt.
+        let wake = task.source == handoff::WAKE_SOURCE;
+        if wake && !rewind && attempt == 0 {
+            sink.mark_dispatch(user).await?;
+        }
         match req_builder.send().await {
             Ok(resp) => {
                 let status = resp.status();
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && !rewind
                     && attempt < MAX_RATE_LIMIT_RETRIES
                 {
                     let wait_secs = parse_retry_after(resp.headers())
@@ -1346,10 +1400,16 @@ pub(crate) async fn execute_prompt(
                 if !status.is_success() {
                     let headers = resp.headers().clone();
                     let err_body = resp.text().await.unwrap_or_default();
-                    return Err(map_http_error(status, &headers, &err_body).into_server_error());
+                    let error = map_http_error(status, &headers, &err_body).into_server_error();
+                    if wake {
+                        return Err(sink.provider_failure("model-api", &error.to_string()).await);
+                    }
+                    return Err(error);
                 }
                 // Provider accepted the request: write durable prompt.started fence before streaming.
-                sink.mark_dispatch(user).await?;
+                if !wake && !rewind {
+                    record_provider_send(sink, user).await?;
+                }
                 break resp;
             }
             Err(err) => {
@@ -1359,7 +1419,9 @@ pub(crate) async fn execute_prompt(
                     ModelApiError::Timeout(_) | ModelApiError::UpstreamUnavailable(_)
                 ) {
                     // Outcome is unconfirmed: fence via prompt.started + reconciliation, never retry.
-                    let _ = sink.mark_dispatch(user).await;
+                    if !wake && !rewind {
+                        let _ = record_provider_send(sink, user).await;
+                    }
                     return Err(ServerError::ReconciliationRequired(format!(
                         "{}: {}",
                         task.id, mapped

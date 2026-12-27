@@ -13,6 +13,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod boundaries;
+mod grants;
 
 const OWNER: &str = "fixture-only-node-owner";
 
@@ -111,8 +112,10 @@ impl Fixture {
         .with_execution_nodes_file(self.dir().join("nodes.json"))
     }
 
-    fn request(&self) -> Request {
+    async fn request(&self) -> Request {
         Request {
+            admission: access::Admission::new(&self.state(Some(OWNER)).await, &self.node.binding)
+                .unwrap(),
             binding: self.node.binding.clone(),
             protocol: PROTOCOL.into(),
             nonce: Uuid::new_v4().simple().to_string(),
@@ -429,7 +432,7 @@ async fn worker_wire_rejects_stale_attempts_missing_workspace_and_wrong_runtime(
         json!(f.node).to_string(),
     )
     .unwrap();
-    let mut req = f.request();
+    let mut req = f.request().await;
     let send = |request: Request| {
         let home = f.dir();
         async move {

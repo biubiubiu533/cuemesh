@@ -494,6 +494,7 @@ agents:
           CUEMESH_CLAUDE_IDLE_TIMEOUT_MS: "{idle_ms}"
           CUEMESH_CLAUDE_TOOL_IDLE_TIMEOUT_MS: "{tool_idle_ms}"
           CUEMESH_CLAUDE_TIMEOUT_MS: "{absolute_ms}"
+        cwd: '{cwd}'
     capabilities:
       sessions: supported
       acp: supported
@@ -509,6 +510,7 @@ agents:
           CUEMESH_CLAUDE_IDLE_TIMEOUT_MS: "{idle_ms}"
           CUEMESH_CLAUDE_TOOL_IDLE_TIMEOUT_MS: "{tool_idle_ms}"
           CUEMESH_CLAUDE_TIMEOUT_MS: "{absolute_ms}"
+        cwd: '{cwd}'
     capabilities:
       sessions: supported
       acp: supported
@@ -516,6 +518,7 @@ agents:
             peer = json!(peer),
             inbox_log = json!(inbox_log),
             pid_file = json!(pid_file),
+            cwd = dir.to_string_lossy().replace('\\', "/"),
         );
         let manifests = dir.join("manifests");
         std::fs::create_dir_all(&manifests).unwrap();
@@ -555,6 +558,14 @@ agents:
     }
 
     async fn api(&self, path: &str, body: Value) -> Value {
+        let mut body = body;
+        if path.ends_with("/runs") {
+            if let Some(object) = body.as_object_mut() {
+                object.entry("context").or_insert_with(
+                    || json!({"kind":"other","app":"timeout-test","task_class":"other"}),
+                );
+            }
+        }
         let (status, result) = self.request(path, body).await;
         assert!(status.is_success(), "{path} {status} {result}");
         result

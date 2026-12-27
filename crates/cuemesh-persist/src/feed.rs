@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const FEED: &str =
     "seq,agent_id,source,event_key,kind,title,body,created_at,style,observed_ms";
-const MEMORY: &str = "id,agent_id,source,event_key,content,priority,created_at";
+pub(super) const MEMORY: &str = "id,agent_id,source,event_key,content,priority,created_at";
 const RUN_SOURCE: &str = "cuemesh.run";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +114,7 @@ pub(super) fn feed_row(r: &Row<'_, '_>) -> rusqlite::Result<FeedEntry> {
     })
 }
 
-fn memory_row(r: &Row<'_, '_>) -> rusqlite::Result<AgentMemory> {
+pub(super) fn memory_row(r: &Row<'_, '_>) -> rusqlite::Result<AgentMemory> {
     Ok(AgentMemory {
         id: r.get(0)?,
         agent_id: r.get(1)?,
@@ -294,10 +294,23 @@ pub(super) fn add_memory(
     agent_id: &str,
     memory: NewMemory,
 ) -> Result<AgentMemory, PersistError> {
-    agent(agent_id)?;
-    key(&memory.source, &memory.event_key)?;
-    text(&memory.content, 4096, "invalid memory content")?;
     let tx = db.begin(true)?;
+    let result = add_memory_in(&tx, agent_id, memory)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(super) fn add_memory_in(
+    tx: &Connection,
+    agent_id: &str,
+    memory: NewMemory,
+) -> Result<AgentMemory, PersistError> {
+    check_memory(
+        agent_id,
+        &memory.source,
+        &memory.event_key,
+        Some(&memory.content),
+    )?;
     // NULL content means forgotten, not never seen. Do not restore on redelivery.
     let previous = tx.query_row(&format!("SELECT {MEMORY} FROM agent_memories WHERE agent_id=?1 AND source=?2 AND event_key=?3"),
         params![agent_id, memory.source, memory.event_key], |r| {
@@ -314,12 +327,11 @@ pub(super) fn add_memory(
         None => {
             let inserted = tx.query_row(&format!("INSERT INTO agent_memories(agent_id,source,event_key,content,priority,created_at) VALUES(?1,?2,?3,?4,?5,?6) RETURNING {MEMORY}"),
                 params![agent_id, memory.source, memory.event_key, memory.content, memory.priority, Utc::now().to_rfc3339()], memory_row)?;
-            bump_revision(&tx, agent_id)?;
-            crate::sync::capture_memory_add(&tx, &inserted)?;
+            bump_revision(tx, agent_id)?;
+            crate::sync::capture_memory_add(tx, &inserted)?;
             inserted
         }
     };
-    tx.commit()?;
     Ok(result)
 }
 

@@ -1,4 +1,4 @@
-//! The hub side: three routes for node credentials only. A node presents one
+//! The hub side: routes for node credentials only. A node presents one
 //! random `cm_node_` bearer whose SHA-256 the operator pinned to exactly one
 //! node ID in `CUEMESH_SYNC_NODES_FILE`. The file is re-read (bounded) on every
 //! request; replacing it atomically revokes. A malformed file or duplicated
@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::Extension;
 use cuemesh_persist::{SyncChangePage, SyncPushOutcome, SyncRecord};
 use sha2::Digest;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncReadExt;
 
@@ -49,14 +49,37 @@ pub(crate) async fn reject_node_credentials(request: Request<Body>, next: Next) 
 struct Grant {
     node_id: String,
     token_sha256: String,
+    // A malformed or explicit null binding must never select legacy access.
+    #[serde(default, deserialize_with = "memory_grant")]
+    memory: Option<memory::Access>,
+}
+
+fn memory_grant<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<memory::Access>, D::Error> {
+    memory::Access::deserialize(d).map(Some)
+}
+
+#[derive(Clone)]
+pub(super) struct MemoryNode {
+    pub(super) node_id: String,
+    pub(super) hub_lineage: String,
+    pub(super) access: memory::Access,
+}
+
+struct RegisteredNode {
+    hash: [u8; 32],
+    node_id: String,
+    memory: Option<memory::Access>,
 }
 
 fn canonical_node_id(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value)
 }
 
-/// Resolve a digest to its bound node ID. Never logs or caches the document.
-async fn bound_node(path: &std::path::Path, digest: &[u8; 32]) -> Result<String, ServerError> {
+/// Read and validate the complete grant file on every request. Never logs or
+/// caches the document. A hub account maps to just one user and permission.
+async fn grants(path: &std::path::Path) -> Result<Vec<RegisteredNode>, ServerError> {
     let fail = || ServerError::Unauthorized;
     let metadata = tokio::fs::metadata(path).await.map_err(|_| fail())?;
     if !metadata.is_file() || metadata.len() > MAX_NODES_FILE as u64 {
@@ -75,7 +98,9 @@ async fn bound_node(path: &std::path::Path, digest: &[u8; 32]) -> Result<String,
     }
     let grants: Vec<Grant> = serde_json::from_slice(&data).map_err(|_| fail())?;
     let mut used = HashSet::new();
-    let mut matched = None;
+    let mut nodes = Vec::with_capacity(grants.len());
+    let mut accounts = HashMap::new();
+    let mut identities = HashMap::new();
     for row in grants {
         let mut hash = [0u8; 32];
         if !canonical_node_id(&row.node_id)
@@ -86,11 +111,51 @@ async fn bound_node(path: &std::path::Path, digest: &[u8; 32]) -> Result<String,
         {
             return Err(fail());
         }
-        if bool::from(hash.ct_eq(digest)) {
-            matched = Some(row.node_id);
+        if let Some(access) = &row.memory {
+            if !access.valid()
+                || accounts
+                    .insert(access.binding.account_id.clone(), access.clone())
+                    .is_some_and(|old| old != *access)
+            {
+                return Err(fail());
+            }
+        }
+        if identities
+            .insert(row.node_id.clone(), row.memory.clone())
+            .is_some_and(|old| old != row.memory)
+        {
+            return Err(fail());
+        }
+        nodes.push(RegisteredNode {
+            hash,
+            node_id: row.node_id,
+            memory: row.memory,
+        });
+    }
+    Ok(nodes)
+}
+
+pub(super) async fn account_access(state: &AppState) -> Result<memory::Access, ServerError> {
+    let path = state.sync.nodes_file().ok_or(ServerError::Forbidden)?;
+    grants(path)
+        .await?
+        .into_iter()
+        .filter_map(|g| g.memory)
+        .find(|access| access.binding.account_id == state.account_id)
+        .ok_or(ServerError::Forbidden)
+}
+
+async fn bound_node(
+    path: &std::path::Path,
+    digest: &[u8; 32],
+) -> Result<RegisteredNode, ServerError> {
+    let mut matched = None;
+    for node in grants(path).await? {
+        if bool::from(node.hash.ct_eq(digest)) {
+            matched = Some(node);
         }
     }
-    matched.ok_or_else(fail)
+    matched.ok_or(ServerError::Unauthorized)
 }
 
 /// The authenticated node, inserted by [`guard`].
@@ -120,8 +185,25 @@ fn node_digest(headers: &HeaderMap) -> Result<[u8; 32], ServerError> {
 
 pub(super) async fn guard(
     State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    authenticate_node(state, request, next, false).await
+}
+
+pub(super) async fn memory_guard(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    authenticate_node(state, request, next, true).await
+}
+
+async fn authenticate_node(
+    state: AppState,
     mut request: Request<Body>,
     next: Next,
+    scoped: bool,
 ) -> Response {
     let Some(path) = state.sync.nodes_file() else {
         // Not a hub: indistinguishable from an unknown route for a node.
@@ -132,11 +214,38 @@ pub(super) async fn guard(
         Err(error) => Err(error),
     };
     match node {
-        Ok(node) => {
-            request.extensions_mut().insert(NodeId(node));
+        Ok(node) if node.memory.is_some() == scoped => {
+            if let Err(error) = state.policy().and_then(|p| {
+                p.device(&format!("sync:{}", node.node_id))
+                    .require(crate::Operation::Read)
+            }) {
+                return no_store(error.into_response()).await;
+            }
+            if let Some(access) = node.memory {
+                let subject = match crate::quotas::memory_node(&state, &access.binding).await {
+                    Ok(subject) => subject,
+                    Err(error) => return no_store(error.into_response()).await,
+                };
+                // Resolve the operator's lineage before entering the account
+                // context. The node sees only its grant-bound memory view.
+                let hub_lineage = match state.store.sync_identity().await {
+                    Ok(identity) => identity.node_id,
+                    Err(error) => {
+                        return no_store(ServerError::Persist(error).into_response()).await
+                    }
+                };
+                request.extensions_mut().insert(MemoryNode {
+                    node_id: node.node_id,
+                    hub_lineage,
+                    access,
+                });
+                return no_store(subject.scope(next.run(request)).await).await;
+            }
+            request.extensions_mut().insert(NodeId(node.node_id));
             let response = next.run(request).await;
             no_store(response).await
         }
+        Ok(_) => no_store(ServerError::Unauthorized.into_response()).await,
         Err(error) => no_store(error.into_response()).await,
     }
 }

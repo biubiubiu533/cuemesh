@@ -164,7 +164,9 @@ async fn failed_resolution_write_preserves_the_waiter_for_exactly_one_retry() {
     assert_eq!(receiver.await.unwrap().option_id, "decline");
     assert!(approvals.for_session("ses_1").await.is_empty());
     let events = state.store.list_events("ses_1", -1).await.unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].event_type, "prompt.control");
+    assert_eq!(events[1].data["outcome"], "resolved");
     assert_eq!(events[0].event_type, "prompt.approval.resolved");
     assert_eq!(events[0].data["option_id"], "decline");
 }

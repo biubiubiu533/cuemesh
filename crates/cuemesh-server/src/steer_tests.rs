@@ -5,8 +5,17 @@ use cuemesh_manifest::ManifestSet;
 use cuemesh_persist::SqliteStore;
 use tower::ServiceExt;
 
+#[path = "steer/tests/dispatch.rs"]
+mod dispatch;
 #[path = "dispatcher_tests.rs"]
 mod dispatcher_tests;
+#[path = "steer/tests/runtime.rs"]
+mod runtime;
+
+#[path = "run_control/integration_tests.rs"]
+mod control_integration;
+#[path = "run_control/tests.rs"]
+mod run_control_tests;
 
 struct Fixture {
     state: AppState,
@@ -15,6 +24,10 @@ struct Fixture {
 
 impl Fixture {
     async fn open(dir: &std::path::Path) -> Self {
+        Self::with_automation(dir, true).await
+    }
+
+    async fn with_automation(dir: &std::path::Path, automation: bool) -> Self {
         let peer = dir.join("steer_fixture.cjs");
         std::fs::write(&peer, include_str!("steer_fixture.cjs")).unwrap();
         let manifest = format!(
@@ -30,6 +43,7 @@ agents:
       acp:
         command: ["node", {peer}]
         protocol: codex-app-server
+        automation_tools: {automation}
     capabilities:
       sessions: supported
       acp: supported
@@ -61,6 +75,11 @@ agents:
         protocol: chat
     capabilities:
       sessions: supported
+channels:
+  - id: bridge
+    type: bridge
+    route:
+      default_agent: acp
 "#,
             peer = json!(peer)
         );
@@ -72,6 +91,7 @@ agents:
         store.migrate().await.unwrap();
         let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:7474", None)
             .unwrap()
+            .with_accounts_directory(dir.join("accounts"))
             .with_personal_directory(dir.join("personal"))
             .with_manifest_directory(manifests)
             .with_runtimes_directory(dir.join("runtimes"));
@@ -139,28 +159,39 @@ agents:
         .await
     }
     async fn wait_event(&self, run: &TaskRecord, name: &str) {
-        timeout(Duration::from_secs(12), async {
-            loop {
-                let task = self.state.store.get_task(&run.id).await.unwrap().unwrap();
-                let events = self
-                    .state
-                    .store
-                    .list_events(run.session_id.as_ref().unwrap(), -1)
-                    .await
-                    .unwrap();
-                if events
-                    .iter()
-                    .any(|e| e.event_type == name && e.data["run_id"] == run.id)
-                {
-                    break;
-                }
-                assert_eq!(task.status, "running", "{task:?} {events:?}");
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .unwrap()
+        wait_for_runtime_event(&self.state, run, name).await;
     }
+}
+
+/// Synchronize stdio fixtures on the exact turn's published event, so process
+/// startup is never mistaken for a running turn or a pending approval.
+pub(super) async fn wait_for_runtime_event(
+    state: &AppState,
+    run: &TaskRecord,
+    name: &str,
+) -> Value {
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let task = state.store.get_task(&run.id).await.unwrap();
+            let events = state
+                .store
+                .list_events(run.session_id.as_ref().unwrap(), -1)
+                .await
+                .unwrap();
+            if let Some(event) = events
+                .into_iter()
+                .find(|e| e.event_type == name && e.data["run_id"] == run.id)
+            {
+                break event.data;
+            }
+            if let Some(task) = task {
+                assert_eq!(task.status, "running", "run ended before {name}");
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {name} for {}", run.id))
 }
 
 #[tokio::test]
@@ -355,7 +386,9 @@ async fn stdio_peers_steer_only_after_tool_completion_and_reject_to_same_lane() 
         ("claude", "accept-fixture", "next_step"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let f = Fixture::open(dir.path()).await;
+        // Exercise child admission with a stable process contract. The
+        // turn-scoped automation variant is exercised in runtime.rs.
+        let f = Fixture::with_automation(dir.path(), scenario != "reject-fixture").await;
         let id = f.run(agent, scenario).await;
         let run = f.claim().await;
         assert_eq!(

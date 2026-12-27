@@ -2,6 +2,9 @@ use super::*;
 use cuemesh_persist::SqliteStore;
 use std::{fs, path::PathBuf, process::Command as Process};
 
+mod isolated_projects;
+mod project_contract;
+
 struct Fixture {
     state: AppState,
     scope: Scope,
@@ -60,6 +63,10 @@ fn scope(state: &AppState, task: &TaskRecord) -> Scope {
 }
 
 async fn live_turn(state: &AppState, session: &SessionRecord) -> Scope {
+    scope(state, &claim_live_turn(state, session).await)
+}
+
+async fn claim_live_turn(state: &AppState, session: &SessionRecord) -> TaskRecord {
     let mut request = prompt_request("private original conversation", "live", None);
     request.context = Some(json!({
         "kind":"voice","app":"live_voice","attrs":{"input_modality":"voice_live_call","call_id":"original-call"}
@@ -76,7 +83,7 @@ async fn live_turn(state: &AppState, session: &SessionRecord) -> Scope {
     let original = enqueue_turn(state, session, request).await.unwrap();
     let task = claim(state).await;
     assert_eq!(task.id, original.id);
-    scope(state, &task)
+    task
 }
 
 impl Fixture {
@@ -588,8 +595,9 @@ async fn selected_project_live_turn_can_dispatch_before_it_finishes() {
         .await
         .unwrap();
     let origin = open_session_for_agent(&f.state, "buddy").await.unwrap();
-    let call = live_turn(&f.state, &origin).await;
-    let parent = f.state.store.get_task(&call.run).await.unwrap().unwrap();
+    // Execute the actual claim, including its private deployment admission.
+    let parent = claim_live_turn(&f.state, &origin).await;
+    let call = scope(&f.state, &parent);
     assert_eq!(parent.execution_dir.as_deref(), f.repo.to_str());
     execute_task(&f.state, parent.clone()).await;
     let completed = f.state.store.get_task(&call.run).await.unwrap().unwrap();
@@ -649,6 +657,10 @@ async fn native_adapters_receive_the_private_directory_and_inherited_restriction
         ));
         assert_eq!(observed["private"], false);
         if protocol == "codex-app-server" {
+            assert!(worktree_reclaim::same_path(
+                FsPath::new(observed["processCwd"].as_str().unwrap()),
+                FsPath::new(status["workspace"]["cwd"].as_str().unwrap()),
+            ));
             assert_eq!(observed["sandbox"], "read-only");
             assert_eq!(observed["approval"], "on-request");
         } else {
@@ -830,6 +842,9 @@ async fn stricter_target_approval_and_origin_sandbox_both_survive_dispatch() {
 async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() {
     use cuemesh_persist::PostgresStore;
     let f = Fixture::new().await;
+    select_project_tool(&f.scope, json!({"id":f.project_id}))
+        .await
+        .unwrap();
     let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
     let store = Arc::new(PostgresStore::open_with_pool_size(&dsn, 2).await.unwrap());
     store.migrate().await.unwrap();
@@ -841,14 +856,33 @@ async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() 
         .with_personal_directory(dir.join("personal"))
         .with_manifest_directory(manifests);
     let session = open_session_for_agent(&state, "buddy").await.unwrap();
-    let scope = live_turn(&state, &session).await;
+    let actor = cuemesh_core::platform::Principal::local_owner();
+    let scope = cuemesh_persist::quota::Subject::authenticated(&actor)
+        .unwrap()
+        .scope(live_turn(&state, &session))
+        .await;
+    let (_, pinned) = load_session_threads_meta(&state).await.unwrap();
+    assert_eq!(pinned[&session.id]["project_id"], f.project_id);
+    assert_eq!(pinned[&session.id]["project_dir"], json!(f.repo));
     let (a, b) = tokio::join!(start(&scope, f.request()), start(&scope, f.request()));
     let a = a.unwrap();
     let b = b.unwrap();
     assert_eq!(a["runId"], b["runId"]);
     assert_eq!(a["sessionId"], b["sessionId"]);
     assert_ne!(a["deduplicated"], b["deduplicated"]);
-    let mut task = claim(&state).await;
+    let (mut task, charged) = state
+        .store
+        .claim_scheduled(
+            &now(),
+            &timestamp_after_seconds(1200),
+            "local-worker",
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(charged.as_str(), actor.subject_id);
     task.status = "completed".into();
     task.updated_at = now();
     task.completed_at = Some(task.updated_at.clone());
@@ -864,6 +898,9 @@ async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() 
         .await
         .unwrap());
     let reader = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
+    let (_, reopened) = reader.settings(ledger::THREADS_KEY).await.unwrap();
+    assert_eq!(reopened[&session.id]["project_id"], f.project_id);
+    assert_eq!(reopened[&session.id]["project_dir"], json!(f.repo));
     let summaries = reader.list_messages(&session.id).await.unwrap();
     assert_eq!(summaries.len(), 1);
     assert!(summaries[0].content.ends_with('…'));

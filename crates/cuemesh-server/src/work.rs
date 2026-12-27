@@ -117,12 +117,17 @@ async fn identity(state: &AppState, headers: &HeaderMap) -> Result<Identity, Ser
     let bearer =
         header_text(headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
     if let Some(token) = bearer.filter(|token| token.starts_with("cm_device_")) {
-        return state
+        let grant = state
             .store
             .credential(&hash(token.as_bytes()))
             .await?
-            .map(|grant| Identity(Some(grant)))
-            .ok_or(ServerError::Unauthorized);
+            .filter(|grant| !grant.revoked)
+            .ok_or(ServerError::Unauthorized)?;
+        state
+            .policy()?
+            .device(&format!("work:{}", grant.id))
+            .require(Operation::Read)?;
+        return Ok(Identity(Some(grant)));
     }
     if let Some(expected) = &state.token {
         let supplied = bearer
@@ -328,7 +333,25 @@ async fn grants(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
     authorize(&state, &headers, &workspace, Access::Owner).await?;
-    Ok(Json(json!({"items":state.store.grants(&workspace).await?})))
+    let policy = state.policy()?;
+    let items: Vec<_> = state
+        .store
+        .grants(&workspace)
+        .await?
+        .into_iter()
+        .map(|grant| {
+            let id = format!("work:{}", grant.id);
+            let mut view = json!(grant);
+            policy.device(&id).annotate(&mut view);
+            view["device_id"] = json!(id);
+            if grant.revoked {
+                view["access_mode"] = json!("disabled");
+                view["access_source"] = json!("workspace_grant_revoked");
+            }
+            view
+        })
+        .collect();
+    Ok(Json(json!({"items":items})))
 }
 
 async fn revoke(
@@ -516,7 +539,7 @@ fn prepare(state: &AppState, bot: &Bot, source: &str) -> Result<TaskRecord, Serv
     workflows::validate_input(&request)?;
     let mut task = workflows::make_task(id("team"), workflow, &request, Some(bot), None);
     task.source = source.into();
-    Ok(task)
+    crate::deployment::admit_team(state, task)
 }
 
 async fn start_run(
@@ -887,7 +910,27 @@ async fn publish(
             "More than 64 enabled triggers match this event type; narrow the event types",
         ));
     }
-    let (mut conflict, mut retryable, mut failed) = (false, false, false);
+    // A signed source can report a result only to an existing binding. No
+    // session, target, approval or free-form event text crosses this boundary.
+    let wakes = state
+        .store
+        .receive_external_event(cuemesh_persist::external_wakes::ExternalEvent {
+            source_id: source.id,
+            event_key: hash(event_id.as_bytes()),
+            digest: digest.clone(),
+            external_id: fields.external_id.clone(),
+            event_type: event_type.clone(),
+        })
+        .await;
+    let (wakeups, mut retryable) = match wakes {
+        Ok(count) => (count, false),
+        Err(error @ (PersistError::Conflict(_) | PersistError::NotFound(_))) => {
+            return Err(error.into())
+        }
+        // Keep existing trigger deliveries independent of a transient outbox error.
+        Err(_) => (0, true),
+    };
+    let (mut conflict, mut failed) = (false, false);
     let mut results = Vec::with_capacity(triggers.len());
     for trigger in &triggers {
         match deliver(&state, trigger, &event_id, &digest, &fields).await {
@@ -907,7 +950,7 @@ async fn publish(
             }
         }
     }
-    if !triggers.is_empty() {
+    if !triggers.is_empty() || wakeups > 0 {
         state.scheduler_notify.notify_one();
     }
     // A retry is safe: delivered triggers deduplicate, so only failures re-run.
@@ -915,7 +958,7 @@ async fn publish(
         StatusCode::SERVICE_UNAVAILABLE
     } else if conflict {
         StatusCode::CONFLICT
-    } else if triggers.is_empty() {
+    } else if triggers.is_empty() && wakeups == 0 {
         StatusCode::OK
     } else {
         StatusCode::ACCEPTED
@@ -926,6 +969,7 @@ async fn publish(
             "event_id": event_id,
             "event_type": event_type,
             "matched": triggers.len(),
+            "wakeups": wakeups,
             // Permanent per-trigger failures are reported but do not ask for a
             // retry: the owner must fix that trigger, not the producer resend.
             "failed": failed,

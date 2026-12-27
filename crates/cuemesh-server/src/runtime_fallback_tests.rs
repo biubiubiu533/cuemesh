@@ -453,6 +453,32 @@ async fn multi_hop_fallback_classifies_offline_login_quota_and_completes_preserv
     assert_eq!(status, StatusCode::OK);
     assert_eq!(final_run["status"], "completed");
     assert_eq!(final_run["agent_id"], "healthy-backup");
+    let attempts = final_run["deployment_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 5);
+    for (i, id) in [
+        "offline-primary",
+        "login-backup",
+        "quota-backup",
+        "turnfail-backup",
+        "healthy-backup",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(attempts[i]["runtime"], *id);
+        assert_eq!(
+            attempts[i]["deployment_contract"]["accessible_resources"]["runtimes"],
+            json!({(*id): "allow"})
+        );
+    }
+    assert_eq!(
+        attempts[0]["deployment_contract"],
+        created["deployment_contract"]
+    );
+    assert_eq!(
+        attempts[4]["deployment_contract"],
+        final_run["deployment_contract"]
+    );
     assert_eq!(final_run["original_runtime"], "offline-primary");
     assert_eq!(final_run["fallback_runtime"], "healthy-backup");
     assert_eq!(final_run["runtime_fallback_reason"], "turn_failed");
@@ -549,7 +575,7 @@ async fn uncertain_mid_stream_drop_is_parked_for_reconciliation_and_never_replay
         json!({"content": "follow-up after reconciliation"}),
     )
     .await;
-    assert_eq!(resumed_status, StatusCode::ACCEPTED);
+    assert_eq!(resumed_status, StatusCode::CONFLICT);
 
     dropping_srv.abort();
     backup_srv.abort();

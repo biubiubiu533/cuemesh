@@ -16,6 +16,7 @@ pub(super) async fn exchange(
 ) -> Result<Snapshot> {
     request.validate()?;
     node.binding.verify(&request.binding)?;
+    super::access::check(state, request, true)?;
     let bytes = match node.binding.target()? {
         Target::Local => {
             // Git and the SQLite migration both perform blocking filesystem
@@ -23,8 +24,14 @@ pub(super) async fn exchange(
             let node = node.clone();
             let home = root.join("workers");
             let local = request.clone();
+            let controller = state.clone();
             let snapshot = tokio::task::spawn_blocking(move || {
-                tokio::runtime::Handle::current().block_on(worker::handle(&node, &home, &local))
+                tokio::runtime::Handle::current().block_on(worker::handle_with(
+                    &node,
+                    &home,
+                    &local,
+                    Some(&controller),
+                ))
             })
             .await
             .map_err(|_| Fault::ExecutionNodeUnavailable)??;
@@ -38,6 +45,7 @@ pub(super) async fn exchange(
         serde_json::from_slice(&bytes).map_err(|_| Fault::NodeContractMismatch)?;
     if response.protocol != PROTOCOL
         || response.nonce != request.nonce
+        || response.admission_digest != super::digest(&request.admission)?
         || response.run_id != request.run_id
         || response.attempt != request.attempt
     {

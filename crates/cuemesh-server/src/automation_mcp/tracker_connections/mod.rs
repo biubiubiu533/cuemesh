@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{atomic::Ordering, Arc};
 
+mod access;
+pub(crate) use access::admitted;
 pub(super) use catalog::capabilities;
 pub(super) use tools::{call, handles, tools};
 
@@ -27,6 +29,8 @@ fn digest(value: Value) -> String {
 enum Failure {
     InvalidInput,
     Forbidden,
+    ResourceDisabled,
+    ResourceReadOnly,
     Configuration,
     AdapterAbsent,
     Unreachable,
@@ -52,6 +56,8 @@ impl Failure {
         let reason = match self {
             Self::InvalidInput => "Use only the documented arguments and a discovered credential reference. Never send a secret.",
             Self::Forbidden => "An authenticated, active interactive turn is required.",
+            Self::ResourceDisabled => "This provider is disabled for this run.",
+            Self::ResourceReadOnly => "This provider is read_only for this run.",
             Self::Configuration => "Ask the operator to check the collaboration profiles.",
             Self::AdapterAbsent => "No matching adapter is provisioned for this agent and project.",
             Self::Unreachable => "The provider could not be reached. Check service availability.",

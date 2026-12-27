@@ -1,3 +1,5 @@
+import type { ControlPage, ControlReceipt, RunControlEvent, RunSignal } from "./run-control";
+
 export interface Agent {
   id: string;
   name?: string;
@@ -144,7 +146,13 @@ function post<T>(path: string, body: object, idempotencyKey?: string): Promise<T
 
 const sessionPath = (id: string) => `/sessions/${encodeURIComponent(id)}`;
 
+const controlPath = (runId: string) => `/runs/${encodeURIComponent(runId)}/control`;
+
 export const api = {
+  control: (runId: string, signal: RunSignal, key: string, source: "desktop" | "web-chat" = "web-chat") =>
+    post<ControlReceipt>(controlPath(runId), { ...signal, source, idempotency_key: key }),
+  controls: (runId: string, after = 0, signal?: AbortSignal) =>
+    request<ControlPage>(`${controlPath(runId)}?after=${after}`, { signal, cache: "no-store" }),
   agents: (signal: AbortSignal) => request<{ agents: Agent[]; default_agent_id?: string | null; discovery_pending?: boolean }>("/agents", { signal }),
   runtimes: (signal: AbortSignal, refresh = false) =>
     request<Runtimes>(refresh ? "/runtimes?refresh=true" : "/runtimes", { signal, cache: "no-store" }),
@@ -253,11 +261,18 @@ export function watchRun(
   runId: string,
   signal: AbortSignal,
   onUpdate: (delta: string, connected: boolean, reset?: boolean) => void,
+  onControl?: (event: RunControlEvent) => void,
 ): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const stream = new EventSource("/api/v1/runs/" + encodeURIComponent(runId) + "/events");
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
     const close = (error?: unknown) => {
+      if (listeners.signal.aborted) return;
+      listeners.abort();
+      stream.onopen = null;
+      stream.onerror = null;
       stream.close();
       signal.removeEventListener("abort", abort);
       if (error) reject(error);
@@ -270,15 +285,32 @@ export function watchRun(
       if (stream.readyState === EventSource.CLOSED) close(new Error("CueMesh 运行事件流已关闭"));
       else onUpdate("", false);
     };
-    stream.addEventListener("prompt.started", () => onUpdate("", true, true));
-    stream.addEventListener("prompt.retry_wait", () => onUpdate("", true, true));
+    let lastControlCursor = -1;
+    for (const type of ["prompt.control", "prompt.steer.delivery", "prompt.input.requested", "prompt.input.resolved",
+      "prompt.approval.requested", "prompt.approval.resolved"] as const) {
+      stream.addEventListener(type, (event: MessageEvent<string>) => {
+        if (!onControl) return;
+        let data;
+        try { data = JSON.parse(event.data); } catch { return; }
+        if (data?.run_id !== runId) return;
+        // The SSE cursor also counts non-control events and can have gaps.
+        const cursor = event.lastEventId ? Number(event.lastEventId) : undefined;
+        if (cursor !== undefined && Number.isSafeInteger(cursor)) {
+          if (cursor <= lastControlCursor) return;
+          lastControlCursor = cursor;
+        }
+        onControl({ type, data });
+      }, options);
+    }
+    stream.addEventListener("prompt.started", () => onUpdate("", true, true), options);
+    stream.addEventListener("prompt.retry_wait", () => onUpdate("", true, true), options);
     stream.addEventListener("prompt.delta", (event: MessageEvent<string>) => {
       onUpdate(JSON.parse(event.data).delta ?? "", true);
-    });
-    stream.addEventListener("prompt.completed", () => close());
+    }, options);
+    stream.addEventListener("prompt.completed", () => close(), options);
     stream.addEventListener("prompt.failed", (event: MessageEvent<string>) => {
       close(new Error(JSON.parse(event.data).error || "Agent 运行失败"));
-    });
-    stream.addEventListener("prompt.cancelled", () => close(new Error("运行已取消")));
+    }, options);
+    stream.addEventListener("prompt.cancelled", () => close(new Error("运行已取消")), options);
   });
 }

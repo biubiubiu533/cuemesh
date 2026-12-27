@@ -66,8 +66,12 @@ class Conformance(unittest.TestCase):
         thread.start()
         self.env = {TOKEN_ENV: server.secret, "CUEMESH_ACCOUNT_ALICE_" + TOKEN_ENV: server.secret}
 
-    def start(self):
-        return service(binary, self.root, manifest(self.provider.server_port), **self.env)
+    def start(self, *, scoped=False):
+        team = manifest(self.provider.server_port)
+        if scoped:
+            for agent in team["agents"]:
+                agent["entrypoints"]["acp"]["command"].append("--expect-scoped-proxy")
+        return service(binary, self.root, team, **self.env)
 
     def denied(self, code, action, *args, **kwargs):
         with self.assertRaises(CueMeshError) as error:
@@ -139,7 +143,7 @@ class Conformance(unittest.TestCase):
 
     def test_runtime_uses_account_credential(self):
         self.env[TOKEN_ENV] = secrets.token_hex(32)
-        with self.start() as owner:
+        with self.start(scoped=True) as owner:
             def account(name):
                 data = owner.request("POST", "/api/v1/accounts", body={"id": name})
                 return client(owner, data["token"])
@@ -148,6 +152,48 @@ class Conformance(unittest.TestCase):
             self.assertFalse(self.provider.methods)
             self.assertEqual(prompt(account("alice"), "reader"), "fixture-read")
             self.assertEqual(self.provider.successes, 1)
+
+    def test_policy_applies_to_fresh_calls_handles_and_native_projection(self):
+        policy = self.root / "resources.yaml"
+        self.env["CUEMESH_RESOURCE_POLICY"] = str(policy)
+        self.env["CUEMESH_ISOLATION_ROOT"] = str(self.root / "isolated")
+
+        def write(mode, reads=False):
+            text = f"mcp_servers:\n  {PLUGIN}: {mode}\n"
+            if reads:
+                text += f"read_only_tools:\n  {PLUGIN}: [{TOOL}]\n"
+            policy.write_text(text, encoding="utf-8")
+
+        def access(owner):
+            rows = owner.request("GET", CONNECTIONS)["connections"]
+            row = next(item for item in rows if item["agent_id"] == "reader")
+            return row["access_mode"], row["access_source"]
+
+        write("read_only")
+        with self.start(scoped=True) as owner:
+            path = session(owner)
+            self.assertEqual(access(owner), ("read_only", "mcp_servers." + PLUGIN))
+            self.denied(403, invoke, owner, path)
+            self.assertFalse(self.provider.methods)
+            write("read_only", reads=True)
+            opened = invoke(owner, path)
+            self.assertEqual(prompt(owner, "reader"), "fixture-read")
+            self.assertEqual(self.provider.successes, 2)
+            self.capability(owner, "callable")
+            before = list(self.provider.methods)
+            write("disabled")
+            handle = path + "/" + opened["app_id"] + "/tools/call"
+            self.denied(403, owner.request, "POST", handle, body={"name": TOOL})
+            self.denied(403, invoke, owner, path)
+            self.denied(403, owner.set_agent_plugin, "reader", PLUGIN, enabled=True)
+            self.assertEqual(access(owner), ("disabled", "mcp_servers." + PLUGIN))
+            self.capability(owner, "disabled")
+            self.assertEqual(prompt(owner, "reader"), "binding-disabled")
+            self.assertEqual(self.provider.methods, before)
+            write("allow")
+            self.capability(owner, "authorized")
+            self.denied(404, owner.request, "POST", handle, body={"name": TOOL})
+            self.assertEqual(self.provider.methods, before)
 
     def test_stream_json_runtime(self):
         with self.start() as owner:

@@ -2,6 +2,9 @@
 //! durable task persistence, cursor-based event replay, idempotent admission retries,
 //! and explicit cancellation separation.
 use super::*;
+mod buddy_actions;
+mod requests;
+mod stack;
 
 #[derive(Debug, PartialEq)]
 struct SseFrame {
@@ -562,12 +565,20 @@ async fn explicit_cancel_is_distinct_from_hangup() {
             )
             .await;
             assert_eq!(status, StatusCode::OK);
+            assert!(!event_types(before_cancel["events"].as_array().unwrap())
+                .contains(&"prompt.control"));
             let hangup_cursor = before_cancel["next_after"].as_i64().unwrap();
 
             // Explicit cancel endpoint transitions the persisted task/run and appends its event.
             let cancel_path = format!("/api/v1/{endpoint}/{run_id}/cancel");
-            let (cancel_status, cancel_body) =
-                json_request(&app, "POST", &cancel_path, None, &[]).await;
+            let (cancel_status, cancel_body) = json_request(
+                &app,
+                "POST",
+                &cancel_path,
+                None,
+                &[("Idempotency-Key", "cancel-once")],
+            )
+            .await;
             assert_eq!(cancel_status, StatusCode::OK);
             let (expected_status, expected_event) = if running {
                 ("cancel_requested", "prompt.cancel_requested")
@@ -589,9 +600,25 @@ async fn explicit_cancel_is_distinct_from_hangup() {
             )
             .await;
             assert_eq!(status, StatusCode::OK);
+            let events = after_cancel["events"].as_array().unwrap();
+            assert_eq!(event_types(events), vec!["prompt.control", expected_event]);
+            assert_eq!(events[0]["data"]["kind"], "cancel");
+            assert_eq!(events[0]["data"]["run_id"], run_id);
+            assert_eq!(events[0]["data"]["actor"], "local-owner");
+            assert_eq!(events[0]["data"]["outcome"], expected_status);
+            let (status, replay) = json_request(
+                &app,
+                "POST",
+                &format!("/api/v1/runs/{run_id}/control"),
+                Some(json!({"kind":"cancel","idempotency_key":"cancel-once"})),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(replay, events[0]["data"]);
             assert_eq!(
-                event_types(after_cancel["events"].as_array().unwrap()),
-                vec![expected_event]
+                state.store.event_cursor(&session_id).await.unwrap(),
+                after_cancel["next_after"]
             );
 
             // Hang-up event remained a single client_hangup record with no cancellation reason.

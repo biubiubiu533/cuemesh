@@ -13,6 +13,7 @@ impl DccTarget {
     pub(super) async fn verify(&self, state: &AppState) -> Result<(), LiveCallError> {
         conversations::identifier(&self.app, "dccTarget.app")?;
         conversations::identifier(&self.instance_id, "dccTarget.instanceId")?;
+        state.require_dcc(Some(&self.instance_id), crate::Operation::Read)?;
         if self.pid == 0 {
             return Err(LiveCallError::InvalidRequest(
                 "dccTarget.pid must be a local process ID".into(),
@@ -123,21 +124,18 @@ impl ActiveCall {
             .await?;
         Ok(())
     }
-
-    pub(super) async fn cancel_pending(
+    pub(super) async fn dismiss(
         &self,
         state: &AppState,
-        run_id: &str,
-    ) -> Result<usize, LiveCallError> {
+        pending: &run_approvals::PendingApprovalInspect,
+        actor: &str,
+    ) -> Result<(), LiveCallError> {
         let _turn = self.interrupt_lock.lock().await;
         let _admission = self.enter(state).await?;
-        Ok(if self.dcc_target.is_some() {
-            state.pending_run_approvals.cancel_for_run(run_id).await
-        } else {
-            state
-                .pending_run_approvals
-                .cancel_for_session(&self.session_id)
-                .await
-        })
+        state
+            .pending_run_approvals
+            .dismiss_voice_request(state, pending, actor)
+            .await?;
+        Ok(())
     }
 }

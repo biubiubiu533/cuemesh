@@ -862,7 +862,11 @@ pub(super) async fn scan(
     accounts::ScopedState(state): accounts::ScopedState,
     Json(request): Json<ImportScanRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    let Some(home) = user_home_dir() else {
+    let Some(home) = state
+        .runtime_home()?
+        .map(|home| home.home)
+        .or_else(user_home_dir)
+    else {
         return Ok(Json(json!({ "sources": [] })));
     };
     let limit = request
@@ -903,7 +907,11 @@ pub(super) async fn execute(
             request.source
         )));
     }
-    let Some(home) = user_home_dir() else {
+    let Some(home) = state
+        .runtime_home()?
+        .map(|home| home.home)
+        .or_else(user_home_dir)
+    else {
         return Err(ServerError::InvalidRequest(
             "Unable to resolve user home directory".into(),
         ));

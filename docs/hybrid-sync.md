@@ -1,5 +1,10 @@
 # Hybrid deployment: local nodes and a central hub
 
+For offline desktop accounts, personal collections and permissioned team
+sharing, see [Sync selected memories](scoped-memory-sync.md). That opt-in
+protocol keeps notes local until selected. The single-owner setup below
+automatically uploads existing data and requires a common trust domain.
+
 Each workstation runs its own CueMesh with a local SQLite database (a **node**). A central CueMesh with PostgreSQL (the **hub**) collects their records and distributes shared configuration. Nodes keep working when the hub is unreachable; changes queue locally and upload when the connection returns. Design and exact rules: [ADR 0005](adr/0005-hybrid-sync.md).
 
 | Choose | Database | Use when |
@@ -45,4 +50,4 @@ Node tokens only work on `/api/v1/sync/hub/*`; owner and relay tokens do not wor
 
 ## Limits
 
-The hub's PostgreSQL must be version 13 or newer (the sync migration uses `gen_random_uuid()`; tested on 16). Changing a node's role or hub URL clears its pending upload queue and re-uploads current state (backfill); existing data is not lost, but unsent history of intermediate edits is replaced by the current values. Sync is polling-based (about every 2 s when healthy). A node does not download other nodes' sessions. The hub is still one owner trust domain, not a multi-tenant service. Restoring either side from a backup requires re-pairing; sync stops rather than guessing.
+The hub's PostgreSQL must be version 13 or newer (the sync migration uses `gen_random_uuid()`, tested on 16). Changing a single-owner node's role or hub URL clears its pending upload queue and re-uploads current state (backfill). Existing data is preserved, but unsent history of intermediate edits is replaced by the current values. Sync polls about every 2 s when healthy. A node does not download other nodes' sessions. Tenant-bound grants apply only to the separate [scoped memory protocol](scoped-memory-sync.md). Restoring either side from a backup requires re-pairing.

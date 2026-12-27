@@ -61,6 +61,27 @@ fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Git for Windows treats the verbatim disk prefix emitted by canonicalize
+/// as a UNC host. Use drive notation for Git arguments and porcelain keys,
+/// while keeping the canonical filesystem paths for all confinement checks.
+pub(super) fn git_path(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    #[cfg(windows)]
+    if matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+    {
+        let plain = text.strip_prefix(r"\\?\")?;
+        // Win32 normalization of these names could select another path.
+        if plain
+            .split(['\\', '/'])
+            .any(|part| part.ends_with([' ', '.']))
+        {
+            return None;
+        }
+        return Some(plain);
+    }
+    Some(text)
+}
+
 fn path_key(path: &Path) -> Option<String> {
     let text = path.to_str()?.trim();
     if text.is_empty() || !Path::new(text).is_absolute() {
@@ -78,7 +99,7 @@ fn path_key(path: &Path) -> Option<String> {
     }
     // Git's --porcelain paths use forward slashes even on Windows; normalize
     // separators so path comparisons match the OS path returned by Git.
-    let flattened = normalized.to_string_lossy().replace('\\', "/");
+    let flattened = git_path(&normalized)?.replace('\\', "/");
     #[cfg(windows)]
     {
         Some(flattened.to_lowercase())
@@ -116,6 +137,7 @@ pub(crate) async fn record_ownership_with_base(
     if task_id.trim().is_empty() {
         return Err(ServerError::InvalidRequest("empty task id".into()));
     }
+    state.check_session_paths(checkout.to_str(), worktree.to_str())?;
     let checkout_key = path_key(checkout)
         .ok_or_else(|| ServerError::InvalidRequest("checkout must be an absolute path".into()))?;
     let worktree_key = path_key(worktree)
@@ -434,6 +456,12 @@ impl Ownership {
 
 /// Run blocking Git and SQLite inspection off the async scheduler/request path.
 fn evaluate_blocking(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
+    if state
+        .check_session_paths(ownership.checkout.to_str(), ownership.worktree.to_str())
+        .is_err()
+    {
+        return ReclaimDecision::Deferred("worktree is outside the account workspace".into());
+    }
     let task = match state.store.get_task_blocking(&ownership.task_id) {
         Ok(Some(task)) => task,
         Ok(None) => return ReclaimDecision::Deferred("task record is missing".into()),
@@ -923,6 +951,8 @@ fn collect_report_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    command.args(["-c", "core.longpaths=true"]);
     command.current_dir(dir).args(args);
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -932,8 +962,8 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
 }
 
 fn remove_worktree(checkout: &Path, worktree: &Path) -> Result<(), String> {
-    let path = worktree.to_string_lossy();
-    let output = git_command(checkout, &["worktree", "remove", path.as_ref()])
+    let path = git_path(worktree).ok_or_else(|| "unsupported Git worktree path".to_owned())?;
+    let output = git_command(checkout, &["worktree", "remove", path])
         .output()
         .map_err(|err| format!("git worktree remove failed to start: {err}"))?;
     if output.status.success() {

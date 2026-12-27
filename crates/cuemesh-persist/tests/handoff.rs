@@ -164,6 +164,7 @@ async fn contract(db: &dyn Store) {
     guardrails::workflow_session_ancestor(db, &link).await;
     db.cancel_task("workflow", END).await.unwrap();
     guardrails::sender_and_sibling_identity(db).await;
+    guardrails::rewind_obeys_original_branch(db).await;
 }
 
 #[tokio::test]

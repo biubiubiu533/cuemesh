@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 async fn launch_failure_and_timeout_are_distinct_terminal_command_receipts() {
     use crate::command_receipts::{CommandState, TerminationReason};
     let f = Fixture::new("local");
-    let mut request = f.request();
+    let mut request = f.request().await;
+    let state = f.state(Some(OWNER)).await;
     request.operation_id = Some("command".into());
     let missing = vec![f.dir().join("missing-program").display().to_string()];
-    let failed = operations::execute(&request, f.dir(), &missing, 5_000).await;
+    let failed = operations::execute(&state, &request, f.dir(), &missing, 5_000).await;
     assert_eq!(failed.state, CommandState::LaunchFailed);
     assert_eq!(
         failed.termination_reason,
@@ -30,7 +31,7 @@ async fn launch_failure_and_timeout_are_distinct_terminal_command_receipts() {
     #[cfg(not(windows))]
     let wait = ["sh", "-c", "sleep 60"];
     let argv: Vec<String> = wait.into_iter().map(str::to_owned).collect();
-    let timed = operations::execute(&request, f.dir(), &argv, 20).await;
+    let timed = operations::execute(&state, &request, f.dir(), &argv, 20).await;
     assert_eq!(timed.state, CommandState::TimedOut);
     assert_eq!(timed.termination_reason, Some(TerminationReason::Timeout));
     assert!(timed.is_failed_event());
@@ -189,9 +190,9 @@ async fn headless_guest_never_uses_host_input_or_implicitly_stops() {
     assert_eq!(rejected["local_fallback"], false);
     assert!(!f.dir().join("node-state").exists());
 
-    let mut request = f.request();
+    let mut request = f.request().await;
     request.operation = Action::Teardown;
-    let task = task::load_or_create(&state, &f.node.binding, &request.run_id, 1, true)
+    let task = task::load_or_create(&state, &f.node.binding, &request.run_id, 1, true, None)
         .await
         .unwrap();
     assert_eq!(
@@ -263,7 +264,7 @@ async fn bounded_text_files_reject_escapes_symlinks_and_git_metadata() {
 #[tokio::test]
 async fn changed_or_absent_checkout_is_never_recreated_on_reconnect() {
     let f = Fixture::new("ssh:fixture");
-    let mut request = f.request();
+    let mut request = f.request().await;
     let root = f.dir().join("worker");
     let snapshot = worker::handle(&f.node, &root, &request).await.unwrap();
     let cwd = Path::new(&snapshot.workspace.cwd);
@@ -292,7 +293,7 @@ async fn missing_repository_never_adopts_an_enclosing_git_checkout() {
     let missing = outer.join("not-a-repository");
     std::fs::create_dir(&missing).unwrap();
     f.node.binding.repository = missing.display().to_string();
-    let result = worker::handle(&f.node, &f.dir().join("worker"), &f.request()).await;
+    let result = worker::handle(&f.node, &f.dir().join("worker"), &f.request().await).await;
     assert_eq!(result.unwrap_err(), Fault::WorkspaceUnavailable);
     assert_eq!(
         git(&outer, &["worktree", "list", "--porcelain"])
@@ -305,7 +306,7 @@ async fn missing_repository_never_adopts_an_enclosing_git_checkout() {
 #[tokio::test]
 async fn interrupted_reservation_blocks_writes_and_reclaim_even_after_restart() {
     let f = Fixture::new("ssh:fixture");
-    let mut request = f.request();
+    let mut request = f.request().await;
     let root = f.dir().join("worker");
     let ready = worker::handle(&f.node, &root, &request).await.unwrap();
     let key = format!("node-journal:{}", request.run_id);
@@ -392,12 +393,13 @@ async fn scoped_mcp_retains_auth_and_pins_instance_before_tool_call() {
         .route("/mcp", post(mcp_handler))
         .with_state(calls.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = f.state(Some(OWNER)).await;
     assert!(matches!(
-        mcp::Forward::authorize(&f.node, "unspecified"),
+        mcp::Forward::authorize(&state, &f.node, "unspecified"),
         Err(Fault::McpUnavailable)
     ));
     assert!(matches!(
-        mcp::Forward::authorize(&f.node, "dcc.ui-control__click"),
+        mcp::Forward::authorize(&state, &f.node, "dcc.ui-control__click"),
         Err(Fault::DesktopUnavailable)
     ));
     let bad = mcp::Forward::new(&f.node, "bad-fixture-grant".into()).unwrap();

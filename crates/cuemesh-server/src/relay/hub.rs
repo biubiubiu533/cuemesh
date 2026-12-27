@@ -381,6 +381,12 @@ pub async fn accept_tunnel_upgrade(
         }
     };
 
+    if let Err(error) = state.policy().and_then(|p| {
+        p.relay(&tenant_id, &node_id)
+            .require(crate::Operation::Read)
+    }) {
+        return error.into_response();
+    }
     let Some(ws_key) = request
         .headers()
         .get(header::SEC_WEBSOCKET_KEY)
@@ -724,6 +730,16 @@ async fn forward_to_workstation(
     prefix_override: Option<String>,
     request: Request<Body>,
 ) -> Response<Body> {
+    if let Err(error) = state.policy().and_then(|p| {
+        let safe = matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
+        p.relay(&tenant_id, &node_id).require(if safe {
+            crate::Operation::Read
+        } else {
+            crate::Operation::Change
+        })
+    }) {
+        return error.into_response();
+    }
     let Some(tunnel) = state.relay_hub.get(&tenant_id, &node_id).await else {
         return (
             StatusCode::BAD_GATEWAY,

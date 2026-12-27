@@ -108,7 +108,7 @@ def serve(server):
 
 
 @contextmanager
-def adapter(provider):
+def adapter(provider, *, embedder=None):
     from bridge import HyMemory, Mem0, mem0_config
 
     if provider == "mem0":
@@ -120,9 +120,12 @@ def adapter(provider):
         other = mem0_config("other.sqlite")
         CHECK.assertNotEqual(config["vector_store"], other["vector_store"])
         CHECK.assertNotEqual(config["history_db_path"], other["history_db_path"])
-        config["vector_store"]["config"]["embedding_model_dims"] = 16
-        config["embedder"] = {"provider": "openai", "config": {"embedding_dims": 16}}
+        dims = 16 if embedder is None else embedder.dimensions
+        config["vector_store"]["config"]["embedding_model_dims"] = dims
+        config["embedder"] = {"provider": "openai", "config": {"embedding_dims": dims}}
         with closing(Memory.from_config(config)) as sdk, closing(sdk.vector_store.client):
+            if embedder is not None:
+                sdk.embedding_model = embedder
             yield Mem0(sdk)
     else:
         # Force Hy-Memory's character-count fallback without fetching a BPE file.

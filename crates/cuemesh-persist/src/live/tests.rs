@@ -155,6 +155,77 @@ async fn live_postgres_workers_share_notifications() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable non-bypass PostgreSQL schema"]
+async fn postgres_shared_pool_isolates_account_wakes() {
+    use cuemesh_core::platform::Principal;
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let pool = crate::PostgresStore::open_with_pool_size(&dsn, 1)
+        .await
+        .unwrap();
+    pool.migrate().await.unwrap();
+    let principal = |id: &str| Principal {
+        subject_id: format!("account:{id}"),
+        tenant_id: id.into(),
+        ..Principal::local_owner()
+    };
+    let alice = pool.for_principal(&principal("live-a")).await.unwrap();
+    let bob = pool.for_principal(&principal("live-b")).await.unwrap();
+    for store in [&alice, &bob] {
+        store.migrate().await.unwrap();
+        store
+            .upsert_session(&SessionRecord {
+                id: "same".into(),
+                agent_id: "maya".into(),
+                status: "open".into(),
+                created_at: "1".into(),
+                updated_at: "1".into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut first = alice
+        .event_topics()
+        .unwrap()
+        .subscribe(event_topic("same", None));
+    let mut second = bob
+        .event_topics()
+        .unwrap()
+        .subscribe(event_topic("same", None));
+    let mut owner = pool
+        .event_topics()
+        .unwrap()
+        .subscribe(event_topic("same", None));
+    for store in [&alice, &bob] {
+        store
+            .append_event(&EventRecord {
+                id: "shared-id".into(),
+                session_id: "same".into(),
+                seq: 0,
+                event_type: "prompt.delta".into(),
+                data: json!({"run_id":"one"}),
+                created_at: "1".into(),
+            })
+            .await
+            .unwrap();
+        let (expected, other) = if std::ptr::eq(store, &alice) {
+            (&mut first, &mut second)
+        } else {
+            (&mut second, &mut first)
+        };
+        expected.receiver.try_recv().unwrap();
+        assert!(matches!(
+            other.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            owner.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn live_join_during_a_write_observes_the_commit_without_waiting_on_the_writer() {
     let dir = tempfile::tempdir().unwrap();
     let store = RelationalStore::open(&dir.path().join("session.db")).unwrap();

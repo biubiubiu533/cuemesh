@@ -520,6 +520,8 @@ async fn execute_mesh_request(state: &AppState, body: &[u8]) -> (u16, Vec<u8>) {
                 super::mesh::execute_local_mesh_request(state, &mesh_req, node_id, cfg.alias).await;
             let code = if res.ok {
                 200
+            } else if res.status == "denied" {
+                403
             } else if res.status == "instance_changed" {
                 409
             } else if matches!(

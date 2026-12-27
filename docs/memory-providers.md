@@ -4,20 +4,27 @@ The service selects a backend for explicit facts. Unbound agents retain the exis
 
 ## Call from a trusted client
 
-For HTTP records use the configured owner token or a mapped
-[external identity](external-identity.md) bearer. Isolated static account
-tokens can access retained facts through context recall and the MCP tool.
-Anonymous loopback, browser cookies and unscoped delegated tools cannot
-call the record API. Mutation additionally requires account write. Never
-put the owner token in a browser extension.
+`POST /api/v1/personal/{id}/memory/records` accepts the configured owner
+token, an **isolated static account token** or an authorized
+[mapped identity](external-identity.md) bearer. All operations require
+`account:read`. Both `write` and `forget` additionally require `account:write`.
+The owner's wildcard scope covers both. Anonymous loopback, browser cookies
+and unscoped delegated tools cannot call this API. Never put the owner token
+in a browser extension.
 
-The personal store has one supported workspace (`default`) per account.
-The authenticated principal determines both. A missing or different workspace
-fails closed. The existing agent ID selects a corpus inside that account,
-independent of device. Only `POST /api/v1/personal/{id}/memory/records` uses
-this account grant. The personal file, SQL, identity, timeline, connector and
-schedule routes keep their owner checks. Use the exact same agent ID on both
-clients. Do not send account, provider, tenant, workspace or scope fields.
+The existing personal memory file and SQL routes (`memory/file` and
+`memory/query`) and Desktop routes (`memory/update` and `memory/recall`)
+keep their owner or mapped-user checks. An isolated static account token
+does not grant access to those routes. The optional
+[Desktop bridge](#dcc-buddy-desktop-explicit-saves) also checks the record
+permissions before contacting a provider.
+
+The authenticated account is the data boundary. Static account tokens use
+the default workspace. Mapped identities get tenant and workspace metadata
+from the operator's grant. Use distinct accounts for private workspaces.
+The agent ID selects a corpus inside that account, independent of device.
+Use the same agent ID on both clients. Do not send account, provider,
+tenant, workspace or scope overrides.
 
 ```python
 import json, os, urllib.request
@@ -37,7 +44,9 @@ fact = record(op="read", source=ref)["hit"]
 record(op="forget", source=ref)
 ```
 
-The MCP equivalent uses `/mcp`, `tools/call`, tool `memory_records`, with the same arguments plus `agent_id`. For example
+For MCP, use the owner or isolated static account token with `/mcp` and
+`tools/call`. The `memory_records` tool takes the same arguments plus
+`agent_id`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_records","arguments":{"agent_id":"maya","op":"search","query":"lighting"}}}
@@ -48,6 +57,62 @@ Use a stable, non-secret event key for writes (up to 256 bytes). Retain the **re
 The same facts are available through `GET /api/v1/contexts/search?scope=memory&clientId=maya&q=lighting` and the returned reference via `GET /api/v1/contexts/maya/memory/records/{recordId}?kind=memory`. A bridge owns ranking for that selection. There is no local fallback on an empty result, timeout or permission failure. Evolution replay data and learned alternative queries stay local. Historical facts never establish current permissions or live DCC targets.
 
 Super Agent builds `ScopedMemory::super_agent(state, scope)` after validating a binding. Its `write`, `search`, `read`, and `forget` use the run ID as source. Empty query returns recent entries. Only trusted policy may construct a private or explicitly shared scope. For external routing use `kind: "super_agent"` and the exact opaque scope produced by `Binding::memory_scope`. Neither HTTP nor MCP record callers can supply this namespace.
+
+## DCC Buddy Desktop explicit saves
+
+An external binding alone leaves the Desktop client's local memory behavior
+unchanged. To opt in, the operator sets `"desktop_explicit_facts": true` on
+the selected `kind: "agent"` row in the account's `.memory-bindings.json`.
+Keep `allow_egress`, `allow` and `capabilities` restricted to the intended
+operations. Omission or `false` restores local handling on the two Desktop
+routes. Switching the flag never migrates or deletes data.
+
+Choose the exact agent ID sent by the client. Desktop 0.1.15 uses
+`voxy-lead` when `agentId` is omitted. The example below selects `maya`
+explicitly and assumes an approved binding for that agent.
+
+Use the configured owner token or an authorized
+[mapped bearer](external-identity.md) for the existing personal routes.
+The provider path checks account read and additionally requires account
+write for changes. A static non-owner account token, anonymous loopback
+or a browser cookie alone cannot enable this path. Client labels convey
+no permissions.
+
+```ts
+const saved = await desktop.updatePersonalMemory({
+  agentId: "maya", action: "remember", content: "Use amber lighting",
+});
+if (saved.storage !== "memory.v1" || typeof saved.source !== "string") {
+  throw new Error("Expected an external memory receipt");
+}
+const { results } = await desktop.recallPersonalMemory("amber", "maya");
+await desktop.updatePersonalMemory({
+  agentId: "maya", action: "forget", content: saved.source,
+});
+```
+
+- `POST /api/v1/personal/{id}/memory/update` accepts a single plain-text
+  `remember` with the client's explicit `desktop` source. Each save has a
+  new event ID. Store the returned opaque `source` to forget that exact fact.
+  A keyword cannot delete provider records. If a response is lost, look
+  up the record through `memory_records` before submitting another save.
+- Browser tracking, feed favorites, consolidation summaries, other or
+  omitted source labels, topics, generated Markdown index links, expiring
+  notes and local history references keep their local behavior. The
+  client protocol cannot attest to a human click. Enable this option only
+  for clients that reserve this request shape for explicit saves.
+- `GET /api/v1/personal/{id}/memory/recall?q=...` sends only the explicit
+  search terms and returns up to five verified text hits. It does not
+  load local notes, histories or episodes. Normal turn context assembly
+  and local memory files are independent of this option.
+- Text and search limits are 4096 and 256 UTF-8 bytes. Multiline input,
+  URL and document-shaped input, recognized secrets and scope overrides
+  are rejected on the provider path. Treat all input as potentially
+  sensitive. A missing credential, offline bridge or denied operation
+  returns an error without writing to local memory or recalling it instead.
+
+See the [headless Windows run](provider-conformance.md#desktop-client-module)
+for evidence and host limits.
 
 ## Opt in to a bridge
 

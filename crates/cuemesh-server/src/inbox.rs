@@ -11,7 +11,7 @@ pub(super) struct ListQuery {
 }
 
 pub(super) async fn list(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ServerError> {
     let limit = query.limit.unwrap_or(40);
@@ -86,7 +86,7 @@ fn item_response(item: Value) -> Response {
 }
 
 pub(super) async fn detail(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
     Ok(item_response(state.store.inbox_item(&id).await?))
@@ -99,7 +99,7 @@ pub(super) struct ReadInput {
 }
 
 pub(super) async fn mark_read(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<ReadInput>,
 ) -> Result<Response, ServerError> {
@@ -119,7 +119,7 @@ pub(super) struct Preferences {
 }
 
 pub(super) async fn preferences(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(input): Json<Preferences>,
@@ -141,7 +141,7 @@ pub(super) async fn preferences(
 }
 
 pub(super) async fn events(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {

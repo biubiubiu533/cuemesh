@@ -67,7 +67,7 @@ pub(super) fn runtime_request(
     let target = json!({
         "run_id": task.id, "session_id": task.session_id, "event_id": event.id,
         "event_type": event.event_type, "approval_id": event.data["approval_id"],
-        "input_id": event.data["input_id"]
+        "input_id": event.data.get("input_id").or_else(||event.data.get("request_id"))
     });
     db.execute(
         "INSERT INTO inbox_items
@@ -83,6 +83,7 @@ fn request_id(task: &TaskRecord, event: &EventRecord) -> String {
     let request = event.data["approval_id"]
         .as_str()
         .or_else(|| event.data["input_id"].as_str())
+        .or_else(|| event.data["request_id"].as_str())
         .unwrap_or("external");
     format!("runtime_request:{}:{}:{request}", task.id, task.attempts)
 }

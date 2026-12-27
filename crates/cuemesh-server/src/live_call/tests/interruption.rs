@@ -69,7 +69,16 @@ async fn completion_during_interrupt_preserves_success_and_failure() {
         let interrupted = tokio::spawn({
             let state = state.clone();
             let call = call.clone();
-            async move { interrupt_active_run(&state, &call, "client_interrupt").await }
+            async move {
+                interrupt_active_run(
+                    &state,
+                    &call,
+                    "client_interrupt",
+                    run_control::Caller::internal("voice"),
+                    None,
+                )
+                .await
+            }
         });
         entered.notified().await;
         complete(&state, status).await;
@@ -83,7 +92,7 @@ async fn completion_during_interrupt_preserves_success_and_failure() {
             )
             .await;
         } else {
-            finalize_live_run_failure(&call, "racing", "Expected failure").await;
+            finalize_live_run_failure(&call, "racing", "Expected failure", true).await;
         }
         resume.notify_one();
         assert!(interrupted.await.unwrap().unwrap().is_none());
@@ -160,19 +169,38 @@ async fn concurrent_interrupts_and_follower_announce_once() {
     let call = call_fixture(&state).await;
     *call.active_run.lock().await = Some(enqueue(&state, &call, "queued").await);
     let (a, b) = tokio::join!(
-        interrupt_active_run(&state, &call, "client_interrupt"),
-        interrupt_active_run(&state, &call, "voice_stop"),
+        interrupt_active_run(
+            &state,
+            &call,
+            "client_interrupt",
+            run_control::Caller::internal("voice"),
+            None
+        ),
+        interrupt_active_run(
+            &state,
+            &call,
+            "voice_stop",
+            run_control::Caller::internal("voice"),
+            None
+        ),
     );
     assert_eq!(
         usize::from(a.unwrap().is_some()) + usize::from(b.unwrap().is_some()),
         1
     );
-    finalize_live_run_cancelled(&call, "queued").await;
+    finalize_live_run_cancelled(&call, "queued", true).await;
     let history = call.history.lock().await;
-    for name in ["live.interrupted", "live.reply.done"] {
+    for name in [
+        "live.interrupted",
+        "live.reply.done",
+        "live.control.feedback",
+    ] {
         assert_eq!(history.1.iter().filter(|e| e.event == name).count(), 1);
     }
-    assert_eq!(spoken.lock().await.len(), 1);
+    assert!(
+        spoken.lock().await.is_empty(),
+        "a stop receipt must never prompt the speech model"
+    );
 }
 
 #[tokio::test]
@@ -187,7 +215,16 @@ async fn completion_before_cancel_continues_to_next_queued_run() {
     let interrupted = tokio::spawn({
         let state = state.clone();
         let call = call.clone();
-        async move { interrupt_active_run(&state, &call, "client_interrupt").await }
+        async move {
+            interrupt_active_run(
+                &state,
+                &call,
+                "client_interrupt",
+                run_control::Caller::internal("voice"),
+                None,
+            )
+            .await
+        }
     });
     entered.notified().await;
     complete(&state, "completed").await;

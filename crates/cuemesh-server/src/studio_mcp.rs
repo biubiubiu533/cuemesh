@@ -30,6 +30,7 @@ impl Connection {
         let Some((app, instance)) = studio::bound_target(task.context.as_ref()) else {
             return Ok(None);
         };
+        state.require_dcc(Some(instance), Operation::Read)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|_| {
@@ -139,7 +140,12 @@ async fn rpc(
             let name = request["params"]["name"].as_str().unwrap_or_default();
             // `read_tool_output` is a dedicated read path that takes arguments;
             // it is bound to this run's session and never a caller-supplied path.
-            if name == "read_tool_output" {
+            if let Err(error) = scope
+                .state
+                .require_dcc(Some(&scope.instance), Operation::Read)
+            {
+                json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
+            } else if name == "read_tool_output" {
                 call_read_tool_output(&scope, args).await
             } else if !(args.is_null() || args.as_object().is_some_and(serde_json::Map::is_empty)) {
                 json!({"content":[{"type":"text","text":"This tool uses the current instance and accepts no arguments"}],"isError":true})
@@ -341,6 +347,7 @@ mod tests {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "export".into(),
             options_json: None,
             context: None,

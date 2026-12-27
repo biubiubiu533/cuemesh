@@ -5,6 +5,8 @@ pub(super) struct CreateRunRequest {
     content: String,
     notification: Option<cuemesh_core::notification::NotificationPolicy>,
     context: Option<Value>,
+    #[serde(default, alias = "userTask")]
+    user_task: Option<user_tasks::RequestHint>,
     #[serde(default)]
     options: run_options::RunOptions,
     /// Schedule a run instead of starting it now; omitted means immediately due.
@@ -91,7 +93,14 @@ pub(super) async fn create_session_run(
             .map(|goal| (goal.objective.clone(), goal.limits.clone())),
         parent: parent.clone(),
     };
-    let task = enqueue_admitted_turn(
+    let registration = user_tasks::text_registration(
+        &state,
+        &request.content,
+        request.context.as_ref(),
+        request.user_task,
+        parent.is_none(),
+    )?;
+    let task = enqueue_requested_turn(
         &state,
         &session,
         TurnRequest {
@@ -106,9 +115,12 @@ pub(super) async fn create_session_run(
             runtime_fallback: request.runtime_fallback,
         },
         &admission,
+        registration,
     )
     .await?;
     let mut run = prompt_run(&task);
+    user_tasks::attach_receipt(&state, &task, &mut run).await?;
+    deployment::expose(&state, &mut run).await?;
     if let Some((parent, policy)) = parent {
         // Linked in the admission transaction; a replay with another parent is 409.
         run["parent_run_id"] = json!(parent);
@@ -128,20 +140,17 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "id": task.id, "session_id": task.session_id, "agent_id": task.agent_id,
         "kind": task.kind, "source": task.source, "status": task.status,
         "attempts": task.attempts, "max_attempts": task.max_attempts,
-        "run_after": task.run_after,
+        "run_after": task.run_after, "waiting_reason": task.waiting_reason,
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at, "error": task.last_error,
         // This run's original outcome is immutable. GET session /resume reports
         // whether an unacknowledged outcome still fences further work now.
         "original_outcome_unconfirmed": task.needs_reconciliation(),
-        "needs_reconciliation": task.needs_reconciliation(),
+        "needs_reconciliation": task.needs_reconciliation() || task.status == cuemesh_persist::task_checkpoints::HELD,
         "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
     });
     if let Some(policy) = task.notification() {
         run["notification"] = json!(policy);
-    }
-    if task.kind == crate::execution_nodes::TASK_KIND {
-        run["kind"] = json!(task.kind);
     }
     if let Some(context) = &task.context {
         run["context"] = context.clone();
@@ -387,8 +396,20 @@ pub(super) async fn enqueue_admitted_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
+    enqueue_requested_turn(state, session, request, admission, None).await
+}
+
+pub(super) async fn enqueue_requested_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+    registration: Option<cuemesh_persist::user_tasks::Registration>,
+) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    let prepared = prepare_turn_without_skill_check(state, session, &request, admission)
+        .await?
+        .with_registration(registration);
     if let Err(err) = runtime_policy::ensure_session_not_revoked(
         state.store.as_ref(),
         &session.id,
@@ -463,6 +484,23 @@ pub(super) async fn enqueue_admitted_turn(
 }
 
 impl PreparedTurn {
+    pub(super) fn with_registration(
+        mut self,
+        registration: Option<cuemesh_persist::user_tasks::Registration>,
+    ) -> Self {
+        if let Some(reg) = &registration {
+            // Default text admission must still replay pre-upgrade keys.
+            if reg.intent != cuemesh_persist::user_tasks::Intent::New
+                || reg.alias.is_some()
+                || reg.summary_supplied
+            {
+                self.fingerprint = digest(&json!([self.fingerprint, reg]));
+            }
+        }
+        self.registration = registration;
+        self
+    }
+
     /// Finish only the storage work once validation and runtime preparation are done.
     pub(super) async fn commit(
         self,
@@ -491,15 +529,31 @@ impl PreparedTurn {
             task,
             fingerprint,
             mut provenance,
+            registration,
         } = self;
-        if let Some(sid) = task.session_id.as_deref() {
-            if let Err(err) = runtime_policy::ensure_session_not_revoked(
-                state.store.as_ref(),
-                sid,
-                &state.scope.account_id,
-            )
-            .await
+        let gate = async {
+            let guard = if registration
+                .as_ref()
+                .is_some_and(|reg| reg.intent != cuemesh_persist::user_tasks::Intent::New)
             {
+                Some(automation_mcp::guard_continuation(state, &task).await?)
+            } else {
+                None
+            };
+            if let Some(sid) = task.session_id.as_deref() {
+                runtime_policy::ensure_session_not_revoked(
+                    state.store.as_ref(),
+                    sid,
+                    &state.scope.account_id,
+                )
+                .await?;
+            }
+            Ok::<_, ServerError>(guard)
+        }
+        .await;
+        let _selection_guard = match gate {
+            Ok(guard) => guard,
+            Err(err) => {
                 if let Some(key) = key {
                     if let Some((replayed, _)) = state
                         .store
@@ -520,9 +574,14 @@ impl PreparedTurn {
                 }
                 return Err(err);
             }
-        }
+        };
         let idempotency = key.map(|key| (key, fingerprint.as_str()));
-        let (task, created) = if admission.goal.is_some() || admission.parent.is_some() {
+        let (task, created) = if let Some(registration) = registration {
+            state
+                .store
+                .admit_request(&task, idempotency, admission, registration)
+                .await?
+        } else if admission.goal.is_some() || admission.parent.is_some() {
             state
                 .store
                 .admit_task(&task, idempotency, admission)
@@ -537,6 +596,7 @@ impl PreparedTurn {
 }
 
 pub(super) struct PreparedTurn {
+    registration: Option<cuemesh_persist::user_tasks::Registration>,
     pub task: TaskRecord,
     pub provenance: super::session_provenance::SessionProvenance,
     pub(super) fingerprint: String,
@@ -549,6 +609,8 @@ fn strip_reserved_task_context(context: Option<Value>) -> Option<Value> {
     let mut context = context?;
     if let Some(object) = context.as_object_mut() {
         object.remove(rate_limit_hold::CONTEXT_KEY);
+        object.remove("deployment_contract");
+        object.remove("deployment_attempts");
     }
     runtime_fallback::strip_transient_fields(&mut context);
     Some(context)
@@ -617,7 +679,7 @@ async fn prepare_turn_without_skill_check(
         .as_ref()
         .and_then(|ctx| ctx.pointer("/external_resume"))
         .is_some_and(|v| !v.is_null())
-        && state.account_id != accounts::DEFAULT_ACCOUNT_ID
+        && (state.isolation.is_some() || state.account_id != accounts::DEFAULT_ACCOUNT_ID)
     {
         return Err(ServerError::Forbidden);
     }
@@ -654,6 +716,7 @@ async fn encode_turn(
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
+    let mut session_workspace = None;
     let (options_json, execution_dir, effective_model, effective_effort, provenance_harness) =
         if model_api::is_model_api_agent(agent) {
             let resolved = directory
@@ -689,28 +752,17 @@ async fn encode_turn(
             let opts = request
                 .options
                 .encode_with_skills(entrypoint, &allowed_skills)?;
-            // Bind task execution_dir to the session's configured worktree/project_dir,
-            // falling back to the agent's active registered project when present on disk.
-            let bound_project_dir =
-                super::load_session_threads_meta(state)
-                    .await
-                    .ok()
-                    .and_then(|(_, map)| {
-                        map.get(&session.id).and_then(|meta| {
-                            meta.get("worktree_path")
-                                .or_else(|| meta.get("project_dir"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
-                                .map(str::to_owned)
-                        })
-                    });
-            let bound_project_dir = match bound_project_dir {
-                Some(dir) => Some(dir),
-                None => {
-                    crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id)
-                        .await
-                }
+            let bound_project_dir = if request.source == cuemesh_persist::coding_thread::SOURCE {
+                // The coding endpoint pins its explicit project before enqueue,
+                // independent of the origin session's mutable selection.
+                None
+            } else {
+                let workspace = state
+                    .session_workspace(&session.id, &session.agent_id, entrypoint_cwd(entrypoint))
+                    .await?;
+                let cwd = workspace.cwd.clone();
+                session_workspace = Some(workspace);
+                cwd
             };
             let eff_model = request
                 .options
@@ -724,7 +776,7 @@ async fn encode_turn(
                 .filter(|e| !e.trim().is_empty());
             (
                 opts,
-                bound_project_dir.or_else(|| entrypoint_cwd(entrypoint)),
+                bound_project_dir,
                 eff_model,
                 eff_effort,
                 Some("acp".to_string()),
@@ -761,7 +813,7 @@ async fn encode_turn(
         input.push(json!({ "runtime_fallback": policy }));
     }
     let fingerprint = digest(&json!(input));
-    let task = TaskRecord {
+    let mut task = TaskRecord {
         id: format!("run_{}", Uuid::new_v4().simple()),
         session_id: Some(session.id.clone()),
         agent_id: session.agent_id.clone(),
@@ -770,6 +822,7 @@ async fn encode_turn(
         thread_id: Some(thread_id),
         worker_id: None,
         execution_dir,
+        deployment_admission: None,
         prompt: redact_secrets(request.content),
         options_json,
         context,
@@ -786,6 +839,7 @@ async fn encode_turn(
         updated_at: timestamp,
         completed_at: None,
     };
+    deployment::admit_prompt(state, &mut task, session_workspace).await?;
     let provenance = super::session_provenance::SessionProvenance {
         schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
         session_id: session.id.clone(),
@@ -798,6 +852,7 @@ async fn encode_turn(
         bound_at: task.created_at.clone(),
     };
     Ok(PreparedTurn {
+        registration: None,
         task,
         fingerprint,
         provenance,
@@ -921,36 +976,57 @@ pub(super) fn message_record(session_id: &str, role: &str, content: &str) -> Mes
 
 pub(super) async fn cancel_run(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(prompt_run(&request_cancel(&state, &id).await?)))
+    let caller = run_control::Caller::new(&principal, "http");
+    let receipt = run_control::submit(
+        &state,
+        &id,
+        caller,
+        request_key(&headers)?,
+        run_control::Signal::Cancel {},
+    )
+    .await?;
+    let task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id))?;
+    let mut result = prompt_run(&task);
+    result["control"] = receipt;
+    Ok(Json(result))
 }
 
 pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRecord, ServerError> {
-    let task = state
-        .store
-        .cancel_task(id, &now())
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.into()))?;
-    state.pending_run_approvals.cancel_for_run(id).await;
+    run_control::cancel(state, id, run_control::Caller::internal("scheduler"), None).await
+}
+
+pub(super) async fn release_cancelled_approvals(
+    state: &AppState,
+    id: &str,
+) -> Result<(), ServerError> {
     // The store cancelled request_cancel descendants in the same transaction;
     // release any approval prompt they were waiting on as well.
     let mut stack = vec![id.to_owned()];
     let mut visited = 0usize;
     while let Some(parent) = stack.pop() {
+        state.pending_run_approvals.cancel_for_run(&parent).await;
+        if let Some(task) = state.store.get_task(&parent).await? {
+            if matches!(task.status.as_str(), "cancel_requested" | "cancelled") {
+                user_tasks::interrupt_actions(state, &task).await?;
+            }
+        }
         for link in state.store.run_children(&parent).await? {
             if link.on_parent_cancel != cuemesh_persist::REQUEST_CANCEL || visited >= 1000 {
                 continue;
             }
             visited += 1;
-            state
-                .pending_run_approvals
-                .cancel_for_run(&link.run_id)
-                .await;
             stack.push(link.run_id);
         }
     }
-    Ok(task)
+    Ok(())
 }
 
 pub(super) fn terminal(status: &str) -> bool {
@@ -969,6 +1045,23 @@ pub(super) async fn run_output(
         .session_id
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    if task_checkpoints::is_rewind(task) && task.status == "completed" {
+        if let Some(origin) = state
+            .store
+            .rewind_origin(&task.id)
+            .await?
+            .filter(|cp| cp.complete)
+        {
+            let message = origin
+                .receipts
+                .last()
+                .and_then(|r| r["message_id"].as_str());
+            return match message {
+                Some(id) => Ok(state.store.message_content(session_id, id).await?),
+                None => Ok(None),
+            };
+        }
+    }
     let id = assistant_id(task);
     Ok(state.store.message_content(session_id, &id).await?)
 }
@@ -1002,6 +1095,24 @@ pub(super) async fn await_output(
 }
 
 pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
+    let attempt = match deployment::for_attempt(state, &task).await {
+        Ok(scoped) => scoped,
+        Err(error) => {
+            // A failed resource check is terminal. It must not be classified
+            // as runtime unavailability and rerouted to a different provider.
+            task.status = "failed".into();
+            task.updated_at = now();
+            task.completed_at = Some(task.updated_at.clone());
+            task.last_error = Some(stream_privacy::Stream::new(state).complete(&error.to_string()));
+            match state.store.finish_claimed_task(&task, None, None).await {
+                Ok(true) => super::superagent::on_task_finished(state, &task).await,
+                Ok(false) => {}
+                Err(error) => eprintln!("CueMesh could not settle refused attempt: {error}"),
+            }
+            return;
+        }
+    };
+    let state = &attempt;
     if task.kind == "team" {
         return workflows::execute(state, task).await;
     }
@@ -1011,17 +1122,55 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let lane_key =
         session_runtime::key(task.session_id.as_deref().unwrap_or_default(), &task).into_owned();
     let prepared = async {
+        if let Some(home) = state.runtime_home()? {
+            if let Some(raw) = task
+                .context
+                .as_ref()
+                .and_then(|ctx| ctx.pointer("/external_resume/project_dir"))
+                .and_then(Value::as_str)
+            {
+                home.resolve("external_resume.project_dir", raw)?;
+            }
+            task.execution_dir = Some(home.resolve(
+                "execution_dir",
+                task.execution_dir.as_deref().unwrap_or("."),
+            )?);
+        }
         let directory = custom_agents::for_agent(state, &task.agent_id).await?;
         let agent = directory.agent(&task.agent_id)?;
         if task.source == cuemesh_persist::coding_thread::SOURCE {
             coding_run::check(state, &task, agent).await?;
         }
+        task_checkpoints::prepare_prompt(state, &task, &directory, agent).await?;
         match agent
             .entrypoints
             .get("acp")
             .filter(|_| !model_api::is_model_api_agent(agent))
         {
-            Some(entrypoint) => task_workspace::prepare(state, &task, entrypoint).await,
+            Some(_)
+                if state
+                    .deployment
+                    .as_deref()
+                    .is_some_and(deployment::Contract::read_only) =>
+            {
+                Ok(None)
+            }
+            Some(entrypoint) => {
+                if state.store.taken_over(&task.id).await? {
+                    let session = task
+                        .session_id
+                        .as_deref()
+                        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+                    run_execution_with_receipt_finalization(
+                        state,
+                        &task,
+                        session,
+                        run_control::wait_for_runtime(state.store.as_ref(), &task),
+                    )
+                    .await?;
+                }
+                task_workspace::prepare(state, &task, entrypoint).await
+            }
             None => Ok(None),
         }
     }
@@ -1045,7 +1194,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let timestamp = now();
     task.updated_at = timestamp.clone();
     if let Err(error) = &outcome {
-        if runtime_fallback::from_context(task.context.as_ref()).is_some() {
+        if !task_checkpoints::is_rewind(&task)
+            && runtime_fallback::from_context(task.context.as_ref()).is_some()
+        {
             match fallback_decision(state, &task, error).await {
                 Ok(Some(runtime_fallback::Decision::Park(reason))) => {
                     state.runtime_sessions.unbind_task(&lane_key).await;
@@ -1083,6 +1234,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 }
                 ServerError::ProviderTurnFailed(_)
                 | ServerError::Conflict(_)
+                | ServerError::AccessDenied(_)
                 | ServerError::Forbidden => {
                     task.last_error = Some(error_text);
                     task.status = "failed".into();
@@ -1092,6 +1244,16 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.last_error = Some(error_text);
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
+                }
+                ServerError::Quota { retry_after, .. } => {
+                    task.last_error = Some(error_text);
+                    if task.attempts < task.max_attempts {
+                        task.status = "retry_wait".into();
+                        task.run_after = timestamp_after_seconds(i64::from(*retry_after));
+                    } else {
+                        task.status = "failed".into();
+                        task.completed_at = Some(timestamp);
+                    }
                 }
                 ServerError::ModelApi { retryable, .. } => {
                     task.last_error = Some(error_text);
@@ -1135,7 +1297,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         .await;
     if let Err(error) = &committed {
         eprintln!("CueMesh could not persist run completion: {error}");
-    } else {
+    } else if matches!(committed, Ok(true)) {
         personal::record_turn_diary(state, &task, output.as_ref());
     }
     let completed = matches!(committed, Ok(true))
@@ -1161,11 +1323,14 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     {
         subagents::on_task_completed(state, &task, output.as_ref()).await;
     }
-    if usage.is_some() && !completed {
+    if usage.is_some() && (!completed || task_checkpoints::is_rewind(&task)) {
         if let Some(session) = task.session_id.as_deref() {
             let key = session_runtime::key(session, &task);
             discard_upstream(state, &task.agent_id, session, Some(&key)).await;
         }
+    }
+    if task_checkpoints::is_rewind(&task) {
+        state.runtime_sessions.forget_rewind(&lane_key).await;
     }
 }
 
@@ -1221,6 +1386,8 @@ pub(super) async fn fallback_decision(
                     | "openmausbot.needs_approval"
                     | "prompt.approval.requested"
                     | "prompt.approval.resolved"
+                    | "prompt.input.requested"
+                    | "prompt.input.resolved"
             )
     });
     let owns_worktree = worktree_reclaim::has_owned_worktree(state, &task.id).await;
@@ -1575,12 +1742,14 @@ pub(super) async fn work_attempt(
         ));
     }
     let mut media = images::publication::Turn::default();
-    let (output, usage) = run_execution_with_receipt_finalization(
-        state,
-        task,
-        session_id,
-        prompt_acp_session(state, task, session_id, &user, &mut media),
-    )
+    let (output, usage) = run_execution_with_receipt_finalization(state, task, session_id, async {
+        run_control::wait_for_runtime(state.store.as_ref(), task).await?;
+        let output = prompt_acp_session(state, task, session_id, &user, &mut media).await?;
+        // An autonomous provider may finish while held. Keep the lease alive
+        // until hand-back before publishing or admitting downstream work.
+        run_control::wait_for_runtime(state.store.as_ref(), task).await?;
+        Ok(output)
+    })
     .await?;
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
@@ -1688,14 +1857,18 @@ pub(super) async fn run_events(
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
-    let task = state
-        .store
-        .get_task(&id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
-    let session_id = task
-        .session_id
-        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    let session_id = match state.store.get_task(&id).await? {
+        Some(task) => task.session_id,
+        None => {
+            state
+                .store
+                .get_run(&id)
+                .await?
+                .ok_or_else(|| ServerError::NotFound(id.clone()))?
+                .session_id
+        }
+    }
+    .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     let stream = subscribe(
         state.clone(),
         session_id,
@@ -1776,7 +1949,16 @@ fn subscribe_with_reads(
             }
             let finished = if let Some(id) = &run_id {
                 match state.store.get_task(id).await {
-                    Ok(task) => task.is_none_or(|task| terminal(&task.status)),
+                    Ok(Some(task)) => terminal(&task.status),
+                    Ok(None) => match state.store.get_run(id).await {
+                        Ok(run) => {
+                            run.is_none_or(|r| r.finished_at.is_some() || r.status != "running")
+                        }
+                        Err(error) => {
+                            let _ = send.send(Err(error)).await;
+                            break;
+                        }
+                    },
                     Err(error) => {
                         let _ = send.send(Err(error)).await;
                         break;

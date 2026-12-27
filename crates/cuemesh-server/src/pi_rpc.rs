@@ -376,6 +376,7 @@ pub(super) async fn has_saved_session(state: &AppState, session: &str) -> bool {
 }
 
 fn spawn_command(
+    launch: &agent_env::Launch,
     program: &str,
     args: &[String],
     dir: &Path,
@@ -388,19 +389,7 @@ fn spawn_command(
         ServerError::InvalidRequest(format!("pi session directory unavailable: {error}"))
     })?;
     let mut process = runtime_discovery::agent_command(program, args);
-    agent_env::withhold_service_environment(&mut process);
-    agent_env::augment_dccmcp_path(&mut process);
-    if let Some(env_map) = entry.extra.get("env").and_then(Value::as_object) {
-        for (key, value) in env_map {
-            let key = key.trim();
-            if key.is_empty() || agent_env::withheld(key) {
-                continue;
-            }
-            if let Some(value) = value.as_str() {
-                process.env(key, value);
-            }
-        }
-    }
+    launch.configure(&mut process, entry)?;
     process.arg("--session-dir").arg(&dir);
     if let Some(resume) = resume.filter(|id| !id.is_empty()) {
         process.arg("--session").arg(resume);
@@ -417,9 +406,7 @@ fn spawn_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(cwd) = entrypoint_cwd(entry) {
-        process.current_dir(cwd);
-    }
+    launch.set_cwd(&mut process, launch.cwd.as_deref(), entry)?;
     let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {
         ServerError::InvalidRequest(format!("pi RPC command failed to start: {error}"))
     })?;
@@ -442,6 +429,7 @@ fn spawn_command(
 }
 
 fn spawn_session(
+    launch: &agent_env::Launch,
     dir: &Path,
     entry: &Entrypoint,
     instructions: Option<&str>,
@@ -452,7 +440,15 @@ fn spawn_session(
         .as_ref()
         .filter(|items| !items.is_empty())
         .ok_or_else(|| ServerError::InvalidRequest("pi RPC entrypoint needs a command".into()))?;
-    spawn_command(&command[0], &command[1..], dir, entry, instructions, resume)
+    spawn_command(
+        launch,
+        &command[0],
+        &command[1..],
+        dir,
+        entry,
+        instructions,
+        resume,
+    )
 }
 
 fn is_provider_auth_error_text(text: &str) -> bool {
@@ -518,27 +514,26 @@ fn has_configured_models(state_response: &Value, models_response: &Value) -> boo
 /// persistent session. Stock Pi answers `get_state` with an `"unknown"` model
 /// placeholder and an empty `get_available_models` list when no provider is
 /// configured; both are checked before advertising Pi as ready.
-pub(super) async fn probe(entry: &Entrypoint) -> runtime_discovery::Availability {
+#[cfg(test)]
+async fn probe(entry: &Entrypoint) -> runtime_discovery::Availability {
+    probe_scoped(entry, &agent_env::Launch::default()).await
+}
+
+pub(super) async fn probe_scoped(
+    entry: &Entrypoint,
+    launch: &agent_env::Launch,
+) -> runtime_discovery::Availability {
     let Some(command) = entry.command.as_ref().filter(|items| !items.is_empty()) else {
         return runtime_discovery::Availability::Unavailable;
     };
     let mut process = runtime_discovery::agent_command(&command[0], &command[1..]);
-    agent_env::withhold_service_environment(&mut process);
-    process.env("PI_OFFLINE", "1");
-    if let Some(env_map) = entry.extra.get("env").and_then(Value::as_object) {
-        for (key, value) in env_map {
-            let key = key.trim();
-            if key.is_empty() || agent_env::withheld(key) {
-                continue;
-            }
-            if let Some(value) = value.as_str() {
-                process.env(key, value);
-            }
-        }
+    if launch.configure(&mut process, entry).is_err() {
+        return runtime_discovery::Availability::Unavailable;
     }
+    process.env("PI_OFFLINE", "1");
     process.arg("--no-session");
-    if let Some(cwd) = entrypoint_cwd(entry) {
-        process.current_dir(cwd);
+    if launch.set_cwd(&mut process, None, entry).is_err() {
+        return runtime_discovery::Availability::Unavailable;
     }
     process
         .stdin(Stdio::piped())
@@ -1539,13 +1534,35 @@ pub(super) async fn prompt(
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
     let (message, images) = build_prompt_payload(blocks)?;
     let saved = saved_session(state, session).await;
-    let dir = if saved.session_dir.as_os_str().is_empty() {
+    let mut launch = state.runtime_launch()?;
+    launch.cwd = state.task_cwd(Some(sink.task), None, entry).await?;
+    let dir = if let Some(home) = &launch.home {
+        let owned = owned_session_dir(state, session, entry);
+        let name = owned
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or_else(|| ServerError::InvalidRequest("invalid Pi session name".into()))?;
+        let dir = home.pi_session(name)?;
+        if (!saved.session_dir.as_os_str().is_empty() && saved.session_dir != dir)
+            || saved.pi_session.contains(['/', '\\'])
+            || saved.session_file.as_deref().is_some_and(|p| {
+                Path::new(p)
+                    .canonicalize()
+                    .is_ok_and(|p| !p.starts_with(&dir))
+            })
+        {
+            return Err(ServerError::InvalidRequest(
+                "Pi session is outside the account runtime home".into(),
+            ));
+        }
+        dir
+    } else if saved.session_dir.as_os_str().is_empty() {
         owned_session_dir(state, session, entry)
     } else {
         absolutize_dir(&saved.session_dir)?
     };
     let resume = saved.resumable_id();
-    let mut process = spawn_session(&dir, entry, instructions, resume)?;
+    let mut process = spawn_session(&launch, &dir, entry, instructions, resume)?;
     let mut turn = TurnState::new(&sink);
     let mut timed_out = false;
 
@@ -1695,6 +1712,12 @@ pub(super) async fn prompt(
                 }
                 _ = ready_tick.tick(), if ready => {
                     if let Some(input) = sink.store.reserve_input(sink.task).await? {
+                        run_control::wait_for_runtime(sink.store,sink.task).await?;
+                        let session=sink.task.session_id.as_deref().unwrap_or_default();
+                        if runtime_policy::ensure_session_not_revoked(sink.store,session,&state.scope.account_id).await.is_err() {
+                            sink.store.resolve_input(sink.task,&input.id,false).await?;
+                            continue;
+                        }
                         let steer_id = next_id();
                         if let Err(error) = process
                             .send(json!({
@@ -2065,6 +2088,7 @@ agents:
                 thread_id: None,
                 worker_id: None,
                 execution_dir: None,
+                deployment_admission: None,
                 prompt: prompt_msg.to_owned(),
                 options_json: opts.map(|value| value.to_string()),
                 context: None,
@@ -2471,38 +2495,30 @@ process.stdin.on('end', () => process.exit(0));
             ("cancel", "approval:cancelled", json!({"cancelled": true})),
         ] {
             let task = fake.prepare_task("ask-approval", None);
-            let run_id = task.id.clone();
-            let state_clone = fake.state.clone();
-            let session_id = fake.session.id.clone();
-            let resolver = tokio::spawn(async move {
-                for _ in 0..100 {
-                    let pending = state_clone
-                        .pending_run_approvals
-                        .for_session(&session_id)
-                        .await;
-                    if let Some(card) = pending.iter().find(|c| c.run_id == run_id) {
-                        state_clone
-                            .pending_run_approvals
-                            .resolve_pending_with_decision(
-                                &state_clone,
-                                &run_id,
-                                &card.approval_id,
-                                Some(choice),
-                                None,
-                                "http",
-                                "owner",
-                            )
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                panic!("pending pi extension_ui_request approval never appeared");
-            });
-            let (out, _) = fake.execute_task(&task, None).await.unwrap();
-            resolver.await.unwrap();
+            let resolver = async {
+                let card = crate::steer_tests::wait_for_runtime_event(
+                    &fake.state,
+                    &task,
+                    "prompt.approval.requested",
+                )
+                .await;
+                fake.state
+                    .pending_run_approvals
+                    .resolve_pending_with_decision(
+                        &fake.state,
+                        &task.id,
+                        card["approval_id"].as_str().unwrap(),
+                        Some(choice),
+                        None,
+                        "http",
+                        "owner",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(fake.execute_task(&task, None), resolver);
+            let (out, _) = result.unwrap();
             assert_eq!(out.as_deref(), Some(expected_text));
             let ui_replies: Vec<_> = fake
                 .calls()
@@ -2521,24 +2537,25 @@ process.stdin.on('end', () => process.exit(0));
         // 3. Mid-turn `steer` reserves the durable input, sends `{"type":"steer"}` and resolves
         // it to `steered` (`msg_steer_*`) once Pi acknowledges the `steer` response.
         let steer_task = fake.prepare_task("wait-for-steer", None);
-        let steer_run_id = steer_task.id.clone();
-        let state_for_steer = fake.state.clone();
-        let steer_task_clone = steer_task.clone();
-        let steerer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-            let receipt = steer::submit(
-                &state_for_steer,
-                &steer_task_clone,
+        let submit = || {
+            steer::submit(
+                &fake.state,
+                &steer_task,
                 "focus on tests",
                 "idem-pi-steer-1",
             )
-            .await
-            .unwrap();
-            assert_eq!(receipt["outcome"], "steered");
-            assert_eq!(receipt["reason"], "runtime_accepted");
-        });
-        let (steered_out, _) = fake.execute_task(&steer_task, None).await.unwrap();
-        steerer.await.unwrap();
+        };
+        let steerer = async {
+            crate::steer_tests::wait_for_runtime_event(&fake.state, &steer_task, "prompt.delta")
+                .await;
+            submit().await.unwrap()
+        };
+        let (result, initial) = tokio::join!(fake.execute_task(&steer_task, None), steerer);
+        let (steered_out, _) = result.unwrap();
+        let receipt = submit().await.unwrap();
+        assert_eq!(receipt["input_id"], initial["input_id"]);
+        assert_eq!(receipt["outcome"], "steered");
+        assert_eq!(receipt["reason"], "runtime_accepted");
         assert_eq!(
             steered_out.as_deref(),
             Some("before-steer steered:focus on tests")
@@ -2552,10 +2569,15 @@ process.stdin.on('end', () => process.exit(0));
         assert!(msgs
             .iter()
             .any(|m| m.id.starts_with("msg_steer_") && m.content == "focus on tests"));
-        assert!(fake.calls().iter().any(|c| {
-            c["inbound"]["type"] == "steer" && c["inbound"]["message"] == "focus on tests"
-        }));
-        let _ = steer_run_id;
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| {
+                    c["inbound"]["type"] == "steer" && c["inbound"]["message"] == "focus on tests"
+                })
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -2880,6 +2902,7 @@ agents:
                 thread_id: None,
                 worker_id: None,
                 execution_dir: None,
+                deployment_admission: None,
                 prompt: "/check-dialog".into(),
                 options_json: None,
                 context: None,
@@ -3421,7 +3444,14 @@ process.stdin.on('end', () => { clearInterval(timer); process.exit(0); });
             extra: [("protocol".into(), json!("pi-rpc"))].into(),
             ..Entrypoint::default()
         };
-        let mut proc = spawn_session(&dir.path().join("sess"), &entry, None, None).unwrap();
+        let mut proc = spawn_session(
+            &agent_env::Launch::default(),
+            &dir.path().join("sess"),
+            &entry,
+            None,
+            None,
+        )
+        .unwrap();
         let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
         let session = new_session("pi");
@@ -3518,7 +3548,14 @@ process.exit(0);
             .into(),
             ..Entrypoint::default()
         };
-        let mut proc = spawn_session(&rel_dir, &entry, Some("be concise"), None).unwrap();
+        let mut proc = spawn_session(
+            &agent_env::Launch::default(),
+            &rel_dir,
+            &entry,
+            Some("be concise"),
+            None,
+        )
+        .unwrap();
         proc.shutdown(Duration::from_secs(2)).await;
         let recorded: Value =
             serde_json::from_str(&std::fs::read_to_string(&args_out).unwrap()).unwrap();

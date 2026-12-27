@@ -2,6 +2,8 @@
 //! submissions, runtime handoff and promotion relative to cancellation and claims.
 use super::*;
 
+mod dispatcher;
+
 #[derive(Clone, Debug)]
 pub struct SteerInput {
     pub id: String,
@@ -10,8 +12,29 @@ pub struct SteerInput {
     pub fingerprint: Option<String>,
 }
 
+impl SteerInput {
+    /// Older databases can have receipts without a pre-redaction fingerprint.
+    pub fn matches_request(&self, request: &Self) -> bool {
+        self.fingerprint.as_ref().map_or_else(
+            || self.content == request.content,
+            |previous| Some(previous) == request.fingerprint.as_ref(),
+        )
+    }
+}
+
 #[async_trait]
 pub trait SteerStore: Send + Sync {
+    /// Under the scheduler's write reservation, either admit a prepared
+    /// dispatcher turn or append to the coordination FIFO. The optional
+    /// recipient identifies the only turn eligible for a live write.
+    async fn dispatch_message(
+        &self,
+        turn: &TaskRecord,
+        key_hash: &str,
+        input: SteerInput,
+        live: Option<&str>,
+    ) -> Result<(TaskRecord, Option<SteerInput>), PersistError>;
+
     async fn dispatcher_snapshot(
         &self,
         session: &str,
@@ -26,6 +49,13 @@ pub trait SteerStore: Send + Sync {
     ) -> Result<Option<SteerInput>, PersistError>;
     async fn steer_input(&self, run: &str, key: &str) -> Result<Option<SteerInput>, PersistError>;
     async fn reserve_input(&self, task: &TaskRecord) -> Result<Option<SteerInput>, PersistError>;
+    /// At a confirmed native turn boundary, reserve a previously rejected
+    /// steer or an as-yet untouched live input on the same leased process.
+    async fn reserve_next_turn(
+        &self,
+        task: &TaskRecord,
+        rejected: Option<&str>,
+    ) -> Result<Option<SteerInput>, PersistError>;
     async fn resolve_input(
         &self,
         task: &TaskRecord,
@@ -43,7 +73,11 @@ fn row(r: &db::Row<'_, '_>) -> rusqlite::Result<SteerInput> {
     })
 }
 
-fn lookup(db: &Connection, run: &str, key: &str) -> Result<Option<SteerInput>, PersistError> {
+pub(super) fn lookup(
+    db: &Connection,
+    run: &str,
+    key: &str,
+) -> Result<Option<SteerInput>, PersistError> {
     Ok(db
         .query_row(
             "SELECT i.input_id,i.content,i.state,r.fingerprint FROM steer_inputs i
@@ -58,8 +92,81 @@ fn lookup(db: &Connection, run: &str, key: &str) -> Result<Option<SteerInput>, P
         .optional()?)
 }
 
+fn session_open(tx: &Connection, session: &str) -> Result<bool, PersistError> {
+    Ok(!turns::session_fenced(tx, session)?
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status='open')",
+            [session],
+            |r| r.get::<bool>(0),
+        )?)
+}
+
+fn insert(tx: &Connection, run: &str, key: &str, input: &SteerInput) -> Result<(), PersistError> {
+    if !matches!(input.state.as_str(), "queued" | "next_turn") {
+        return Err(PersistError::InvalidInput("invalid initial input state"));
+    }
+    tx.execute(
+        "INSERT INTO steer_inputs(run_id,seq,input_id,key_hash,content,state,created_at,quota_subject)
+        SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4,?5,?6,?7 FROM steer_inputs WHERE run_id=?1",
+        params![run, input.id, key, input.content, input.state, now(), quota::Subject::current().as_str()],
+    )?;
+    if let Some(fingerprint) = &input.fingerprint {
+        tx.execute(
+            "INSERT INTO steer_receipts(input_id,fingerprint) VALUES(?1,?2)",
+            params![input.id, fingerprint],
+        )?;
+    }
+    Ok(())
+}
+
+/// Share one admission primitive between the inbox and the provider FIFO.
+/// The caller owns the write reservation, including the receipt and ledger event.
+pub(super) fn submit_in(
+    tx: &Connection,
+    run: &str,
+    key: &str,
+    mut input: SteerInput,
+) -> Result<Option<SteerInput>, PersistError> {
+    if let Some(existing) = lookup(tx, run, key)? {
+        if !existing.matches_request(&input) {
+            return Err(PersistError::Conflict(
+                "input key reused for different content",
+            ));
+        }
+        return Ok(Some(existing));
+    }
+    let task = turns::task_by_id(tx, run)?.ok_or_else(|| PersistError::NotFound(run.into()))?;
+    let Some(session) = task.session_id.as_deref() else {
+        return Ok(None);
+    };
+    if task.kind != "prompt"
+        || !matches!(task.status.as_str(), "queued" | "running" | "retry_wait")
+        || !session_open(tx, session)?
+    {
+        return Ok(None);
+    }
+    if task.waiting_reason.as_deref() == Some("waiting_for_input") {
+        input.state = "next_turn".into();
+    }
+    insert(tx, run, key, &input)?;
+    // Only user corrections update the request summary. The dispatcher
+    // also uses insert() for its own generated coordination prompts.
+    user_tasks::on_steer(tx, run, &input)?;
+    Ok(Some(input))
+}
+
 #[async_trait]
 impl SteerStore for RelationalStore {
+    async fn dispatch_message(
+        &self,
+        turn: &TaskRecord,
+        key_hash: &str,
+        input: SteerInput,
+        live: Option<&str>,
+    ) -> Result<(TaskRecord, Option<SteerInput>), PersistError> {
+        dispatcher::submit(&*self.connection()?, turn, key_hash, input, live)
+    }
+
     async fn dispatcher_snapshot(
         &self,
         session: &str,
@@ -77,7 +184,7 @@ impl SteerStore for RelationalStore {
                     "SELECT {TASK_COLUMNS} FROM tasks
                      WHERE session_id=?1 AND agent_id=?2
                        AND status IN ('queued','running','retry_wait','cancel_requested')
-                       AND status='running'
+                       AND status='running' AND kind='prompt'
                        AND (thread_id=?3 OR substr(thread_id,1,length(?4))=?4)
                      ORDER BY (thread_id=?3) DESC, created_at DESC, id DESC LIMIT 1"
                 ),
@@ -119,88 +226,21 @@ impl SteerStore for RelationalStore {
     ) -> Result<Option<SteerInput>, PersistError> {
         let conn = self.connection()?;
         let tx = conn.begin(true)?;
-        if let Some(existing) = lookup(&tx, run, key)? {
-            if existing.fingerprint.as_ref().map_or_else(
-                || existing.content != input.content,
-                |previous| Some(previous) != input.fingerprint.as_ref(),
-            ) {
-                return Err(PersistError::Conflict(
-                    "input key reused for different content",
-                ));
-            }
-            return Ok(Some(existing));
-        }
-        let task =
-            turns::task_by_id(&tx, run)?.ok_or_else(|| PersistError::NotFound(run.into()))?;
-        let Some(session) = task.session_id.as_deref() else {
-            return Ok(None);
-        };
-        if task.kind != "prompt"
-            || !matches!(task.status.as_str(), "queued" | "running" | "retry_wait")
-            || turns::session_fenced(&tx, session)?
-            || !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status='open')",
-                [session],
-                |r| r.get::<bool>(0),
-            )?
-        {
-            return Ok(None);
-        }
-        if !matches!(input.state.as_str(), "queued" | "next_turn") {
-            return Err(PersistError::InvalidInput("invalid initial input state"));
-        }
-        tx.execute(
-            "INSERT INTO steer_inputs(run_id,seq,input_id,key_hash,content,state,created_at)
-            SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4,?5,?6 FROM steer_inputs WHERE run_id=?1",
-            params![run, input.id, key, input.content, input.state, now()],
-        )?;
-        if let Some(fingerprint) = &input.fingerprint {
-            tx.execute(
-                "INSERT INTO steer_receipts(input_id,fingerprint) VALUES(?1,?2)",
-                params![input.id, fingerprint],
-            )?;
-        }
+        let result = submit_in(&tx, run, key, input)?;
         tx.commit()?;
-        Ok(Some(input))
+        Ok(result)
     }
 
     async fn reserve_input(&self, task: &TaskRecord) -> Result<Option<SteerInput>, PersistError> {
-        let Some(session) = task.session_id.as_deref() else {
-            return Ok(None);
-        };
-        // Keep empty polls off the global writer lock.
-        if !self.read_connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM steer_inputs WHERE run_id=?1 AND state='queued')",
-            params![task.id],
-            |r| r.get::<bool>(0),
-        )? {
-            return Ok(None);
-        }
-        let conn = self.connection()?;
-        let tx = conn.begin(true)?;
-        if turns::active_task(&tx, task, &now())?.as_deref() != Some("running")
-            || turns::session_fenced(&tx, session)?
-        {
-            return Ok(None);
-        }
-        let head = tx
-            .query_row(
-                "SELECT input_id,content,state FROM steer_inputs
-             WHERE run_id=?1 AND state IN ('queued','sending','next_turn') ORDER BY seq LIMIT 1",
-                params![task.id],
-                row,
-            )
-            .optional()?;
-        let Some(mut input) = head.filter(|i| i.state == "queued") else {
-            return Ok(None);
-        };
-        tx.execute(
-            "UPDATE steer_inputs SET state='sending' WHERE input_id=?1",
-            params![input.id],
-        )?;
-        tx.commit()?;
-        input.state = "sending".into();
-        Ok(Some(input))
+        reserve(self, task, Reservation::Steer)
+    }
+
+    async fn reserve_next_turn(
+        &self,
+        task: &TaskRecord,
+        rejected: Option<&str>,
+    ) -> Result<Option<SteerInput>, PersistError> {
+        reserve(self, task, Reservation::NextTurn(rejected))
     }
 
     async fn resolve_input(
@@ -215,13 +255,26 @@ impl SteerStore for RelationalStore {
         if turns::active_task(&tx, task, &at)?.as_deref() != Some("running") {
             return Err(PersistError::Conflict("steering lease expired"));
         }
-        let state = if accepted { "steered" } else { "next_turn" };
-        let input = tx.query_row(
-            "UPDATE steer_inputs SET state=?3 WHERE run_id=?1 AND input_id=?2 AND state='sending'
-             RETURNING input_id,content,state",
-            params![task.id, id, state],
+        // A rejected steer and its same-process continuation are different
+        // writes for one input. Preserve each phase in its own delivery event.
+        let mut input = tx.query_row(
+            "SELECT input_id,content,state FROM steer_inputs
+             WHERE run_id=?1 AND input_id=?2 AND state IN ('sending','starting')",
+            params![task.id, id],
             row,
         )?;
+        let phase = input.state;
+        input.state = match (accepted, phase.as_str()) {
+            (false, _) => "next_turn",
+            (true, "starting") => "continued",
+            (true, _) => "steered",
+        }
+        .into();
+        tx.execute(
+            "UPDATE steer_inputs SET state=?2 WHERE input_id=?1",
+            params![input.id, input.state],
+        )?;
+        run_control::delivered(&tx, task, &input, &phase, &at)?;
         if accepted {
             let session = task
                 .session_id
@@ -246,6 +299,77 @@ impl SteerStore for RelationalStore {
     }
 }
 
+enum Reservation<'a> {
+    Steer,
+    NextTurn(Option<&'a str>),
+}
+
+fn reserve(
+    store: &RelationalStore,
+    task: &TaskRecord,
+    reservation: Reservation<'_>,
+) -> Result<Option<SteerInput>, PersistError> {
+    let Some(session) = task.session_id.as_deref() else {
+        return Ok(None);
+    };
+    // Keep empty polls off the global writer lock.
+    if !matches!(reservation, Reservation::NextTurn(Some(_)))
+        && !store.read_connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM steer_inputs WHERE run_id=?1 AND state='queued')",
+            params![task.id],
+            |r| r.get::<bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    let conn = store.connection()?;
+    let tx = conn.begin(true)?;
+    if turns::active_task(&tx, task, &now())?.as_deref() != Some("running")
+        || !session_open(&tx, session)?
+        || run_control::held(&tx, &task.id)?
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_questions WHERE run_id=?1 AND status='pending')",
+            [&task.id],
+            |r| r.get::<bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    let Some(mut input) = tx.query_row(
+        "SELECT input_id,content,state FROM steer_inputs
+         WHERE run_id=?1 AND state IN ('queued','sending','starting','next_turn') ORDER BY seq LIMIT 1",
+        params![task.id], row,
+    ).optional()? else { return Ok(None) };
+    input.state = match reservation {
+        Reservation::Steer if input.state == "queued" => "sending",
+        Reservation::NextTurn(rejected)
+            if input.state == "queued"
+                || (input.state == "next_turn" && rejected == Some(input.id.as_str())) =>
+        {
+            // A new delegated turn must pass handoff limits just like a
+            // budgeted turn passes goal checks. Never continue either inline.
+            if goals::goal(&tx, &goals::root_of(&tx, &task.id)?)?.is_some()
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM handoffs WHERE target_run_id=?1)",
+                    [&task.id],
+                    |row| row.get::<bool>(0),
+                )?
+            {
+                return Ok(None);
+            }
+            "starting"
+        }
+        _ => return Ok(None),
+    }
+    .into();
+    tx.execute(
+        "UPDATE steer_inputs SET state=?2 WHERE input_id=?1",
+        params![input.id, input.state],
+    )?;
+    tx.commit()?;
+    Ok(Some(input))
+}
+
 /// Promote untouched or explicitly rejected inputs under the scheduler's claim
 /// transaction. Never resend an ambiguous provider write or revive a stopped run.
 pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), PersistError> {
@@ -258,18 +382,18 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
     )? {
         return Ok(());
     }
-    let pending = tx.prepare("SELECT i.run_id,i.input_id,i.content FROM steer_inputs i
+    let pending = tx.prepare("SELECT i.run_id,i.input_id,i.content,i.quota_subject FROM steer_inputs i
         JOIN tasks t ON t.id=i.run_id JOIN sessions s ON s.id=t.session_id
         WHERE i.state IN ('queued','next_turn') AND t.status IN ('completed','failed') AND s.status='open'
         AND NOT EXISTS (SELECT 1 FROM tasks f WHERE f.session_id=t.session_id AND f.status IN ('failed','cancelled')
             AND f.last_error=?1 AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=f.id AND r.session_id=f.session_id))
         AND NOT EXISTS (SELECT 1 FROM steer_inputs prev WHERE prev.run_id=i.run_id AND prev.seq<i.seq
-            AND (prev.state IN ('queued','sending','next_turn') OR (prev.state='scheduled' AND EXISTS
+            AND (prev.state IN ('queued','sending','starting','next_turn') OR (prev.state='scheduled' AND EXISTS
                (SELECT 1 FROM tasks child WHERE child.id='run_steer_' || prev.input_id AND child.status NOT IN ('completed','failed','cancelled')))))
         ORDER BY i.created_at,i.seq LIMIT 32")?
-        .query_map(params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<String>(2)?)))?
+        .query_map(params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<String>(2)?,r.get::<String>(3)?)))?
         .collect::<Result<Vec<_>,_>>()?;
-    for (parent, id, content) in pending {
+    for (parent, id, content, subject) in pending {
         let original = turns::task_by_id(tx, &parent)?
             .ok_or_else(|| PersistError::NotFound(parent.clone()))?;
         let old = original.context.as_ref().and_then(|c| c.get("attrs"));
@@ -304,6 +428,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
         }
         let task = TaskRecord {
             id: format!("run_steer_{id}"),
+            deployment_admission: crate::deployment::inherit(tx, &parent)?,
             prompt: content,
             status: "queued".into(),
             context: Some(context),
@@ -322,7 +447,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
         };
         // A refused correction commits only its return and receipt. Keep the
         // scheduler transaction usable for unrelated lanes and later inputs.
-        match handoff::inherit(tx, &parent, &task) {
+        match handoff::inherit(tx, &parent, &task, &format!("steer:{}", task.id), at) {
             Ok(()) => {}
             Err(PersistError::HandoffReturned { .. }) => {
                 tx.execute(
@@ -333,14 +458,19 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
             }
             Err(error) => return Err(error),
         }
-        turns::admit_new(
-            tx,
-            &task,
-            Some(&Admission {
-                parent: Some((parent.clone(), REQUEST_CANCEL.into())),
-                ..Default::default()
-            }),
-        )?;
+        // The scheduler may promote this input after a restart or while a
+        // different user is active. Preserve the original submitter.
+        quota::Subject::restored(subject).sync_scope(|| {
+            turns::admit_new(
+                tx,
+                &task,
+                Some(&Admission {
+                    parent: Some((parent.clone(), REQUEST_CANCEL.into())),
+                    ..Default::default()
+                }),
+            )
+        })?;
+        user_tasks::on_followup(tx, &parent, &task, &id)?;
         tx.execute(
             "UPDATE steer_inputs SET state='scheduled' WHERE input_id=?1",
             [id],

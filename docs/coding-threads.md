@@ -66,6 +66,9 @@ On completion, failure or cancellation CueMesh writes one assistant message in
 the origin with the thread and run IDs and up to 1024 characters of output or
 error detail. The normal `message.created` event and session history make this
 available on reconnect without a second model turn. Treat excerpts as data.
+A [user task](user-tasks.md) linked to the origin records the child's
+project, run, session and status. It can be reviewed independently of the
+voice connection. Approval rights and user task notes stay with the origin.
 A `needsReconciliation` result means the provider may already have acted.
 Inspect that attempt before requesting further work.
 

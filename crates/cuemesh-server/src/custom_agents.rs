@@ -41,6 +41,9 @@ fn append(
     profile: CustomAgent,
 ) -> Result<(), ServerError> {
     let mut agent = template(directory, &profile.template_id)?.clone();
+    agent
+        .tags
+        .push(format!("cuemesh:runtime-source:{}", profile.template_id));
     agent.id = id.into();
     agent.name = Some(profile.name);
     agent.avatar = optional(profile.avatar);
@@ -95,6 +98,7 @@ pub(super) async fn for_agent<'a>(
         mutated = true;
     }
     mutated |= crate::gateway::local::project(state, id, &mut set).await?;
+    mutated |= state.scope_entrypoints(&mut set)?;
     if !mutated {
         return Ok(Cow::Borrowed(&state.directory));
     }
@@ -122,6 +126,7 @@ pub(super) async fn directory(state: &AppState) -> Result<Cow<'_, Directory>, Se
     if runtime_registry::augment_set(state, &mut set) {
         mutated = true;
     }
+    mutated |= state.scope_entrypoints(&mut set)?;
     if !mutated {
         return Ok(Cow::Borrowed(&state.directory));
     }
@@ -129,7 +134,7 @@ pub(super) async fn directory(state: &AppState) -> Result<Cow<'_, Directory>, Se
 }
 
 pub(super) async fn create(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(mut profile): Json<CustomAgent>,
 ) -> Result<(StatusCode, Json<cuemesh_core::AgentView>), ServerError> {
     template(&state.directory, &profile.template_id)?;

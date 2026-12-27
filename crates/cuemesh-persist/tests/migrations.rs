@@ -198,7 +198,10 @@ fn postgres_checks_history_and_retries_the_entire_pending_range() {
         migrate().unwrap();
     });
     let latest = count(&mut raw);
-    assert!(latest >= 15);
+    assert_eq!(
+        latest,
+        cuemesh_persist::PostgresStore::SCHEMA_VERSION as i64
+    );
     migrate().unwrap();
     assert_eq!(count(&mut raw), latest);
     let origin: String = raw
@@ -228,8 +231,15 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     // Simulate a pre-0.15.1 database at user_version = 2 prior to waiting_reason.
     let raw = Connection::open(&path).unwrap();
     let latest = number(&raw, "PRAGMA user_version");
+    assert_eq!(latest, SqliteStore::SCHEMA_VERSION as i64);
     raw.execute_batch(
         "ALTER TABLE tasks DROP COLUMN waiting_reason;
+         DROP TABLE sync_memory_records;
+         DROP TABLE sync_memory_private;
+         DROP TABLE sync_memory_binding;
+         DROP TABLE sync_memory_inbox;
+         INSERT INTO agent_memories(agent_id,source,event_key,content,priority,created_at)
+             VALUES ('agent','notes','prior','private',0,'2026-01-01T00:00:00Z');
          PRAGMA user_version = 2;",
     )
     .unwrap();
@@ -246,6 +256,24 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     upgraded.migrate().await.unwrap();
     let raw = Connection::open(&path).unwrap();
     assert_eq!(number(&raw, "PRAGMA user_version"), latest);
+    assert_eq!(
+        number(
+            &raw,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='task_checkpoints'"
+        ),
+        1
+    );
+    assert_eq!(number(&raw, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('run_controls','run_takeovers','run_questions')"), 3);
+    assert_eq!(
+        number(
+            &raw,
+            "SELECT COUNT(*) FROM agent_memories WHERE content='private'"
+        ),
+        1
+    );
+    assert_eq!(number(&raw, "SELECT COUNT(*) FROM sync_memory_records"), 0);
+    assert_eq!(number(&raw, "SELECT COUNT(*) FROM sync_memory_binding"), 0);
+    assert_eq!(number(&raw, "SELECT COUNT(*) FROM sync_memory_inbox"), 0);
     assert_eq!(
         number(
             &raw,

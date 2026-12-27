@@ -24,7 +24,9 @@ def isolated_env(root):
                                        "TEMP", "TMP", "TMPDIR", "XDG_CACHE_HOME")})
     # CUEMESH_HOME alone does not redirect older CLIs' account registry.
     env.update(CUEMESH_HOME=str(root), CUEMESH_ACCOUNTS_DIR=str(root / "accounts"),
+               CUEMESH_PERSONAL_DIR=str(root / "personal"), CUEMESH_ARTIFACTS_DIR=str(root / "artifacts"),
                NO_PROXY="*", PATH=str(Path(sys.executable).parent), CUEMESH_AUTO_UPGRADE="off",
+               CUEMESH_DCC_MCP_URL="http://127.0.0.1:1", CUEMESH_WEB_ENABLED="false",
                PYTHON_DOTENV_DISABLED="1", TOKIO_WORKER_THREADS="2", RAYON_NUM_THREADS="1")
     return env
 
@@ -72,7 +74,6 @@ def service(binary, root, manifest, mode="local", **secrets_env):
     }), encoding="utf-8")
     env = isolated_env(root)
     env.update(CUEMESH_TOKEN=secrets.token_hex(32),
-               CUEMESH_PERSONAL_DIR=str(root / "personal"),
                CUEMESH_DATABASE_URL=str(root / "main.db"), **secrets_env)
     endpoint = root / "run/cuemesh.endpoint.json"
     endpoint.unlink(missing_ok=True)

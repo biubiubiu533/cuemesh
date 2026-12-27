@@ -2,7 +2,7 @@
 //!
 //! A node always commits to its own database first; a background loop later
 //! exchanges self-contained records with the hub's CueMesh API using a node
-//! credential that grants nothing but the three hub routes. Storage owns the
+//! credential that grants only its designated hub routes. Storage owns the
 //! record formats and apply rules; this module owns roles, transport and HTTP.
 use super::*;
 use axum::extract::DefaultBodyLimit;
@@ -10,12 +10,14 @@ use cuemesh_persist::{ConflictResolution, SyncConflict, SyncStatus};
 
 mod config;
 mod hub;
+mod memory;
 mod node;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use config::SyncRuntime;
 pub(crate) use hub::reject_node_credentials;
+pub(crate) use memory::account_routes;
 
 /// Bearer prefix reserved for node credentials. Never valid as an owner token.
 pub(crate) const NODE_PREFIX: &str = "cm_node_";
@@ -29,6 +31,7 @@ pub(crate) fn hub_routes(state: &AppState) -> Router<AppState> {
         .route("/api/v1/sync/hub/push", post(hub::push))
         .route("/api/v1/sync/hub/changes", get(hub::changes))
         .route_layer(middleware::from_fn_with_state(state.clone(), hub::guard))
+        .merge(memory::hub_routes(state))
         .layer(DefaultBodyLimit::max(hub::MAX_PUSH_BODY))
 }
 
@@ -52,12 +55,17 @@ pub(super) async fn no_store(mut response: Response) -> Response {
 
 /// Persist the configured role before the service advertises readiness.
 pub(crate) async fn configure(state: &AppState) -> Result<(), PersistError> {
-    let (role, origin) = state.sync.store_role();
-    state.store.set_sync_role(role, origin).await?;
-    Ok(())
+    if !state.sync.memories.contains_key(&state.account_id) {
+        let (role, origin) = state.sync.store_role();
+        state.store.set_sync_role(role, origin).await?;
+    }
+    memory::configure(state).await
 }
 
 pub(crate) fn spawn(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    if !state.sync.memories.is_empty() {
+        return Some(memory::spawn(state.clone()));
+    }
     match &state.sync.role {
         config::Role::Node { hub, token } => {
             Some(node::spawn(state.clone(), hub.clone(), token.clone()))

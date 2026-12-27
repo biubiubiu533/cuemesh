@@ -6,6 +6,12 @@ use postgres_native_tls::MakeTlsConnector;
 use std::thread;
 use tokio::sync::{mpsc, oneshot};
 
+mod import;
+mod tenant;
+#[cfg(test)]
+mod tests;
+pub use import::ImportReport;
+
 type Operation = Box<dyn FnOnce(Result<&RelationalStore, PersistError>) + Send>;
 const MIGRATIONS: &[&str] = &[
     include_str!("postgres/001_initial.sql"),
@@ -26,17 +32,30 @@ const MIGRATIONS: &[&str] = &[
     include_str!("issues.sql"),
     include_str!("postgres/009_task_waiting_reason.sql"),
     include_str!("postgres/010_notification_policy.sql"),
+    include_str!("external_wakes.sql"),
+    include_str!("task_checkpoints.sql"),
+    include_str!("user_tasks.sql"),
+    include_str!("run_control.sql"),
+    include_str!("hybrid.sql"),
+    include_str!("postgres/011_task_subject.sql"),
+    include_str!("quota.sql"),
+    include_str!("postgres/012_import.sql"),
+    include_str!("artifact_catalog.sql"),
+    include_str!("postgres/013_tool_catalog.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
 /// Runs relational operations on bounded workers, each owning a PostgreSQL connection.
+#[derive(Clone)]
 pub struct PostgresStore {
     operations: mpsc::Sender<Operation>,
     events: live::Topics<()>,
+    scope: tenant::Scope,
 }
 
 impl PostgresStore {
     pub const DEFAULT_POOL_SIZE: usize = 4;
+    pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
     pub async fn open(dsn: &str) -> Result<Self, PersistError> {
         Self::open_with_pool_size(dsn, Self::DEFAULT_POOL_SIZE).await
@@ -52,56 +71,109 @@ impl PostgresStore {
         let (started, mut startup) = mpsc::channel(size);
         let events = live::Topics::default();
         for index in 0..size {
-            let events = events.clone();
             let connector = Arc::clone(&connector);
             let queue = Arc::clone(&queue);
             let started = started.clone();
             thread::Builder::new()
                 .name(format!("cuemesh-postgres-{}", index + 1))
-                .spawn(move || run_worker(&connector, &queue, started, events))?;
+                .spawn(move || run_worker(&connector, &queue, started))?;
         }
         drop(started);
-        for _ in 0..size {
-            startup.recv().await.ok_or(PersistError::PostgresWorker)??;
+        let scope = startup.recv().await.ok_or(PersistError::PostgresWorker)??;
+        for _ in 1..size {
+            if startup.recv().await.ok_or(PersistError::PostgresWorker)?? != scope {
+                return Err(PersistError::Conflict(
+                    "inconsistent PostgreSQL pool namespace",
+                ));
+            }
         }
-        Ok(Self { operations, events })
+        Ok(Self {
+            operations,
+            events,
+            scope,
+        })
     }
 
-    async fn execute<T: Send + 'static>(
+    fn operation<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&RelationalStore) -> Result<T, PersistError> + Send + 'static,
+        reply: impl FnOnce(Result<T, PersistError>) + Send + 'static,
+    ) -> Result<Operation, PersistError> {
+        let scope = self.scope.clone();
+        let events = self.events.clone();
+        let subject = quota::Subject::current();
+        if !subject.permits(&scope.id) {
+            return Err(PersistError::Conflict(
+                "authenticated tenant does not match store",
+            ));
+        }
+        Ok(Box::new(move |engine| {
+            let result = engine.and_then(|engine| {
+                {
+                    let mut db = engine.connection()?;
+                    scope.bind(&db)?;
+                    db.events = events.clone();
+                }
+                let engine = RelationalStore {
+                    events,
+                    ..engine.clone()
+                };
+                subject.sync_scope(|| operation(&engine))
+            });
+            reply(result);
+        }))
+    }
+
+    pub(super) async fn execute<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&RelationalStore) -> Result<T, PersistError> + Send + 'static,
     ) -> Result<T, PersistError> {
         let (send, receive) = oneshot::channel();
+        let job = self.operation(operation, move |result| {
+            let _ = send.send(result);
+        })?;
         self.operations
-            .send(Box::new(move |engine| {
-                let _ = send.send(engine.and_then(operation));
-            }))
+            .send(job)
             .await
             .map_err(|_| PersistError::PostgresWorker)?;
         receive.await.map_err(|_| PersistError::PostgresWorker)?
+    }
+
+    /// Synchronous catalogs and task probes may run inside a Tokio runtime
+    /// or a local executor. Never nest an executor or block a pool worker on
+    /// the caller. Fail fast on saturation instead of growing a second queue.
+    pub(crate) fn execute_blocking<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&RelationalStore) -> Result<T, PersistError> + Send + 'static,
+    ) -> Result<T, PersistError> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let job = self.operation(operation, move |result| {
+            let _ = send.send(result);
+        })?;
+        self.operations
+            .try_send(job)
+            .map_err(|_| PersistError::PostgresWorker)?;
+        receive.recv().map_err(|_| PersistError::PostgresWorker)?
     }
 }
 
 fn run_worker(
     connector: &ConnectionConfig,
     queue: &Mutex<mpsc::Receiver<Operation>>,
-    started: mpsc::Sender<Result<(), PersistError>>,
-    events: live::Topics<()>,
+    started: mpsc::Sender<Result<tenant::Scope, PersistError>>,
 ) {
-    let engine = match connector.connect() {
-        Ok(mut connection) => {
-            connection.events = events.clone();
-            RelationalStore::from_connection(connection, None)
-        }
+    let (engine, root) = match connector.connect() {
+        Ok((connection, root)) => (RelationalStore::from_connection(connection, None), root),
         Err(error) => {
             let _ = started.blocking_send(Err(error));
             return;
         }
     };
-    if started.blocking_send(Ok(())).is_err() {
+    if started.blocking_send(Ok(root.clone())).is_err() {
         return;
     }
     drop(started);
+    let mut discard = false;
     loop {
         let operation = {
             let Ok(mut pending) = queue.lock() else {
@@ -114,13 +186,26 @@ fn run_worker(
         };
         // A lost connection may have committed the previous operation. Never replay it.
         let ready = engine.connection().and_then(|mut connection| {
-            if connection.is_closed() {
-                *connection = connector.connect()?;
-                connection.events = events.clone();
+            if discard || connection.is_closed() {
+                let (replacement, scope) = connector.connect()?;
+                if scope != root {
+                    return Err(PersistError::Conflict(
+                        "PostgreSQL namespace changed on reconnect",
+                    ));
+                }
+                *connection = replacement;
             }
             Ok(&engine)
         });
+        let connected = ready.is_ok();
         operation(ready);
+        // Even cancellation drops only the response, never the cleanup. A
+        // failed reset disqualifies this physical connection for reuse.
+        discard = !connected
+            || engine
+                .connection()
+                .and_then(|db| tenant::clear(&db))
+                .is_err();
     }
 }
 
@@ -130,12 +215,15 @@ struct ConnectionConfig {
 }
 
 impl ConnectionConfig {
-    fn connect(&self) -> Result<db::Connection, PersistError> {
+    fn connect(&self) -> Result<(db::Connection, tenant::Scope), PersistError> {
         let client = self
             .config
             .connect(self.tls.clone())
             .map_err(|error| db::Error::postgres("connection", error))?;
-        Ok(db::Connection::postgres(client))
+        let db = db::Connection::postgres(client);
+        let root = tenant::Scope::root(&db)?;
+        tenant::clear(&db)?;
+        Ok((db, root))
     }
 }
 
@@ -202,7 +290,21 @@ fn connection_config(dsn: &str) -> Result<ConnectionConfig, PersistError> {
 }
 
 pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
+    migrate_through(connection, MIGRATIONS)
+}
+
+fn migrate_through(connection: &db::Connection, migrations: &[&str]) -> Result<(), PersistError> {
     let transaction = connection.begin(true)?;
+    let before = tenant::existing_tables(&transaction)?;
+    apply_steps(&transaction, migrations)?;
+    tenant::protect_tables(&transaction, &before)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+// Use the same ordered steps when constructing historical upgrade fixtures.
+// The caller installs row guards before the migration transaction commits.
+fn apply_steps(transaction: &db::Connection, steps: &[&str]) -> Result<(), PersistError> {
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS cuemesh_schema_migrations (version BIGINT PRIMARY KEY)",
     )?;
@@ -212,7 +314,7 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
         params![],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if present > MIGRATIONS.len() as i64 {
+    if present > steps.len() as i64 {
         return Err(PersistError::Conflict(
             "PostgreSQL schema requires a newer CueMesh version",
         ));
@@ -224,21 +326,20 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
             "PostgreSQL migration history is not contiguous",
         ));
     }
-    for (index, migration) in MIGRATIONS.iter().enumerate().skip(present as usize) {
+    for (index, migration) in steps.iter().enumerate().skip(present as usize) {
         if index + 1 == 6 {
-            subscription_migration::postgres(&transaction)?;
+            subscription_migration::postgres(transaction)?;
         }
         transaction.execute_batch(migration)?;
         if index + 1 == 11 {
-            usage::backfill(&transaction)?;
+            usage::backfill(transaction)?;
         }
         transaction.execute(
             "INSERT INTO cuemesh_schema_migrations(version) VALUES (?1)",
             [(index + 1) as i64],
         )?;
     }
-    issues::migrate_in(&transaction)?;
-    transaction.commit()?;
+    issues::migrate_in(transaction)?;
     Ok(())
 }
 
@@ -248,8 +349,33 @@ macro_rules! dispatch {
     };
 }
 
+mod checkpoints;
+mod control;
+#[path = "external_wakes_postgres.rs"]
+mod external_wakes_postgres;
+#[path = "user_tasks/postgres.rs"]
+mod user_task_store;
+
 #[async_trait]
 impl SteerStore for PostgresStore {
+    async fn dispatch_message(
+        &self,
+        turn: &TaskRecord,
+        key_hash: &str,
+        input: SteerInput,
+        live: Option<&str>,
+    ) -> Result<(TaskRecord, Option<SteerInput>), PersistError> {
+        let (turn, key_hash, live) = (turn.clone(), key_hash.to_owned(), live.map(str::to_owned));
+        dispatch!(
+            self,
+            SteerStore::dispatch_message,
+            &turn,
+            &key_hash,
+            input,
+            live.as_deref()
+        )
+    }
+
     async fn dispatcher_snapshot(
         &self,
         session: &str,
@@ -276,6 +402,19 @@ impl SteerStore for PostgresStore {
         let task = task.clone();
         dispatch!(self, SteerStore::reserve_input, &task)
     }
+    async fn reserve_next_turn(
+        &self,
+        task: &TaskRecord,
+        rejected: Option<&str>,
+    ) -> Result<Option<SteerInput>, PersistError> {
+        let (task, rejected) = (task.clone(), rejected.map(str::to_owned));
+        dispatch!(
+            self,
+            SteerStore::reserve_next_turn,
+            &task,
+            rejected.as_deref()
+        )
+    }
     async fn resolve_input(
         &self,
         task: &TaskRecord,
@@ -291,6 +430,17 @@ impl SteerStore for PostgresStore {
 impl Store for PostgresStore {
     fn event_topics(&self) -> Option<live::Topics<()>> {
         Some(self.events.clone())
+    }
+
+    fn artifact_catalog(
+        &self,
+        space: artifact_catalog::Space,
+    ) -> Option<artifact_catalog::Catalog> {
+        Some(artifact_catalog::Catalog::shared(self.clone(), space))
+    }
+
+    fn tenants(&self) -> Option<&dyn TenantStorage> {
+        Some(self)
     }
 
     async fn issue_snapshot(
@@ -920,6 +1070,15 @@ impl Store for PostgresStore {
         dispatch!(self, Store::start_prompt_attempt, &task, &message)
     }
 
+    async fn record_sent_prompt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        let (task, message) = (task.clone(), message.clone());
+        dispatch!(self, Store::record_sent_prompt, &task, &message)
+    }
+
     async fn append_prompt_delta(
         &self,
         task: &TaskRecord,
@@ -1010,7 +1169,7 @@ impl Store for PostgresStore {
 
     fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
         let id = id.to_owned();
-        futures_executor::block_on(async { dispatch!(self, Store::get_task, &id) })
+        self.execute_blocking(move |engine| engine.get_task_blocking(&id))
     }
 
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
@@ -1046,25 +1205,51 @@ impl Store for PostgresStore {
         )
     }
 
-    async fn claim_next_task_excluding(
+    async fn admit_quota(
+        &self,
+        subject: &quota::Subject,
+        resource: quota::Resource,
+        limits: quota::Limits,
+        utc_seconds: i64,
+    ) -> Result<Option<quota::Rejection>, PersistError> {
+        if !subject.permits(&self.scope.id) {
+            return Err(PersistError::InvalidInput(
+                "quota subject belongs to another tenant",
+            ));
+        }
+        let subject = subject.clone();
+        dispatch!(
+            self,
+            Store::admit_quota,
+            &subject,
+            resource,
+            limits,
+            utc_seconds
+        )
+    }
+
+    async fn claim_scheduled(
         &self,
         now: &str,
         lease_until: &str,
         lease_owner: &str,
         exclude_runtimes: &[String],
-    ) -> Result<Option<TaskRecord>, PersistError> {
+        limits: Option<quota::Limits>,
+    ) -> Result<Option<(TaskRecord, quota::Subject)>, PersistError> {
         let now = now.to_owned();
         let lease_until = lease_until.to_owned();
         let lease_owner = lease_owner.to_owned();
         let exclude_runtimes = exclude_runtimes.to_vec();
-        dispatch!(
+        let claimed = dispatch!(
             self,
-            Store::claim_next_task_excluding,
+            Store::claim_scheduled,
             &now,
             &lease_until,
             &lease_owner,
-            &exclude_runtimes
-        )
+            &exclude_runtimes,
+            limits
+        )?;
+        Ok(claimed.map(|(task, subject)| (task, subject.in_tenant(&self.scope.id))))
     }
 
     async fn sync_waiting_for_runtime_capacity(

@@ -1,6 +1,72 @@
 use super::*;
 
 #[tokio::test]
+async fn rewound_child_has_a_live_cancel_target_and_an_immutable_assignment_receipt() {
+    let dir = fixture().await;
+    let state = open(&dir).await;
+    let parent = open_session_for_agent(&state, "local").await.unwrap().id;
+    let child = assign(&state, &parent, "render").await;
+    let session = child["session_id"].as_str().unwrap();
+    let task = claim(&state).await;
+    let original = task.id.clone();
+    let input = conversations::message_record(session, "user", &task.prompt);
+    assert!(state
+        .store
+        .start_prompt_attempt(&task, &input)
+        .await
+        .unwrap());
+    finish(&state, task, "completed").await;
+    let checkpoint = api(&state, &format!("tasks/{original}/checkpoints"), None).await
+        ["checkpoints"][0]["checkpoint_id"]
+        .clone();
+    let rewind = api(
+        &state,
+        &format!("tasks/{original}/rewind"),
+        Some(json!({"checkpoint_id":checkpoint,"idempotency_key":"replacement"})),
+    )
+    .await;
+    let attempt = rewind["attempt_id"].as_str().unwrap();
+    assert_eq!(rewind["status"], "needs_reconciliation");
+    state
+        .store
+        .reconcile_rewind(attempt, checkpoint.as_str().unwrap(), &now())
+        .await
+        .unwrap();
+    drop(state);
+    let state = open(&dir).await;
+    let list = api(&state, &format!("sessions/{parent}/subagents"), None).await;
+    assert_eq!(list["children"][0]["run_id"], attempt);
+    assert_eq!(list["children"][0]["status"], "queued");
+    assert_eq!(assign(&state, &parent, "render").await["run_id"], original);
+    let cancelled = api(
+        &state,
+        &format!("sessions/{parent}/subagents/{session}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(cancelled["run_id"], attempt);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(
+        state
+            .store
+            .get_task(&original)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed"
+    );
+    let replacement = state
+        .store
+        .handoff(&format!("handoff_{attempt}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement.status, "cancelled");
+    assert_eq!(replacement.root_id, format!("handoff_{original}"));
+}
+
+#[tokio::test]
 async fn cancelling_a_child_includes_a_recovering_run_and_its_queued_followup() {
     let dir = fixture().await;
     let state = open(&dir).await;
@@ -527,6 +593,13 @@ async fn promoted_corrections_share_the_pair_limit_and_return_once_after_restart
     assert_eq!(replay["reason"], "round_trip_limit");
     assert!(replay["next_run_id"].is_null());
     let id = replay["handoff_id"].as_str().unwrap();
+    let inbox = api(&state, &format!("runs/{}/control", original.id), None).await;
+    assert_eq!(inbox["events"].as_array().unwrap().len(), 3);
+    assert_eq!(inbox["events"][2], last["control"]);
+    assert_eq!(inbox["deliveries"][2]["outcome"], "refused");
+    assert_eq!(inbox["deliveries"][2]["reason"], "round_trip_limit");
+    assert_eq!(inbox["deliveries"][2]["handoff_id"], id);
+    assert!(inbox["deliveries"][2]["next_run_id"].is_null());
     let item = api(&state, &format!("handoffs/{id}"), None).await;
     assert_eq!(item["returned_to"], parent);
     assert_eq!(item["audit"][0]["return_reason"], "round_trip_limit");

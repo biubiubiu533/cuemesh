@@ -418,6 +418,7 @@ async fn release_makes_run_after_due_for_claim_and_covers_disabled_setting_and_i
             thread_id: Some("ses_direct".into()),
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "claim check".into(),
             options_json: None,
             context: Some(json!({"kind": "other", "app": "test"})),

@@ -152,15 +152,14 @@ pub(crate) fn sandbox_and_viewer_routes(state: &AppState) -> Router<AppState> {
         ))
 }
 
-/// Extract the (unverified) account segment of a presented artifact capability
-/// token. Used by `accounts::artifact_scope` to route a sandboxed artifact
-/// request to the right account scope; the handler still verifies the HMAC with
-/// that account's derived key, so a forged segment cannot read anything.
+/// Authenticate before opening a tenant or charging its quota. Handlers
+/// separately require a match with the requested artifact and version.
 pub(crate) fn capability_token_account(
+    master: uuid::Uuid,
     headers: &HeaderMap,
     request: &axum::http::Request<axum::body::Body>,
-) -> Option<String> {
-    let presented = headers
+) -> Result<Option<String>, StatusCode> {
+    let Some(presented) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
@@ -169,14 +168,19 @@ pub(crate) fn capability_token_account(
             request
                 .uri()
                 .query()
-                .and_then(|q| q.split('&').find_map(|pair| pair.split_once('=')))
-                .filter(|(k, _)| *k == "token")
-                .map(|(_, v)| v)
-        })?;
-    if presented.starts_with(crate::accounts::ACCOUNT_TOKEN_PREFIX) || presented.is_empty() {
-        return None;
-    }
-    peek_capability_token_account(presented).map(str::to_string)
+                .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("token=")))
+        })
+    else {
+        return Ok(None);
+    };
+    let account = peek_capability_token_account(presented).ok_or(StatusCode::UNAUTHORIZED)?;
+    let artifact = presented
+        .split('.')
+        .nth(1)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let key = crate::accounts::derive_capability_key(master, account);
+    verify_capability_token(key, presented, account, artifact).ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Some(account.to_owned()))
 }
 #[derive(Default, Deserialize)]
 struct ListQuery {
@@ -1105,6 +1109,15 @@ async fn runtime_mcp_call(
         );
     }
 
+    let check = state
+        .require_mcp(&call.server, Some(&call.tool))
+        .and_then(|_| {
+            let op = state.policy()?.operation(&call.server, &call.tool);
+            state.require_dcc(None, op)
+        });
+    if let Err(error) = check {
+        return with_runtime_cors(error.into_response());
+    }
     let dcc_filter = match call.server.as_str() {
         "gateway" => Some("gateway"),
         "dcc-mcp" | "dcc" => None,

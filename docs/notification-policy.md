@@ -64,6 +64,7 @@ Paths below use the `/api/v1` prefix.
 | `PUT /bots/{bot}`, `PUT /bots/{bot}/schedules/{schedule}` | `config.notification`. A schedule overrides the bot, including an explicit `"always"`. An omitted override inherits the bot setting. |
 | `POST /team-workflows/{id}/runs`, `cuemesh_dcc` MCP action `run_workflow` | Top-level `notification` in the workflow arguments. |
 | `POST /tasks`, `POST /sessions/{id}/runs`, `POST /personal/{agent}/runs` | Either `notification` or `options.notification`. Supplying both is an error. |
+| `POST /live/sessions/{call_id}/utterances` | Top-level `notification` applies to an actionable voice turn. A filtered result stays in history. See [Live Call delivery](live-calls.md#control-feedback-and-quiet-runs). |
 | `POST /integrations/{id}/tasks` | Top-level `notification`. |
 | Personal autonomy tasks, proactive check-ins and script watchers | `notification` on the saved configuration. For a watcher, it applies to a turn started by `wake_agent`. |
 

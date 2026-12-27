@@ -1,3 +1,4 @@
+use super::agent_env::Launch;
 use super::{acp_send_request, openmausbot, spawn_agent_process, turn_timeouts};
 use cuemesh_manifest::{AgentManifest, AgentType, Capabilities, Capability, Entrypoint};
 use serde::Serialize;
@@ -309,11 +310,53 @@ pub(super) struct RuntimeAvailability {
     pub(super) pending: bool,
 }
 
+/// Probes share a process-wide cache in the legacy deployment. Account
+/// homes require their own login/readiness snapshots and probe processes.
+#[derive(Clone)]
+pub(super) struct Discovery {
+    shared: Option<Arc<Mutex<LocalDiscovery>>>,
+}
+
+impl Discovery {
+    pub(super) fn new(workspace: PathBuf, state: &super::AppState) -> Self {
+        let shared = if state.isolation.is_none() {
+            state
+                .runtime_launch()
+                .ok()
+                .map(|launch| LocalDiscovery::new(workspace, launch))
+        } else {
+            None
+        };
+        Self { shared }
+    }
+
+    pub(super) async fn snapshot(
+        &self,
+        state: &super::AppState,
+        refresh: bool,
+    ) -> Option<LocalDiscovery> {
+        let cache = if state.isolation.is_some() {
+            let mut launch = state.runtime_launch().ok()?;
+            launch.contract = None;
+            let workspace = launch.home.as_ref()?.workspace.clone();
+            state
+                .scope
+                .discovery
+                .get_or_init(|| LocalDiscovery::new(workspace, launch))
+        } else {
+            self.shared.as_ref()?
+        };
+        Some(LocalDiscovery::snapshot(cache, refresh).await)
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct LocalDiscovery {
     runtimes: [DetectedRuntime; LOCAL_RUNTIMES.len()],
     #[serde(skip)]
     workspace: PathBuf,
+    #[serde(skip)]
+    launch: Launch,
     #[serde(skip)]
     started: Option<Instant>,
     #[serde(skip)]
@@ -323,9 +366,10 @@ pub(super) struct LocalDiscovery {
 }
 
 impl LocalDiscovery {
-    pub(super) fn new(workspace: PathBuf) -> Arc<Mutex<Self>> {
+    pub(super) fn new(workspace: PathBuf, launch: Launch) -> Arc<Mutex<Self>> {
         let discovery = Arc::new(Mutex::new(Self {
             workspace,
+            launch,
             runtimes: LOCAL_RUNTIMES
                 .map(|definition| DetectedRuntime::new(definition, Availability::Checking)),
             started: None,
@@ -368,6 +412,7 @@ impl LocalDiscovery {
                     spawn_probe(
                         shared,
                         state.workspace.clone(),
+                        state.launch.clone(),
                         state.probe_limit.clone(),
                         generation,
                         index,
@@ -393,6 +438,7 @@ impl LocalDiscovery {
                     spawn_probe(
                         shared,
                         state.workspace.clone(),
+                        state.launch.clone(),
                         state.probe_limit.clone(),
                         generation,
                         index,
@@ -549,6 +595,7 @@ fn primary(runtimes: &[DetectedRuntime]) -> Recommendation {
 fn spawn_probe(
     shared: &Arc<Mutex<LocalDiscovery>>,
     workspace: PathBuf,
+    launch: Launch,
     probe_limit: Arc<Semaphore>,
     generation: u64,
     index: usize,
@@ -561,7 +608,21 @@ fn spawn_probe(
             return;
         };
         let begin = elapsed_ms(started);
-        let availability = probe(definition, &workspace).await;
+        let availability = if launch
+            .policy
+            .load()
+            .and_then(|policy| {
+                policy.node("local").require(crate::Operation::Read)?;
+                policy
+                    .runtime(definition.id)
+                    .require(crate::Operation::Read)
+            })
+            .is_ok()
+        {
+            probe(definition, &workspace, &launch).await
+        } else {
+            Availability::Unavailable
+        };
         let end = elapsed_ms(started);
         let mut discovery = shared.lock().await;
         if discovery.generation != generation {
@@ -579,9 +640,13 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-async fn command_output(program: &str, arguments: &[&str]) -> Option<std::process::Output> {
+async fn command_output(
+    launch: &Launch,
+    program: &str,
+    arguments: &[&str],
+) -> Option<std::process::Output> {
     let mut command = runtime_command(program);
-    super::agent_env::withhold_service_environment(&mut command);
+    launch.configure_base(&mut command).ok()?;
     timeout(
         Duration::from_secs(8),
         command
@@ -655,20 +720,21 @@ fn bot_availability(result: Result<(), openmausbot::Error>) -> Availability {
     }
 }
 
-async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability {
+async fn probe(definition: RuntimeDefinition, workspace: &Path, launch: &Launch) -> Availability {
     match definition.id {
-        "claude-code" => probe_claude(definition.program).await,
-        "codex" => probe_codex(definition.program).await,
-        "pi" => super::pi_rpc::probe(&definition.entrypoint(workspace)).await,
+        "claude-code" => probe_claude(launch, definition.program).await,
+        "codex" => probe_codex(launch, definition.program).await,
+        "pi" => super::pi_rpc::probe_scoped(&definition.entrypoint(workspace), launch).await,
+        "openmausbot" if launch.home.is_some() => Availability::NeedsVerification,
         "openmausbot" => bot_availability(openmausbot::probe().await),
         // DSH mounts a complete plugin profile before it reads initialize.
-        "dsh" => probe_acp(definition.entrypoint(workspace), workspace, 30_000).await,
-        _ => probe_acp(definition.entrypoint(workspace), workspace, 12_000).await,
+        "dsh" => probe_acp(launch, definition.entrypoint(workspace), workspace, 30_000).await,
+        _ => probe_acp(launch, definition.entrypoint(workspace), workspace, 12_000).await,
     }
 }
 
-async fn probe_claude(program: &str) -> Availability {
-    let Some(output) = command_output(program, &["auth", "status", "--json"]).await else {
+async fn probe_claude(launch: &Launch, program: &str) -> Availability {
+    let Some(output) = command_output(launch, program, &["auth", "status", "--json"]).await else {
         return Availability::Unavailable;
     };
     match serde_json::from_slice::<Value>(&output.stdout)
@@ -681,8 +747,8 @@ async fn probe_claude(program: &str) -> Availability {
     }
 }
 
-async fn probe_codex(program: &str) -> Availability {
-    let Some(output) = command_output(program, &["login", "status"]).await else {
+async fn probe_codex(launch: &Launch, program: &str) -> Availability {
+    let Some(output) = command_output(launch, program, &["login", "status"]).await else {
         return Availability::Unavailable;
     };
     let has_line = |prefix: &str| {
@@ -698,7 +764,7 @@ async fn probe_codex(program: &str) -> Availability {
     if !output.status.success() || !has_line("Logged in using") {
         return Availability::NeedsVerification;
     }
-    match command_output(program, &["app-server", "--help"]).await {
+    match command_output(launch, program, &["app-server", "--help"]).await {
         Some(supported) if supported.status.success() => Availability::Available,
         _ => Availability::Unavailable,
     }
@@ -710,8 +776,14 @@ pub(super) fn is_acp_auth_error(response: &Value) -> bool {
     })
 }
 
-async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> Availability {
-    let Ok(mut process) = spawn_agent_process(&entry, None, None, None, None, None).await else {
+async fn probe_acp(
+    launch: &Launch,
+    entry: Entrypoint,
+    workspace: &Path,
+    initialize_ms: u64,
+) -> Availability {
+    let Ok(mut process) = spawn_agent_process(launch, &entry, None, None, None, None, None).await
+    else {
         return Availability::Unavailable;
     };
     let Ok(initialized) = acp_send_request(
@@ -1032,14 +1104,16 @@ fn models_from_settings_bytes(bytes: &[u8]) -> Vec<ClaudeModel> {
     out
 }
 
-pub(super) fn claude_models() -> Vec<ClaudeModel> {
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            env::var_os(home).map(|path| PathBuf::from(path).join(".claude"))
-        });
+pub(super) fn claude_models(scoped: Option<&str>) -> Vec<ClaudeModel> {
+    let config = scoped.map(PathBuf::from).or_else(|| {
+        env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                env::var_os(home).map(|path| PathBuf::from(path).join(".claude"))
+            })
+    });
     let Some(file) = config.and_then(|path| std::fs::File::open(path.join("settings.json")).ok())
     else {
         return models_from_settings_bytes(&[]);
@@ -1095,6 +1169,7 @@ mod tests {
                 runtime
             }),
             workspace: PathBuf::new(),
+            launch: Launch::default(),
             started: None,
             generation: 0,
             probe_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),

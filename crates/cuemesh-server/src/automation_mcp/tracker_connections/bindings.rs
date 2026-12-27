@@ -228,6 +228,9 @@ async fn stage(
 pub(super) async fn save(scope: &Scope, target: Target, preview_id: String) -> Result<Value> {
     let (expected, until, proof) = parse_preview(&preview_id)?;
     let profile = Profile::resolve(scope, &target)?;
+    target
+        .provider
+        .require(scope, &profile, crate::Operation::Change)?;
     let workspace = target.workspace();
     let key = workspace.settings_key(scope);
     // Serialize retries on this host. CAS below also fences competing hosts
@@ -261,6 +264,10 @@ pub(super) async fn save(scope: &Scope, target: Target, preview_id: String) -> R
     };
     let saved = stage(scope, &key, revision, &candidate).await?;
     guard(scope).await?;
+    saved
+        .target
+        .provider
+        .require(scope, &profile, crate::Operation::Change)?;
     saved.profile(scope)?.credential(scope)?;
     if until <= Utc::now().timestamp() {
         return Err(Failure::StalePreview);
@@ -304,6 +311,11 @@ pub(super) async fn disconnect(scope: &Scope, handle: Handle) -> Result<Value> {
             return Err(Failure::Conflict);
         }
         guard(scope).await?;
+        handle.workspace.provider.require(
+            scope,
+            &active.profile(scope)?,
+            crate::Operation::Change,
+        )?;
         let key = handle.workspace.settings_key(scope);
         let written = replace(scope, &key, revision, None).await?;
         if current(scope, &handle.workspace).await? != (written, None) {

@@ -401,6 +401,8 @@ pub(super) async fn evaluate_admission_handler(
     let tasks = state.store.list_tasks().await?;
     let mut active_in_session = false;
     let mut running_in_session = false;
+    let mut running_agents = std::collections::HashSet::new();
+    let mut only_prompts = true;
     let mut active_for_agent = false;
     for t in &tasks {
         let is_live = matches!(
@@ -417,6 +419,8 @@ pub(super) async fn evaluate_admission_handler(
             active_in_session = true;
             if t.status == "running" {
                 running_in_session = true;
+                only_prompts &= t.kind == "prompt";
+                running_agents.insert(t.agent_id.as_str());
             }
         }
     }
@@ -442,8 +446,16 @@ pub(super) async fn evaluate_admission_handler(
     };
 
     let mut message = body.message;
-    message.engine_can_steer =
-        super::steer::capability(&state, &session.agent_id).await != super::steer::Capability::None;
+    // A fallback can change the executing agent without changing the session.
+    // With no target run specified, do not advertise a capability that only
+    // some active lanes can honor.
+    message.engine_can_steer = running_in_session && only_prompts;
+    for agent in running_agents {
+        if super::steer::capability(&state, agent).await == super::steer::Capability::None {
+            message.engine_can_steer = false;
+            break;
+        }
+    }
     message.engine_can_steer_images = false;
     message.pending_approval |= !state
         .pending_run_approvals

@@ -137,14 +137,14 @@ fn canonical_uuid(value: &str) -> bool {
 // Do not inherit the owner's collaboration grants or tokens in isolated
 // accounts, even if the account opted into inheriting host model credentials.
 fn service_value(
-    scope: &Scope,
+    state: &crate::AppState,
     secrets: &BTreeMap<String, String>,
     name: &str,
 ) -> Result<Option<String>> {
     if let Some(value) = secrets.get(name) {
         return Ok(Some(value.clone()));
     }
-    if scope.state.account_id != DEFAULT_ACCOUNT_ID {
+    if state.account_id != DEFAULT_ACCOUNT_ID {
         return Ok(None);
     }
     match std::env::var(name) {
@@ -210,16 +210,23 @@ impl Profile {
     }
 
     pub(super) fn grants(scope: &Scope) -> Result<Vec<Self>> {
-        let secrets = scope
-            .state
+        Self::for_agent(&scope.state, &scope.agent)
+    }
+
+    pub(super) fn for_agent(state: &crate::AppState, agent: &str) -> Result<Vec<Self>> {
+        let secrets = state
             .account_secrets
             .read()
             .map_err(|_| Failure::Configuration)?;
-        Self::registered(scope, &secrets)
+        Self::registered(state, agent, &secrets)
     }
 
-    fn registered(scope: &Scope, secrets: &BTreeMap<String, String>) -> Result<Vec<Self>> {
-        let Some(raw) = service_value(scope, secrets, PROFILES)? else {
+    fn registered(
+        state: &crate::AppState,
+        agent: &str,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Vec<Self>> {
+        let Some(raw) = service_value(state, secrets, PROFILES)? else {
             return Ok(Vec::new());
         };
         if raw.len() > 64 * 1024 {
@@ -235,7 +242,7 @@ impl Profile {
         {
             return Err(Failure::Configuration);
         }
-        profiles.retain(|profile| profile.agent_id == scope.agent);
+        profiles.retain(|profile| profile.agent_id == agent);
         Ok(profiles)
     }
 
@@ -251,14 +258,20 @@ impl Profile {
     }
 
     pub(super) fn credential(&self, scope: &Scope) -> Result<String> {
+        self.target
+            .provider
+            .require(scope, self, crate::Operation::Read)?;
+        self.secret(&scope.state, &scope.agent)
+    }
+
+    pub(super) fn secret(&self, state: &crate::AppState, agent: &str) -> Result<String> {
         // Check the destination and read the corresponding secret under one
         // lock. Queued requests must not forward a rotated key to an old host.
-        let secrets = scope
-            .state
+        let secrets = state
             .account_secrets
             .read()
             .map_err(|_| Failure::Configuration)?;
-        let grant = Self::registered(scope, &secrets)?
+        let grant = Self::registered(state, agent, &secrets)?
             .into_iter()
             .find(|profile| profile.target == self.target)
             .ok_or(Failure::AdapterAbsent)?;
@@ -269,11 +282,11 @@ impl Profile {
             "CUEMESH_COLLABORATION_TOKEN_{}",
             self.target.credential_ref.to_ascii_uppercase()
         );
-        service_value(scope, &secrets, &name)?
+        service_value(state, &secrets, &name)?
             .filter(|value| {
                 (8..=8192).contains(&value.len())
                     && value.bytes().all(|b| b.is_ascii_graphic())
-                    && scope.state.token.as_ref() != Some(value)
+                    && state.token.as_ref() != Some(value)
                     && !value.starts_with(crate::accounts::ACCOUNT_TOKEN_PREFIX)
                     && (self.target.provider != Provider::Multica || value.starts_with("mpi_"))
             })

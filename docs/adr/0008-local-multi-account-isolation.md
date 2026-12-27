@@ -45,11 +45,13 @@ Two middlewares produce that extension:
 
 ### 4. Physical Storage & Runtime Partitioning
 
-Each non-default account receives a physically isolated environment under `<accounts_dir>/<account_id>/`:
+Each non-default account gets a separate workspace under `<accounts_dir>/<account_id>/`.
+On SQLite the files follow this layout. PostgreSQL replaces both metadata
+databases with [a private schema](#9-shared-postgresql).
 
 | Surface | `"default"` (Legacy Root) | Isolated Account `<id>` |
 | --- | --- | --- |
-| Relational DB (sessions, messages, runs, events, usage, settings, FTS5) | `<CUEMESH_HOME>/cuemesh.db` | `<accounts_dir>/<id>/cuemesh.db` |
+| Relational DB (sessions, messages, runs, events, usage, settings, FTS5) | `<CUEMESH_HOME>/data/cuemesh.db` | `<accounts_dir>/<id>/cuemesh.db` |
 | Personal workspace (`IDENTITY.md`, `MEMORY.md`, `episodes.json`, `trace.jsonl`) | `<personal_dir>/<agent_id>/` | `<accounts_dir>/<id>/personal/<agent_id>/` |
 | Interactive Artifacts (`artifacts.sqlite3` + CAS `blobs/`) | `<CUEMESH_HOME>/artifacts/` | `<accounts_dir>/<id>/artifacts/` |
 | In-memory runtime state (ACP sessions, hot memory, approvals, SSE channels, identity locks) | Root `AccountScope` | Dedicated `AccountScope` |
@@ -94,15 +96,76 @@ CueMesh ignores the old ambiguous spelling for both IDs.
 - **Account-private** (physically isolated per `AccountScope`): sessions, messages, runs/tasks, events, usage, personal memory & identity, FTS5 search, `query_memory_readonly`, settings, artifacts, approvals, capability keys and per-account `model-api` secrets.
 - **Host-global** (shared read-only capabilities on the local machine): installed CLI binaries, base team manifests (`AppState.directory`), and local DCC-MCP Gateway processes. Future host-level process/DCC mutations can be further gated by `PolicyEngine` + `Principal.roles`.
 
+### 9. Shared PostgreSQL
+
+We chose **one schema per storage account**. For local credentials the
+account is also the tenant. [External identity](../external-identity.md)
+can map several separate accounts to the same organization. Its tenant and
+workspace labels never choose the schema, event registry or quota bucket.
+This preserves account-local primary keys, immutable memory source keys,
+transactional Inbox triggers, synchronization cursors, foreign keys and
+advisory locks. The DSN's original schema remains the default owner's namespace.
+For another account the root store derives a bounded schema name from the
+root namespace and the full account ID. Only a principal resolved from an
+active registry record can select it during service operation.
+
+Every handle pins its schema. One bounded pool serves all handles, including
+private artifact metadata and a separate catalog for tool output. Each operation
+sets a single-schema search path and a tenant setting. Workers clear both after
+use and discard connections that fail cleanup. Forced row security on every
+CueMesh table compares the setting with a schema literal, including on a
+qualified table reference. An unbound application session cannot see tenant
+rows. The service requires a trusted, non-bypass database role for shared use.
+No untrusted SQL can reach the driver. The read-only memory API translates a
+small projection grammar into parameterized queries. Native search indexes
+and the substring fallback both use the same scoped connection.
+
+The [scoped sync hub](../scoped-memory-sync.md) is the exception to ordinary
+account-local storage. It keeps personal and shared records in the operator's
+central sync tables. A verified node or account grant obtains only a memory
+view. A second restrictive policy permits the exact personal key and, when
+granted, the team's key. A read grant cannot write team records. The view
+cannot see operator sessions, coding receipts, notifications or private
+memories. Node-side outboxes and cursors stay in each node account's store.
+
+For PostgreSQL, an approval's optional `account_id` can only confirm the
+authenticated account. The instance owner may decide default-account
+approvals. An isolated account needs a member explicitly granted approval
+authority. Ordinary member and automation credentials cannot decide approvals.
+An external role label such as `approver` carries no human approval grant.
+The existing SQLite owner workflow remains available locally.
+
+### 10. Resource sharing
+
+The admission identity is `Principal.subject_id` within its tenant. Operator
+provisioned members have distinct identities. An account token represents
+one shared subject. External mappings can name a stable internal `user_id`
+to split that account's budget. The gateway uses its authenticated app grant. Request
+and model attempts have separate per-minute budgets. Both counters are
+checked and updated atomically in the tenant store.
+
+The scheduler rotates across accounts after every successful claim. Within a
+shared account the least recently served eligible subject goes first. A
+private task column preserves attribution across retries and restarts. The
+existing session, host and runtime fences still apply. An independent user
+can progress even behind an older, saturated user's backlog. This policy
+does not reorder turns sharing the same session.
+
+See [PostgreSQL operations](../postgresql.md#shared-accounts) for role
+requirements, the offline import procedure and limits.
+
 ## Consequences
 
-- **Strong defense in depth**: Even arbitrary read-only SQL (`query_memory_readonly`) or FTS5 searches executed by Account A physically cannot observe rows belonging to Account B because they open separate SQLite files.
+- **Isolated queries**. Separate SQLite files isolate local SQL and FTS5
+  searches. PostgreSQL uses a pinned schema, forced row policies and
+  restricted projections for read-only SQL.
 - **Fail-closed by construction**: forgetting a scope on a new route produces a `401`, not a silent cross-account read; adding a new account-private resource means adding one field to `AccountScope`, not touching a hand-written assignment list.
 - **Zero migration for single-user mode**: Users who never create additional accounts experience identical file paths, endpoints, and zero-login loopback ergonomics.
 - **Clean cloud/external extension**: External tools, Desktop profiles, or multi-account bridges can share one local CueMesh daemon simply by provisioning an account token and passing `Authorization: Bearer cm_acct_...`.
 
 ## Known Gaps
 
-- Shared PostgreSQL multi-tenancy (schema-per-tenant or row-level `tenant_id` + RLS) is not implemented; the `Principal` seam is the intended hook for a future cloud backend.
-- Per-account `model-api` request rate limiting is not yet enforced (per-account scheduler lane quota is).
+- Schema migrations run per account. Metadata is shared on PostgreSQL, while
+  the account registry, CAS blobs and personal workspaces still need persistent
+  storage mounted consistently across service instances.
 - The audit sink defaults to no-op; a durable local JSONL sink is a follow-up.

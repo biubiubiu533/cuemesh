@@ -4,6 +4,10 @@
 - **Date:** 2026-12-08
 - **Scope:** A disconnected client, restarted worker or restored leader database. Applies to local turns and [external work](0003-leader-gateway.md).
 
+For the explicit operator action, see [Rewind a scheduler task](../task-checkpoints.md).
+It preserves the old run, restores confirmed scheduler results and holds
+replacement calls for reconciliation when external state may have changed.
+
 **Decision:** Recover the last confirmed state first. Starting another agent turn is a separate decision. For example, if a provider accepted a task but CueMesh lost the reply, a replacement worker should restore the user's request and show *outcome unknown*, not silently submit another task. An honest pause is better than duplicate work or a misleading success.
 
 ## Evidence from three systems

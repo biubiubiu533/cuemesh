@@ -171,13 +171,33 @@ fn catalog(state: &AppState, registry: &Registry, app: &App, models: bool, query
                 (c.protocol == "multica" && *op == "work.comment") || c.writes.contains(op)
             })
             .collect();
+        let access = connection_access(state, c);
         data.push(json!({
+            "access_mode":access.as_ref().map(|d|json!(d.access_mode)).unwrap_or_else(|_|json!("disabled")),
+            "access_source":access.as_ref().map(|d|d.access_source.as_str()).unwrap_or("policy_unavailable"),
             "alias":b.alias,"protocol":c.protocol,"version":c.version,"capabilities":b.capabilities,
             "connection":c.id,"category":category,"name":name,"aliases":c.aliases,
             "status":status,"available":null,"writes":writes
         }));
     }
     json!({"object":"list","gateway_version":1,"data":data,"has_more":false})
+}
+
+fn connection_access(
+    state: &AppState,
+    conn: &Connection,
+) -> Result<crate::resource_access::Decision, StatusCode> {
+    let policy = state
+        .policy()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut decision = policy.provider(&conn.id).restrict(policy.node("local"));
+    if conn.protocol == "local" {
+        decision = decision.restrict(policy.runtime(&conn.target));
+    }
+    if conn.is_model() {
+        decision = decision.restrict(policy.runtime(&conn.id));
+    }
+    Ok(decision)
 }
 
 async fn dispatch(
@@ -193,28 +213,56 @@ async fn dispatch(
     }
     let r = root.gateway.load().await?;
     let app = authorize(&r, headers)?;
+    // The operator's grant owns the account and app ID. The billing tenant
+    // label and any caller-supplied metadata are not storage identities.
+    let principal = cuemesh_core::platform::Principal {
+        subject_id: format!("gateway:{}", app.id),
+        tenant_id: app.account.clone(),
+        workspace_id: app.workspace.clone(),
+        roles: vec!["gateway".into()],
+        scopes: Vec::new(),
+        auth_method: cuemesh_core::platform::AuthMethod::ExternalGateway,
+    };
     let state = root
-        .for_account_id(&app.account)
+        .for_principal(&principal)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    if state.scope.account_id != app.account {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let subject = match crate::quotas::admit(&state, &principal).await {
+        Ok(subject) => subject,
+        Err(error) => return Ok(error.into_response()),
+    };
+    subject
+        .scope(dispatch_authorized(state, &r, app, uri, headers, body))
+        .await
+}
+
+async fn dispatch_authorized(
+    state: AppState,
+    r: &Registry,
+    app: &App,
+    uri: &http::Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    let invalid = StatusCode::BAD_REQUEST;
+    let path = uri.path();
     if matches!(path, "/v1/services" | "/v1/models") {
         let axum::extract::Query(search) =
             axum::extract::Query::<Search>::try_from_uri(uri).map_err(|_| invalid)?;
         if search.q.len() > 128 {
             return Err(invalid);
         }
-        return Ok(Json(catalog(&state, &r, app, path == "/v1/models", &search.q)).into_response());
+        return Ok(Json(catalog(&state, r, app, path == "/v1/models", &search.q)).into_response());
     }
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
     if let ["v1", "services", alias, op, "usage"] = parts.as_slice() {
         if !body.is_empty() || header(headers, "x-cuemesh-connection")?.is_none() {
             return Err(invalid);
         }
-        let call = Call::new(&state, &r, app, alias, op, headers)?;
-        return usage::app_summary(&call).await.map(IntoResponse::into_response);
+        let call = Call::new(&state, r, app, alias, op, headers)?;
+        return usage::app_summary(&call)
+            .await
+            .map(IntoResponse::into_response);
     }
     let mut input = if body.is_empty() {
         json!({})
@@ -243,7 +291,7 @@ async fn dispatch(
             (input["model"].as_str().ok_or(invalid)?, cap, Some("model"))
         }
     };
-    let call = match Call::new(&state, &r, app, alias, op, headers) {
+    let call = match Call::new(&state, r, app, alias, op, headers) {
         Ok(c) => c,
         Err(status) => {
             audit(&state, app, "unresolved", "resolve", status, None).await;
@@ -255,7 +303,20 @@ async fn dispatch(
         Some(protocol) => call.conn.protocol == protocol,
         None => true,
     };
-    let result = if !compatible {
+    let access = connection_access(&state, call.conn)?;
+    let operation = if matches!(
+        op,
+        "models.list" | "work.get" | "work.list" | "external.providers" | "tools.list"
+    ) || (call.conn.protocol == "plugin"
+        && !call.conn.writes.iter().any(|name| name == op))
+    {
+        crate::Operation::Read
+    } else {
+        crate::Operation::Change
+    };
+    let result = if let Err(error) = access.require(operation) {
+        Ok(error.into_response())
+    } else if !compatible {
         Err(StatusCode::NOT_IMPLEMENTED)
     } else if call.conn.is_model() && op != "models.list" {
         let mut payload = input.clone();
@@ -427,6 +488,9 @@ impl<'a> Call<'a> {
             capability: self.op.into(),
         };
         self.pin().await?;
+        if let Err(error) = crate::quotas::model_attempt(self.state).await {
+            return Ok(error.into_response());
+        }
         Ok(model::forward(route, h.clone(), body, self.attempt()?).await)
     }
     fn attempt(&self) -> Result<Attempt, StatusCode> {

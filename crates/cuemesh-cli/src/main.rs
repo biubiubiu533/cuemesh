@@ -5,6 +5,7 @@ mod endpoint;
 mod failure;
 mod home;
 mod mcp_stdio;
+mod postgres_import;
 mod service;
 mod service_package;
 mod shutdown;
@@ -129,6 +130,8 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum BackupCommand {
+    /// Copy one local account to an empty PostgreSQL schema while CueMesh is stopped.
+    ImportPostgres(postgres_import::Args),
     Restore {
         #[arg(long)]
         from: PathBuf,
@@ -193,6 +196,11 @@ async fn run(cli: Cli) -> Result<ExitCode, Failure> {
             println!("{}", serde_json::to_string_pretty(&kernel.dump_config())?);
         }
         Command::Update { command } => upgrade::run(command, &Home::current().upgrades())?,
+        Command::Backup {
+            command: BackupCommand::ImportPostgres(args),
+        } => {
+            postgres_import::run(args).await?;
+        }
         Command::Backup {
             command: BackupCommand::Restore { from, home },
         } => {

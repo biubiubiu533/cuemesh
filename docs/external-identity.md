@@ -125,6 +125,14 @@ people to separate accounts when they need private histories. To migrate,
 add the new provider and grant for the same internal account, verify access,
 then disable the old grant. No data copy is needed.
 
+For several users sharing one account, set an optional `user_id` on each
+mapping. This operator-assigned ID is 1–128 bytes and produces the internal
+subject `account:<account_id>:user:<user_id>`. Use the same ID across
+providers for one person. Without this field, aliases of the account keep
+their existing shared subject. Both cases select the mapped account for
+storage, live events and the outer quota. The subject controls the inner
+request, model and execution limits. A token claim or header cannot set it.
+
 Every mapped account has the `account-user` role and the `account:read` and
 `account:write` scopes. The optional `roles` list adds labels. A
 `claim_roles` rule adds only its configured role when a JSON Pointer into
@@ -135,6 +143,8 @@ scopes, user and tenant hints grant no authority on their own.
 
 Mapped users can access account-scoped sessions and messages, context recall
 and evolution, personal memory, tasks, schedules, runs and approval records.
+External roles remain labels. Even a mapped `approver` label cannot stand
+in for a [human approval grant](postgresql.md#members-and-approvals).
 Existing owner-only decisions remain restricted. Instance administration,
 backups, browser pairing, host integrations and routes without an explicit
 [account route grant](../crates/cuemesh-server/src/identity/routes.rs) are

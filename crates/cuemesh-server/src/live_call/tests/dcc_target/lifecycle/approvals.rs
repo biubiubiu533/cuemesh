@@ -2,6 +2,39 @@
 use super::*;
 
 #[tokio::test]
+async fn explicit_voice_controls_are_bound_to_the_call_and_use_its_risk_policy() {
+    let (state, call, _, _registry) = fixture().await;
+    let (run, approval, waiting) = pending(&state, &call).await;
+    let path = format!("/api/v1/live/sessions/{}/runs/{run}/control", call.call_id);
+    let decision = json!({"kind":"approval_decision","idempotency_key":"confirm-1",
+        "payload":{"approval_id":approval,"decision":"allow"}});
+    let foreign = path.replace(&call.call_id, "unknown-call");
+    assert_eq!(
+        request(&state, "POST", &foreign, decision.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (rev, _) = state.store.settings(LIVE_CONFIG_SCOPE).await.unwrap();
+    state
+        .store
+        .merge_settings(LIVE_CONFIG_SCOPE, rev, json!({"approval":{"mode":"ui"}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&state, "POST", &path, decision.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    enable_voice(&state).await;
+    let (code, receipt) = request(&state, "POST", &path, decision.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["source"], "voice");
+    assert_eq!(receipt["actor"], "local-owner");
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "accept");
+    assert_eq!(request(&state, "POST", &path, decision).await.1, receipt);
+    let page = state.store.control_page(&run, 0, 10).await.unwrap();
+    assert_eq!(page["events"], json!([receipt]));
+}
+
+#[tokio::test]
 async fn denial_uses_the_decline_option_even_when_the_allow_label_mentions_rejection() {
     let (state, call, _, registry) = fixture().await;
     let (_, _, waiting) = pending_options(
@@ -20,25 +53,64 @@ async fn denial_uses_the_decline_option_even_when_the_allow_label_mentions_rejec
 }
 
 #[tokio::test]
-async fn barge_in_cancellation_records_owner_in_audit() {
+async fn spoken_approval_replay_is_not_a_new_model_selection_or_a_task() {
+    let (state, call, _, _registry) = fixture().await;
+    let (run, _, waiting) = pending(&state, &call).await;
+    let revision = call.execution.lock().await.revision;
+    let (_, Json(first)) = say(&state, &call, "deny-1", "no").await.unwrap();
+    assert_eq!(first["decision"], "denied");
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "decline");
+    let (_, Json(replay)) = say(&state, &call, "deny-1", "no").await.unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(call.execution.lock().await.revision, revision);
+    let (_, snapshot) = request(
+        &state,
+        "GET",
+        &format!("/api/v1/live/sessions/{}", call.call_id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(snapshot["utterances"]["first"], run);
+    assert!(snapshot["utterances"].get("deny-1").is_none());
+    assert_eq!(
+        state.store.control_page(&run, 0, 10).await.unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut viewer = cuemesh_core::platform::Principal::local_owner();
+    viewer.roles.clear();
+    let err = post_utterance(
+        accounts::ScopedState(state.clone()),
+        axum::Extension(viewer),
+        Path(call.call_id.clone()),
+        Json(serde_json::from_value(json!({"utteranceId":"deny-1","text":"no"})).unwrap()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn ordinary_utterance_does_not_decide_or_withdraw_a_pending_card() {
     let (state, call, _, _guard) = fixture().await;
     enable_voice(&state).await;
-    let (_, _, waiting) = pending(&state, &call).await;
-    let _ = say(&state, &call, "barge_in_1", "show me the scene")
+    let (run, approval, waiting) = pending(&state, &call).await;
+    let (_, Json(next)) = say(&state, &call, "barge_in_1", "show me the scene")
         .await
         .unwrap();
-    assert!(waiting.await.is_err());
-    let events = state.store.list_events(&call.session_id, -1).await.unwrap();
-    let audit = events
-        .iter()
-        .find(|e| {
-            e.event_type == "live.approval.audit" && e.data["decision"] == "cancelled_by_barge_in"
-        })
-        .expect("barge-in audit event");
+    assert_ne!(next["runId"], run);
+    let cards = state
+        .pending_run_approvals
+        .for_session(&call.session_id)
+        .await;
+    assert!(cards.iter().any(|c| c.approval_id == approval));
     assert_eq!(
-        audit.data["decided_by"],
-        cuemesh_core::platform::Principal::local_owner().subject_id
+        state.store.control_page(&run, 0, 5).await.unwrap()["events"],
+        json!([])
     );
+    drop(waiting);
 }
 
 #[tokio::test]
@@ -380,6 +452,8 @@ async fn slow_gateway_does_not_block_stop_or_hangup() {
                 "interrupt" => {
                     let _ = interrupt(
                         accounts::ScopedState(state.clone()),
+                        axum::Extension(cuemesh_core::platform::Principal::local_owner()),
+                        HeaderMap::new(),
                         Path(call.call_id.clone()),
                     )
                     .await

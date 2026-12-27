@@ -32,12 +32,16 @@ pub(super) fn bound_target(context: Option<&Value>) -> Option<(&str, &str)> {
 }
 
 pub(super) async fn available_targets(state: &AppState) -> Value {
+    if state.require_dcc(None, Operation::Read).is_err() {
+        return json!([]);
+    }
     let instances = state
         .dcc_mcp_adapter
         .live_instances()
         .await
         .unwrap_or_default();
     let targets = instances.iter().filter_map(|instance| {
+        state.require_dcc(instance["instance_id"].as_str(), Operation::Read).ok()?;
         let app = instance["dcc_type"].as_str()?;
         supports_scene_inventory(app).then_some(())?;
         let files = instance["documents"].as_array().into_iter().flatten()
@@ -298,6 +302,7 @@ fn parse_plan(text: &str) -> Option<Plan> {
 }
 
 struct Gateway {
+    policy: resource_access::Source,
     base: reqwest::Url,
     client: reqwest::Client,
 }
@@ -327,6 +332,7 @@ impl Gateway {
             return Ok(None);
         };
         let dcc = state.directory.agent(binding)?;
+        state.require_provider(dcc, Operation::Read)?;
         if dcc.agent_type != AgentType::DccMcp {
             return Err(ServerError::InvalidRequest(
                 "Studio requires a DCC-MCP agent binding".into(),
@@ -376,10 +382,15 @@ impl Gateway {
             .map_err(|_| {
                 ServerError::InvalidRequest("Could not initialize DCC-MCP client".into())
             })?;
-        Ok(Some(Self { base, client }))
+        Ok(Some(Self {
+            base,
+            client,
+            policy: state.resource_policy.clone(),
+        }))
     }
 
     async fn request(&self, path: &str, body: Option<Value>) -> Result<Value, ServerError> {
+        self.policy.load()?.dcc(None).require(Operation::Read)?;
         let url = self
             .base
             .join(path)
@@ -446,6 +457,10 @@ impl Gateway {
     }
 
     async fn load(&self, target: &Instance, skill: &str) -> Result<(), ServerError> {
+        self.policy
+            .load()?
+            .dcc(Some(&target.instance_id))
+            .require(Operation::Change)?;
         let loaded = self.request("v1/load_skill", Some(json!({
             "dcc_type":target.dcc_type, "instance_id":target.instance_id, "skill_name":skill, "response_format":"json"
         }))).await?;
@@ -464,6 +479,17 @@ impl Gateway {
         tool: &str,
         arguments: Value,
     ) -> Result<Value, ServerError> {
+        let operation = match tool {
+            "maya_scene__list_objects"
+            | "blender_scene__list_objects"
+            | "blender_render__capture_viewport_frame"
+            | "maya_render__capture_viewport_frame" => Operation::Read,
+            _ => Operation::Change,
+        };
+        self.policy
+            .load()?
+            .dcc(Some(&target.instance_id))
+            .require(operation)?;
         let result = self
             .request(
                 "v1/call",
@@ -504,7 +530,7 @@ async fn gateway_required(state: &AppState, agent: &str) -> Result<Gateway, Serv
 }
 
 pub(super) async fn instances(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(agent): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let Some(gateway) = Gateway::for_agent(&state, &agent).await? else {
@@ -567,7 +593,7 @@ fn key(id: &str) -> String {
 }
 
 pub(super) async fn get_plan(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(session): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let Some((message, plan)) = latest_plan(&state, &session).await? else {
@@ -587,10 +613,15 @@ pub(super) struct Decision {
 }
 
 pub(super) async fn approve(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(session_id): Path<String>,
     Json(request): Json<Decision>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    if state.store.tenants().is_some() {
+        crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
+    }
+    state.require_dcc(Some(&request.instance_id), Operation::Change)?;
     let session = ensure_session(&state, &session_id).await?;
     let gateway = gateway_required(&state, &session.agent_id).await?;
     let (message, plan) = latest_plan(&state, &session_id)
@@ -814,7 +845,7 @@ async fn scene_objects(gateway: &Gateway, target: &Instance) -> Result<Value, Se
 }
 
 pub(super) async fn scene(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((agent, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(scene_for_agent(&state, &agent, &id, None).await?))
@@ -826,6 +857,7 @@ pub(super) async fn scene_for_agent(
     id: &str,
     captured_app: Option<&str>,
 ) -> Result<Value, ServerError> {
+    state.require_dcc(Some(id), Operation::Read)?;
     let gateway = gateway_required(state, agent).await?;
     let target = gateway.target(id).await?;
     if captured_app.is_some_and(|app| app != target.dcc_type) {
@@ -837,10 +869,11 @@ pub(super) async fn scene_for_agent(
 }
 
 pub(super) async fn preview(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((agent, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ServerError> {
+    state.require_dcc(Some(&id), Operation::Read)?;
     let gateway = gateway_required(&state, &agent).await?;
     let target = gateway.target(&id).await?;
     let (skill, tool) = match StudioHost::from_app(&target.dcc_type) {

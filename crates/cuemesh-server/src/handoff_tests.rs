@@ -10,6 +10,9 @@ use tower::ServiceExt;
 #[path = "handoff_tests/recovery.rs"]
 mod recovery;
 
+#[path = "external_wakes_tests.rs"]
+mod external_wake_tests;
+
 async fn fixture() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -320,6 +323,53 @@ async fn busy_then_approval_then_restart_coalesces_failure_and_cancellation_once
         failed["run_id"]
     );
     assert_eq!(state.store.handoffs(&parent.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn structured_question_wakes_the_parent_and_expiry_retracts_a_stale_notification() {
+    let dir = fixture().await;
+    let state = open(&dir).await;
+    let parent = open_session_for_agent(&state, "local").await.unwrap().id;
+    assign(&state, &parent, "structured").await;
+    let child = claim(&state).await;
+    state.store.ask_question(&child,cuemesh_persist::run_control::Question {
+        request_id:"question_1".into(),run_id:child.id.clone(),session_id:child.session_id.clone().unwrap(),
+        attempt:child.attempts,question:"How many frames?".into(),
+        requested_schema:json!({"type":"object","properties":{"frames":{"type":"integer"}}}),
+        created_at:now(),expires_at:timestamp_after_seconds(60),
+    }).await.unwrap();
+    let restored = open(&dir).await;
+    dispatch_pending(&restored).await.unwrap();
+    let notifications = reports(&state).await;
+    assert_eq!(notifications.len(), 1);
+    let notification = &notifications[0];
+    assert!(notification.prompt.contains("needs_input"));
+    assert!(notification.prompt.contains("How many frames?"));
+    assert!(notification.prompt.contains("question_1"));
+    assert!(state
+        .store
+        .expire_question(&child, "question_1")
+        .await
+        .unwrap());
+    assert_eq!(
+        restored
+            .store
+            .get_task(&notification.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+    assert!(restored
+        .store
+        .handoff_batch(&parent)
+        .await
+        .unwrap()
+        .is_empty());
+    finish(&state, child, "completed").await;
+    dispatch_pending(&restored).await.unwrap();
+    assert!(claim(&state).await.prompt.contains("completed"));
 }
 
 #[tokio::test]

@@ -853,16 +853,20 @@ async fn replay_assignment(
 }
 
 async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Value, ServerError> {
+    let mut current = child.clone();
     let status = state
         .store
-        .get_task(&child.run_id)
+        .managed_attempt(&child.run_id)
         .await?
-        .map(|task| task.status);
+        .map(|(id, status)| {
+            current.run_id = id;
+            status
+        });
     let approvals = state
         .pending_run_approvals
         .for_session(&child.session_id)
         .await;
-    child_view(state, child, status, approvals).await
+    child_view(state, &current, status, approvals).await
 }
 
 async fn child_view(
@@ -883,6 +887,14 @@ async fn child_view(
     let model_verified = match (child.requested_model.as_deref(), actual_model.as_deref()) {
         (Some(req), Some(act)) => Some(models_match(req, act)),
         _ => None,
+    };
+    let questions = if status.as_deref() == Some("running") {
+        state
+            .store
+            .pending_questions(Some(&child.run_id), 1)
+            .await?
+    } else {
+        Vec::new()
     };
     let mut effective_status = status;
     let mut model_verification_error: Option<String> = None;
@@ -929,6 +941,7 @@ async fn child_view(
         "effective_skill_ids": child.effective_skill_ids,
         "dcc_read_scope": child.dcc_read_scope,
         "pending_approvals": approvals,
+        "pending_input_requests": questions,
     }))
 }
 
@@ -1554,6 +1567,8 @@ pub(crate) async fn send_subagent_followup(
 pub(crate) async fn cancel_subagent(
     state: &AppState,
     child_session_id: &str,
+    caller: run_control::Caller<'_>,
+    key: Option<&str>,
 ) -> Result<Value, ServerError> {
     let meta = load_child_metadata(state, child_session_id)
         .await?
@@ -1568,6 +1583,12 @@ pub(crate) async fn cancel_subagent(
         .iter()
         .find(|c| c.session_id == child_session_id)
         .ok_or_else(|| ServerError::NotFound(format!("subagent '{child_session_id}'")))?;
+    let primary = state
+        .store
+        .managed_attempt(&child.run_id)
+        .await?
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| child.run_id.clone());
     // Cancel ALL active and queued turns belonging to this child session (not
     // only the latest queued follow-up) so an in-flight earlier run stops too.
     let all_tasks = state.store.list_tasks().await?;
@@ -1577,32 +1598,36 @@ pub(crate) async fn cancel_subagent(
             t.session_id.as_deref() == Some(child_session_id)
                 && matches!(
                     t.status.as_str(),
-                    "running" | "queued" | "retry_wait" | "cancel_requested"
+                    "running"
+                        | "queued"
+                        | "retry_wait"
+                        | "cancel_requested"
+                        | cuemesh_persist::task_checkpoints::HELD
                 )
         })
         .map(|t| t.id)
         .collect();
-    if !target_run_ids.iter().any(|rid| rid == &child.run_id) {
-        target_run_ids.push(child.run_id.clone());
+    if !target_run_ids.contains(&primary) {
+        target_run_ids.push(primary.clone());
     }
     let mut cancelled_run_ids = Vec::new();
     let mut primary_status = String::new();
     for rid in &target_run_ids {
-        match conversations::request_cancel(state, rid).await {
+        match run_control::cancel(state, rid, caller, key).await {
             Ok(t) => {
                 cancelled_run_ids.push(t.id.clone());
-                if rid == &child.run_id || primary_status.is_empty() {
+                if rid == &primary || primary_status.is_empty() {
                     primary_status = t.status;
                 }
             }
-            Err(_) if rid != &child.run_id => {}
+            Err(_) if rid != &primary => {}
             Err(err) => return Err(err),
         }
     }
     Ok(json!({
         "parent_session_id": meta.parent_session_id,
         "session_id": child.session_id,
-        "run_id": child.run_id,
+        "run_id": primary,
         "cancelled_run_ids": cancelled_run_ids,
         "label": child.label,
         "cancelled": true,
@@ -1671,6 +1696,8 @@ pub(super) async fn send_message_handler(
 
 pub(super) async fn cancel_handler(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    headers: HeaderMap,
     Path((parent_id, child_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &parent_id).await?;
@@ -1680,11 +1707,19 @@ pub(super) async fn cancel_handler(
         .ok_or_else(|| {
             ServerError::NotFound(format!("subagent '{child_id}' under session '{parent_id}'"))
         })?;
-    Ok(Json(cancel_subagent(&state, &child_id).await?))
+    Ok(Json(
+        cancel_subagent(
+            &state,
+            &child_id,
+            run_control::Caller::new(&principal, "subagent"),
+            request_key(&headers)?,
+        )
+        .await?,
+    ))
 }
 
 pub(super) async fn fork_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<ForkSessionInput>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {

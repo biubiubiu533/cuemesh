@@ -53,6 +53,35 @@ ID returns the original `runId` without dispatching another turn. The server's
 Codex transcript pump uses the same path and applies a short text deduplication
 window to avoid duplicate speech dispatch.
 
+An actionable turn also returns a stable `userTaskId`. See
+[User tasks](user-tasks.md) for corrections, aliases, task notes and recovery.
+Reuse the original ID and payload across a reconnect to read the original
+model, revision, user task and execution receipt. A replay from a previous
+call cannot establish a new collaboration grant or change the new model picker.
+
+## Control feedback and quiet runs
+
+Model switches, status queries, stops and explicit approval replies use
+control receipts. An approval reply with no pending decision returns
+`ignored: true` and `reason: "no_pending_approval"`. A status query leaves a
+pending approval alone. A control creates neither a user task nor an execution
+prompt. Reusing a control ID with a different input conflicts. A control
+whose outcome was lost remains fenced. Inspect the current call before
+sending a fresh command.
+
+Clients can display or read out the literal `text` on `live.control.feedback`
+once, with immediate interruption on speech. The event carries `callId`,
+`control`, `transport: "client_managed"` and `yieldOnSpeech: true`. Do not
+feed it back to the realtime provider or submit it as a transcript.
+The server keeps acknowledgements out of the provider's speech and text
+prompt channels. Runtime requests for approval still receive attention.
+
+An actionable utterance can set
+[`notification`](notification-policy.md) to `"silent"` or a conditional policy.
+Read the normal history and events for the result. For a filtered completion,
+`live.reply.done` includes `notificationSuppressed: true`. Do not play that
+result. Selection controls do not change the notification policy of a run.
+
 ## Change the execution model during a call
 
 The owner can change the model that handles delegated tasks without a new

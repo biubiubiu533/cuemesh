@@ -23,10 +23,19 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             ));
         }
     }
+    insert_task_row(connection, task)
+}
+
+/// A held replacement can be recorded behind a session fence. It is never
+/// claimable until an explicit decision and the normal session checks.
+pub(super) fn insert_task_row(
+    connection: &Connection,
+    task: &TaskRecord,
+) -> Result<(), PersistError> {
     connection.execute(
         &format!(
-            "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23)"
+            "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome, quota_subject) VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23, ?24)"
         ),
         params![
             task.id,
@@ -51,9 +60,11 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             task.options_json,
             task.context,
             task.waiting_reason,
-            notification::outcome(connection, task, None)?
+            notification::outcome(connection, task, None)?,
+            quota::Subject::current().as_str()
         ],
     )?;
+    deployment::admit(connection, task)?;
     Ok(())
 }
 
@@ -98,6 +109,7 @@ pub(super) fn task_event(
     at: &str,
 ) -> Result<(), PersistError> {
     if let Some(session_id) = &task.session_id {
+        user_tasks::on_run_event(connection, task, kind, at)?;
         let mut data = serde_json::json!({
             "run_id": task.id, "attempt": task.attempts,
             "agent_id": task.agent_id, "status": task.status, "error": task.last_error
@@ -216,7 +228,15 @@ pub(super) fn enqueue(
     handoff: Option<&NewHandoff>,
 ) -> Result<(TaskRecord, bool), PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    enqueue_in(transaction, task, idempotency, admission, handoff, None)
+    enqueue_in(
+        transaction,
+        task,
+        idempotency,
+        admission,
+        handoff,
+        None,
+        None,
+    )
 }
 
 fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
@@ -229,7 +249,7 @@ fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
     }
 }
 
-fn has_fresh_start_after(
+pub(super) fn has_fresh_start_after(
     connection: &Connection,
     session_id: &str,
     created_at: &str,
@@ -360,17 +380,19 @@ pub(super) fn enqueue_channel(
         None,
         None,
         Some(binding),
+        None,
     )?;
     Ok(fresh.then_some(stored))
 }
 
-fn enqueue_in(
+pub(super) fn enqueue_in(
     transaction: db::Transaction<'_>,
     task: &TaskRecord,
     idempotency: Option<(&str, &str)>,
     admission: Option<&crate::goals::Admission>,
     handoff: Option<&NewHandoff>,
     binding: Option<&provenance::SessionProvenance>,
+    registration: Option<&user_tasks::Registration>,
 ) -> Result<(TaskRecord, bool), PersistError> {
     let parent = admission.and_then(|a| a.parent.as_ref());
     if let Some((key, fingerprint)) = idempotency {
@@ -424,6 +446,15 @@ fn enqueue_in(
         )
     } else if task.source == "team-workflow" && task.kind == "prompt" {
         if let (Some((run, _)), Some((key, _))) = (parent, idempotency) {
+            // A rewind may win the race between reserving a team step and
+            // admitting its child. Never enqueue under a superseded parent.
+            if transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_rewinds WHERE previous_run_id=?1)",
+                [run],
+                |r| r.get::<bool>(0),
+            )? {
+                return Err(PersistError::Conflict("team attempt was superseded"));
+            }
             handoff::insert(&transaction, task, None, Some(run), key, None)
         } else {
             Ok(())
@@ -438,6 +469,9 @@ fn enqueue_in(
         return Err(error);
     }
     admit_new(&transaction, task, admission)?;
+    if let Some(registration) = registration {
+        user_tasks::register(&transaction, task, registration)?;
+    }
     if let Some(new) = handoff {
         write_checkpoint(&transaction, &new.checkpoint)?;
     } else if let Some((key, fingerprint)) = idempotency {
@@ -480,14 +514,65 @@ pub(super) fn session_fenced(connection: &Connection, session: &str) -> Result<b
     )?)
 }
 
+/// All prompt deltas and approval decisions share the same lease and handoff fence.
+/// Record a runtime event and update projections in the same write transaction.
+/// Structured questions are created under their own lease check.
+pub(super) fn write_runtime_event(
+    transaction: &Connection,
+    task: &TaskRecord,
+    event: &EventRecord,
+) -> Result<(), PersistError> {
+    write_event(transaction, event)?;
+    notification::runtime_request(transaction, task, event)?;
+    task_checkpoints::record_progress(transaction, task, event)?;
+    user_tasks::on_activity(transaction, task, event)?;
+    Ok(())
+}
+
+pub(super) fn append_delta(
+    transaction: &Connection,
+    task: &TaskRecord,
+    event: &EventRecord,
+    at: &str,
+) -> Result<bool, PersistError> {
+    if active_task(transaction, task, at)?.as_deref() != Some("running") {
+        return Ok(false);
+    }
+    write_runtime_event(transaction, task, event)?;
+    match event.event_type.as_str() {
+        "prompt.approval.requested" => crate::handoff::transition(
+            transaction,
+            task,
+            "needs_input",
+            Some(&event.id),
+            &event.created_at,
+        )?,
+        "prompt.approval.resolved" => {
+            crate::handoff::transition(transaction, task, "running", None, &event.created_at)?
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum PromptStage {
+    Prepare,
+    BeforeSend,
+    AlreadySent,
+}
+
 pub(super) fn stage_attempt(
     connection: &mut Connection,
     task: &TaskRecord,
     message: &MessageRecord,
-    dispatch: bool,
+    stage: PromptStage,
 ) -> Result<bool, PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if active_task(&transaction, task, &message.created_at)?.as_deref() != Some("running") {
+    let status = active_task(&transaction, task, &message.created_at)?;
+    if status.as_deref() != Some("running")
+        && !(stage == PromptStage::AlreadySent && status.as_deref() == Some("cancel_requested"))
+    {
         return Ok(false);
     }
     if task.session_id.as_deref() != Some(message.session_id.as_str()) {
@@ -495,23 +580,31 @@ pub(super) fn stage_attempt(
             "prompt message belongs to another session",
         ));
     }
+    if stage == PromptStage::BeforeSend && crate::run_control::held(&transaction, &task.id)? {
+        return Err(PersistError::Conflict(crate::run_control::TAKEN_OVER));
+    }
     if started(&transaction, task)? {
         return Ok(false); // A repeated start is not permission to invoke the runtime again.
     }
-    if handoff::defer_busy_wake(&transaction, task, &message.created_at)? {
+    if stage != PromptStage::AlreadySent
+        && handoff::defer_busy_wake(&transaction, task, &message.created_at)?
+    {
         transaction.commit()?;
         return Ok(false);
     }
     // A claim can outlive another run in the same session becoming uncertain, so
     // recheck here: a fenced session must not stage or dispatch a new prompt even
     // though this run still holds a valid lease.
-    if let Some(session) = task.session_id.as_deref() {
-        if session_fenced(&transaction, session)? {
-            return Ok(false);
-        }
+    // A hold can start during an HTTP request. It must never suppress a
+    // receipt for a send that has already crossed the provider boundary.
+    if stage != PromptStage::AlreadySent && session_fenced(&transaction, &message.session_id)? {
+        return Ok(false);
     }
-    write_message(&transaction, message, Some(task))?;
-    if dispatch {
+    let user = write_message(&transaction, message, Some(task))?;
+    // Some transports confirm prompt.started only after the provider accepts.
+    // The scheduler's rewind boundary must precede even that first request.
+    task_checkpoints::record_dispatch(&transaction, task, &user)?;
+    if stage != PromptStage::Prepare {
         task_event(&transaction, task, "prompt.started", &message.created_at)?;
     }
     transaction.commit()?;
@@ -559,6 +652,9 @@ pub(super) fn finish(
         }
     }
     settle(&transaction, &task, output)?;
+    if task.kind == "prompt" && task.status == "completed" {
+        task_checkpoints::record_completion(&transaction, &task, output)?;
+    }
     transaction.commit()?;
     Ok(true)
 }
@@ -569,16 +665,25 @@ pub(super) fn cancel(
     at: &str,
 ) -> Result<Option<TaskRecord>, PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(task) = cancel_one(&transaction, id, at)? else {
+    let result = cancel_in(&transaction, id, at)?;
+    transaction.commit()?;
+    Ok(result)
+}
+
+pub(super) fn cancel_in(
+    transaction: &Connection,
+    id: &str,
+    at: &str,
+) -> Result<Option<TaskRecord>, PersistError> {
+    let Some(task) = cancel_one(transaction, id, at)? else {
         return Ok(None);
     };
     // ADR 0006: an explicit cancel reaches every descendant whose policy is
     // request_cancel, in the same transaction. Walking even when the parent is
     // already terminal lets a repeated cancel repair an interrupted one.
-    for child in crate::lineage::cancellable_descendants(&transaction, id)? {
-        cancel_one(&transaction, &child, at)?;
+    for child in crate::lineage::cancellable_descendants(transaction, id)? {
+        cancel_one(transaction, &child, at)?;
     }
-    transaction.commit()?;
     Ok(Some(task))
 }
 
@@ -621,7 +726,9 @@ pub(super) fn cancel_one(
     let Some(mut task) = task_by_id(transaction, id)? else {
         return Ok(None);
     };
+    crate::run_control::end_attempt(transaction, &task, at, "cancelled")?;
     // A stop can arrive after completion but before promotion of the next input.
+    external_wakes::stop_pending(transaction, id, at)?;
     transaction.execute(
         "UPDATE steer_inputs SET state='stopped' WHERE run_id=?1 AND state IN ('queued','next_turn')",
         [id],
@@ -636,7 +743,7 @@ pub(super) fn cancel_one(
             )?;
             task_event(transaction, &task, "prompt.cancel_requested", at)?;
         }
-        "queued" | "retry_wait" => {
+        "queued" | "retry_wait" | task_checkpoints::HELD => {
             task.status = "cancelled".into();
             task.last_error = None;
             task.waiting_reason = None;
@@ -725,7 +832,7 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
     Ok(count)
 }
 
-fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+pub(super) fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
     if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
         return Ok(false);
     }
@@ -791,7 +898,9 @@ pub(super) fn can_fallback_attempt(connection: &Connection, task: &TaskRecord) -
                    'prompt.delta',
                    'openmausbot.needs_approval',
                    'prompt.approval.requested',
-                   'prompt.approval.resolved'
+                   'prompt.approval.resolved',
+                   'prompt.input.requested',
+                   'prompt.input.resolved'
                )
          )",
         params![task.session_id, task.id],
@@ -842,17 +951,18 @@ fn mark_uncertain(task: &mut TaskRecord) {
     task.completed_at = Some(task.updated_at.clone());
 }
 
-fn settle(
+pub(super) fn settle_one(
     connection: &Connection,
     task: &TaskRecord,
     output: Option<&MessageRecord>,
 ) -> Result<(), PersistError> {
+    crate::run_control::end_attempt(connection, task, &task.updated_at, "interrupted")?;
     update_finished(connection, task, output)?;
     if task.completed_at.is_some() {
         // An in-flight provider write may have landed. Never replay it, but
         // allow later untouched inputs to resume after reconciliation.
         connection.execute(
-            "UPDATE steer_inputs SET state='unconfirmed' WHERE run_id=?1 AND state='sending'",
+            "UPDATE steer_inputs SET state='unconfirmed' WHERE run_id=?1 AND state IN ('sending','starting')",
             params![task.id],
         )?;
     }
@@ -861,16 +971,39 @@ fn settle(
         task,
         terminal_event(&task.status),
         &task.updated_at,
-    )?;
+    )
+}
+
+fn settle(
+    connection: &Connection,
+    task: &TaskRecord,
+    output: Option<&MessageRecord>,
+) -> Result<(), PersistError> {
+    settle_one(connection, task, output)?;
     if task.needs_reconciliation() {
         // Nothing already queued in the same transcript may act on a missing outcome.
+        // Personal lanes are independent transcripts. Leave other lanes parked
+        // behind the session-wide claim and dispatch fence until reconciliation.
+        // Explicit request_cancel descendants have already been stopped by cancel().
+        let lane_prefix = task
+            .session_id
+            .as_deref()
+            .filter(|id| id.starts_with("personal_"))
+            .map(|id| format!("{id}:lane:"))
+            .filter(|prefix| {
+                task.thread_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(prefix))
+            });
         // Legacy retry_wait attempts WITH a dispatch marker must receive their own
         // uncertain receipt, not a misleading claim that they were never sent.
         loop {
             let pending = connection.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE session_id=?1
+                AND (CAST(?2 AS TEXT) IS NULL OR thread_id IS NULL OR thread_id=?3
+                    OR substr(thread_id,1,length(?2))<>?2)
                 AND status IN ('queued','retry_wait') AND NOT EXISTS(SELECT 1 FROM events WHERE
                 event_type='prompt.started' AND session_id=tasks.session_id AND json_extract(data_json,'$.run_id')=tasks.id) LIMIT 16"))?
-                .query_map(params![task.session_id],task_from_row)?.collect::<Result<Vec<_>,_>>()?;
+                .query_map(params![task.session_id, lane_prefix, task.thread_id],task_from_row)?.collect::<Result<Vec<_>,_>>()?;
             if pending.is_empty() {
                 break;
             }
@@ -880,6 +1013,12 @@ fn settle(
                 dependent.waiting_reason = None;
                 dependent.updated_at = task.updated_at.clone();
                 dependent.completed_at = Some(task.updated_at.clone());
+                crate::run_control::end_attempt(
+                    connection,
+                    &dependent,
+                    &task.updated_at,
+                    "cancelled",
+                )?;
                 update_finished(connection, &dependent, None)?;
                 task_event(connection, &dependent, "prompt.cancelled", &task.updated_at)?;
             }

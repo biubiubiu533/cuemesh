@@ -18,10 +18,12 @@ mod context_recall;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod deployment;
 mod evolution_engine;
 pub mod execution_nodes;
 mod external_import;
 mod external_sessions;
+mod external_wakes;
 mod federation;
 mod feishu;
 mod gateway;
@@ -33,6 +35,7 @@ mod identity;
 mod images;
 mod inbox;
 mod integrations;
+mod isolation;
 mod issues;
 mod leader_recall;
 mod library;
@@ -51,14 +54,18 @@ mod personal;
 mod pi_rpc;
 mod plugin_capability;
 mod plugins;
+mod quotas;
 mod rate_limit_hold;
 pub mod relay;
+mod resource_access;
 mod run_approvals;
+mod run_control;
 mod run_options;
 mod runtime_discovery;
 mod runtime_fallback;
 #[cfg(test)]
 mod runtime_fallback_tests;
+mod runtime_mcp;
 mod runtime_options;
 mod runtime_policy;
 mod runtime_registry;
@@ -79,6 +86,7 @@ mod super_agent_mcp;
 mod superagent;
 mod surface_bridge;
 mod sync;
+mod task_checkpoints;
 mod task_workspace;
 mod thread_recall;
 mod tool_activity;
@@ -86,6 +94,7 @@ mod tool_output_preview;
 mod turn_admission;
 mod turn_timeouts;
 mod user_schedules;
+mod user_tasks;
 mod web_chat;
 mod work;
 mod work_trackers;
@@ -113,6 +122,7 @@ use cuemesh_manifest::{AgentManifest, AgentType, Capability, ManifestRecord};
 use cuemesh_persist::{now, PersistError, Store};
 use futures_util::{Sink, SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
+use resource_access::Operation;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -141,6 +151,10 @@ pub struct AppState {
     pub token: Option<String>,
     started_at: String,
     owner_pid: Option<u32>,
+    isolation: Option<isolation::Isolation>,
+    resource_policy: resource_access::Source,
+    device: Option<String>,
+    deployment: Option<Arc<deployment::Contract>>,
     /// Where requests served with this state entered the service.
     ingress: Ingress,
     /// Process master key. Per-account artifact capability keys are derived
@@ -150,6 +164,7 @@ pub struct AppState {
     subscription_stream_slots: Arc<tokio::sync::Semaphore>,
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
+    dcc_buddy: Option<user_tasks::BuddyHost>,
     pub monica_adapter: Arc<dyn Adapter>,
     audio: Arc<audio::Registry>,
     backup_dir: Option<std::path::PathBuf>,
@@ -159,7 +174,7 @@ pub struct AppState {
     pub(crate) web_enabled_override: Option<bool>,
     registry_client: reqwest::Client,
     gateway: gateway::Gateway,
-    local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
+    local_discovery: Option<runtime_discovery::Discovery>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
@@ -185,6 +200,7 @@ pub struct AppState {
     pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
     pub(crate) accounts: Arc<accounts::AccountRegistry>,
     identity: Option<Arc<identity::ExternalIdentity>>,
+    pub(crate) quotas: Option<quotas::Policy>,
     // ---- Account-private resources (resolved through `Deref` to `AccountScope`) ----
     /// The active account's isolated resources. Swapping this single `Arc` is
     /// the only thing `for_account_id` does, so a newly scoped resource cannot
@@ -227,6 +243,7 @@ fn wecom_connection_key(account_id: &str, channel_id: &str) -> String {
 }
 
 struct AcpProcess {
+    mcp_lease: Option<runtime_mcp::Lease>,
     child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
@@ -365,28 +382,49 @@ impl AppState {
             .agents
             .extend(runtime_discovery::LocalDiscovery::agents(&workspace));
         self.directory = Arc::new(Directory::new(set));
-        self.local_discovery = Some(runtime_discovery::LocalDiscovery::new(workspace));
+        self.local_discovery = Some(runtime_discovery::Discovery::new(workspace, &self));
         self
     }
 
-    /// Resolve the effective working directory for an ACP runtime launch:
-    /// prefer the in-memory bound worktree cwd or persisted task worktree when
-    /// present, otherwise fall back to the entrypoint's configured cwd.
+    /// Prefer bound and persisted worktrees, then the admitted execution
+    /// directory. Only unbound tasks may use the entrypoint default.
     async fn task_cwd(
         &self,
         task: Option<&TaskRecord>,
         bound_worktree_cwd: Option<&str>,
         entrypoint: &cuemesh_manifest::Entrypoint,
-    ) -> Option<String> {
-        if let Some(cwd) = bound_worktree_cwd.filter(|cwd| !cwd.is_empty()) {
-            return Some(cwd.to_owned());
-        }
-        if let Some(task) = task {
-            if let Some(cwd) = task_workspace::load_cwd(self, task).await {
-                return Some(cwd);
+    ) -> Result<Option<String>, ServerError> {
+        if let Some(bound) = bound_worktree_cwd {
+            let path = std::path::Path::new(bound);
+            if !path.is_dir()
+                || !path
+                    .canonicalize()
+                    .is_ok_and(|real| worktree_reclaim::same_path(path, &real))
+            {
+                return Err(ServerError::Conflict(
+                    "Bound worktree is missing or redirected".into(),
+                ));
             }
         }
-        entrypoint_cwd(entrypoint)
+        let mut cwd = bound_worktree_cwd.map(str::to_owned);
+        if let Some(task) = task.filter(|_| cwd.is_none()) {
+            cwd = task_workspace::load_cwd(self, task)
+                .await?
+                .or_else(|| task.execution_dir.clone());
+        }
+        if let Some(home) = self.runtime_home()? {
+            return Ok(Some(
+                home.resolve("execution_dir", cwd.as_deref().unwrap_or("."))?,
+            ));
+        }
+        if let Some(dir) = &cwd {
+            if dir.trim().is_empty() || !std::path::Path::new(dir).is_dir() {
+                return Err(ServerError::Conflict(
+                    "Bound execution directory is unavailable".into(),
+                ));
+            }
+        }
+        Ok(cwd.or_else(|| entrypoint_cwd(entrypoint)))
     }
 
     pub fn with_backup_directory(mut self, directory: std::path::PathBuf) -> Self {
@@ -403,10 +441,7 @@ impl AppState {
     /// Configure the directory used to store isolated local accounts.
     pub fn with_accounts_directory(mut self, directory: std::path::PathBuf) -> Self {
         // Never import credentials or cached account scopes from another home.
-        self.accounts = Arc::new(accounts::AccountRegistry::new(
-            Some(directory),
-            self.web_session_key,
-        ));
+        self.accounts = Arc::new(self.accounts.in_directory(directory));
         self
     }
 
@@ -438,7 +473,12 @@ impl AppState {
     /// `"default"` returns the root view unchanged (zero-migration single-user
     /// mode). Any other id must name an existing, non-revoked account.
     pub(crate) async fn for_account_id(&self, account_id: &str) -> Result<Self, ServerError> {
-        if account_id.is_empty() || account_id == accounts::DEFAULT_ACCOUNT_ID {
+        if account_id.is_empty()
+            || (self.account_id != accounts::DEFAULT_ACCOUNT_ID && self.account_id != account_id)
+        {
+            return Err(ServerError::Forbidden);
+        }
+        if account_id == accounts::DEFAULT_ACCOUNT_ID {
             return Ok(self.clone());
         }
         let env = self.accounts.get_or_open_env(account_id).await?;
@@ -451,7 +491,7 @@ impl AppState {
         &self,
         principal: &cuemesh_core::platform::Principal,
     ) -> Result<Self, ServerError> {
-        let id = identity::account_id(principal).ok_or(ServerError::Unauthorized)?;
+        let id = identity::storage_account(principal).ok_or(ServerError::Unauthorized)?;
         self.for_account_id(id).await
     }
 
@@ -530,6 +570,14 @@ impl AppState {
         ));
         let audit: Arc<dyn cuemesh_core::platform::AuditSink> =
             Arc::new(harness.audit_sink.clone());
+        let members = quotas::Members::load().map_err(AdapterError::Failed)?;
+        let identity = identity::ExternalIdentity::from_env()?;
+        let quotas = quotas::Policy::load(
+            store.tenants().is_some() || members.configured() || identity.is_some(),
+        )
+        .map_err(AdapterError::Failed)?;
+        let accounts = accounts::AccountRegistry::new(None, web_session_key)
+            .with_backend(store.clone(), members);
         let scope =
             accounts::AccountScope::new_root(store, web_session_key, accounts::DEFAULT_ACCOUNT_ID);
         Ok(Self {
@@ -540,6 +588,16 @@ impl AppState {
             token,
             started_at: now(),
             owner_pid: None,
+            device: None,
+            deployment: None,
+            resource_policy: resource_access::Source::new(
+                std::env::var_os("CUEMESH_RESOURCE_POLICY").map(Into::into),
+            )
+            .map_err(|e| AdapterError::Failed(e.to_string()))?,
+            isolation: std::env::var_os("CUEMESH_ISOLATION_ROOT")
+                .map(|base| isolation::Isolation::new(base.into()))
+                .transpose()
+                .map_err(|e| AdapterError::Failed(e.to_string()))?,
             ingress: Ingress::Listener,
             web_session_key,
             subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
@@ -549,6 +607,7 @@ impl AppState {
             )),
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
+            dcc_buddy: user_tasks::BuddyHost::configured()?,
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
             audio: Arc::default(),
             backup_dir: None,
@@ -582,8 +641,9 @@ impl AppState {
             companion: None,
             harness,
             audit,
-            accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
-            identity: identity::ExternalIdentity::from_env()?,
+            accounts: Arc::new(accounts),
+            quotas,
+            identity,
             scope,
         })
     }
@@ -620,11 +680,14 @@ impl AppState {
         if let Some(existing) = self.artifact_store_cache.get() {
             return Ok(existing.clone());
         }
-        let store = if let Some(dir) = &self.artifact_dir_override {
-            artifacts::store::ArtifactStore::open(dir.clone())?
-        } else {
-            artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?
-        };
+        let root = self.configured_artifact_root().unwrap_or_else(|| {
+            artifacts::store::ArtifactStore::fallback_dir(self.manifest_dir.as_deref())
+        });
+        let store = artifacts::store::ArtifactStore::open_scoped(
+            root,
+            self.store
+                .artifact_catalog(cuemesh_persist::artifact_catalog::Space::Workspace),
+        )?;
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
     }
@@ -638,7 +701,11 @@ impl AppState {
         &self,
     ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
         let base = self.artifact_store()?;
-        artifacts::store::ArtifactStore::open(base.root().join("tool-outputs"))
+        artifacts::store::ArtifactStore::open_scoped(
+            base.root().join("tool-outputs"),
+            self.store
+                .artifact_catalog(cuemesh_persist::artifact_catalog::Space::ToolOutputs),
+        )
     }
 
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
@@ -687,12 +754,16 @@ pub fn router(state: AppState) -> Router {
         admission::Admission::from_env(&state.bind, state.token.is_some(), origins.clone());
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
+        .merge(user_tasks::routes())
+        .merge(sync::account_routes(&state))
+        .merge(collaboration::memory_routes(&state))
         .merge(
             collaboration::routes()
                 .merge(integrations::routes())
                 .merge(multica_feed::routes())
                 .merge(sync::owner_routes())
                 .merge(relay::owner_routes())
+                .route("/api/v1/resource-access", get(resource_access::get))
                 .merge(external_sessions::routes())
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
@@ -962,6 +1033,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
+        .merge(task_checkpoints::routes())
         .route("/api/v1/scheduler", get(scheduler::get))
         .route(
             "/api/v1/schedules",
@@ -987,12 +1059,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/inputs", post(steer::post_input))
+        .route(
+            "/api/v1/runs/{id}/control",
+            get(run_control::list).post(run_control::post),
+        )
+        .route(
+            "/api/v1/channels/{channel}/runs/{run}/control",
+            post(run_control::channel),
+        )
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route(
             "/api/v1/runs/{id}/commands",
             get(command_receipts::run_commands),
         )
         .route("/api/v1/runs/{id}/children", get(run_children))
+        .merge(external_wakes::router())
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route(
@@ -1055,6 +1136,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/live/sessions/{call_id}/interrupt",
             post(live_call::interrupt),
+        )
+        .route(
+            "/api/v1/live/sessions/{call_id}/runs/{run_id}/control",
+            post(live_call::post_control),
         )
         .route(
             "/api/v1/live/sessions/{call_id}/events",
@@ -1207,6 +1292,10 @@ where
     // Dispatched database work may outlive its future. Finish the transaction
     // before honoring shutdown, without advertising a service or starting jobs.
     state
+        .accounts
+        .prepare_tenants()
+        .map_err(std::io::Error::other)?;
+    state
         .store
         .migrate()
         .await
@@ -1284,11 +1373,30 @@ where
 }
 
 async fn authenticate(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     headers: HeaderMap,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    // Device credentials are only valid on the separate work router.
+    // Never promote one (including a revoked one) to a loopback owner.
+    if [
+        header::AUTHORIZATION.as_str(),
+        "x-cuemesh-token",
+        "x-api-key",
+    ]
+    .into_iter()
+    .any(|key| {
+        headers.get_all(key).iter().any(|h| {
+            h.to_str().is_ok_and(|v| {
+                v.strip_prefix("Bearer ")
+                    .unwrap_or(v)
+                    .starts_with("cm_device_")
+            })
+        })
+    }) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     // Never promote an app key to the implicit loopback owner.
     if headers
         .get("authorization")
@@ -1314,10 +1422,16 @@ async fn authenticate(
         return next.run(request).await;
     }
 
-    match identity::scope_request(&state, &mut request).await {
-        Ok(true) => return next.run(request).await,
+    match web_chat::mobile_device(&state, &headers) {
+        Ok(device) => state.device = device,
         Err(error) => return error.into_response(),
-        Ok(false) => {}
+    }
+    match identity::scope_request(&state, &mut request).await {
+        Ok(Some((scoped, principal))) => {
+            return quotas::authenticated(scoped, principal, request, next).await
+        }
+        Err(error) => return error.into_response(),
+        Ok(None) => {}
     }
     if let Some(presented) = extract_presented_account_token(&headers, &request) {
         let Some(principal) = state.accounts.authenticate_token(&presented) else {
@@ -1331,11 +1445,7 @@ async fn authenticate(
             Ok(scoped) => scoped,
             Err(err) => return err.into_response(),
         };
-        request.extensions_mut().insert(principal);
-        request
-            .extensions_mut()
-            .insert(accounts::ScopedAppState(scoped));
-        return next.run(request).await;
+        return quotas::authenticated(scoped, principal, request, next).await;
     }
 
     let owner_auth_method = if has_api_token(&state, &headers)
@@ -1361,11 +1471,7 @@ async fn authenticate(
     if let Some(method) = owner_auth_method {
         let mut principal = cuemesh_core::platform::Principal::local_owner();
         principal.auth_method = method;
-        request.extensions_mut().insert(principal);
-        request
-            .extensions_mut()
-            .insert(accounts::ScopedAppState(state.clone()));
-        next.run(request).await
+        quotas::authenticated(state, principal, request, next).await
     } else {
         (
             StatusCode::UNAUTHORIZED,
@@ -1461,6 +1567,14 @@ pub enum ServerError {
     Unauthorized,
     #[error("forbidden")]
     Forbidden,
+    #[error("resource access denied: {0}")]
+    AccessDenied(String),
+    #[error("429 {scope} {resource} rate limit exceeded, retry in {retry_after}s")]
+    Quota {
+        scope: &'static str,
+        resource: &'static str,
+        retry_after: u32,
+    },
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("The selected DCC process changed. Please choose it again.")]
@@ -1501,7 +1615,24 @@ impl IntoResponse for ServerError {
             }
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::AccessDenied(_) => StatusCode::FORBIDDEN,
+            Self::Quota {
+                scope,
+                resource,
+                retry_after,
+            } => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, retry_after.to_string())],
+                    Json(json!({
+                        "error": self.to_string(),
+                        "code": format!("{scope}_rate_limited"),
+                        "scope": scope, "resource": resource,
+                        "retry_after_seconds": retry_after,
+                    })),
+                )
+                    .into_response();
+            }
             Self::Persist(PersistError::StaleRevision) => StatusCode::PRECONDITION_FAILED,
             Self::Adapter(AdapterError::NotImplemented(_))
             | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
@@ -1694,10 +1825,20 @@ async fn local_runtime_discovery(
     state: &AppState,
     force_refresh: bool,
 ) -> Option<runtime_discovery::LocalDiscovery> {
-    let mut discovery =
-        runtime_discovery::LocalDiscovery::snapshot(state.local_discovery.as_ref()?, force_refresh)
-            .await;
-    discovery.apply_account(&state.scope).await;
+    let mut discovery = state
+        .local_discovery
+        .as_ref()?
+        .snapshot(state, force_refresh)
+        .await?;
+    if state
+        .policy()
+        .ok()?
+        .runtime("openmausbot")
+        .require(Operation::Read)
+        .is_ok()
+    {
+        discovery.apply_account(&state.scope).await;
+    }
     Some(discovery)
 }
 
@@ -1801,11 +1942,13 @@ async fn list_runtimes(
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
     let effective_limits = scheduler::effective_limits(&state).await;
+    let policy = state.policy()?;
     let runtimes = directory
         .team()
         .agents
         .iter()
         .map(|agent| {
+            let access = policy.agent(agent).restrict(policy.node("local"));
             let entrypoints = agent
                 .entrypoints
                 .iter()
@@ -1880,7 +2023,7 @@ async fn list_runtimes(
                             "transport": transport,
                             "protocol": runtime_protocol,
                             "configured": configured,
-                            "available": availability.available,
+                            "available": availability.available && access.access_mode != resource_access::Mode::Disabled,
                             "controls": controls,
                             "max_concurrent_runs": max_concurrent_runs,
                         }),
@@ -1889,6 +2032,8 @@ async fn list_runtimes(
                 .collect::<serde_json::Map<_, _>>();
             json!({
                 "agent_id": agent.id,
+                "access_mode": access.access_mode,
+                "access_source": access.access_source,
                 "type": agent.agent_type,
                 "name": agent.name,
                 "provider": agent.provider,
@@ -1967,6 +2112,18 @@ async fn list_agents(
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let mut result =
         json!({ "agents": agents, "templates": custom_agents::templates(&state.directory) });
+    let policy = state.policy()?;
+    if let Some(items) = result["agents"].as_array_mut() {
+        for item in items {
+            if let Ok(agent) = directory.agent(item["id"].as_str().unwrap_or("")) {
+                let decision = policy.agent(agent).restrict(policy.node("local"));
+                if decision.access_mode == resource_access::Mode::Disabled {
+                    item["available"] = json!(false);
+                }
+                decision.annotate(item);
+            }
+        }
+    }
     if default.is_some() || discovery.is_some() {
         result["default_agent_id"] = json!(default);
         result["recommendation_pending"] = json!(recommendation_pending);
@@ -1980,19 +2137,26 @@ async fn runtime_default(
     state: &AppState,
     discovery: Option<&runtime_discovery::LocalDiscovery>,
 ) -> Result<(Option<String>, bool), ServerError> {
+    let policy = state.policy()?;
+    let local = policy.node("local");
+    if local.access_mode == resource_access::Mode::Disabled {
+        return Ok((None, false));
+    }
     if let Some(id) = settings::preferred_agent_id(state).await? {
-        if custom_agents::for_agent(state, &id)
-            .await?
-            .agent(&id)
-            .is_ok()
-        {
-            return Ok((Some(id), false));
+        if let Ok(agent) = custom_agents::for_agent(state, &id).await?.agent(&id) {
+            if policy.agent(agent).access_mode != resource_access::Mode::Disabled {
+                return Ok((Some(id), false));
+            }
         }
     }
     use runtime_discovery::Recommendation;
     Ok(
         match discovery.map(runtime_discovery::LocalDiscovery::recommendation) {
-            Some(Recommendation::Ready(id)) => (Some(id.to_owned()), false),
+            Some(Recommendation::Ready(id))
+                if policy.runtime(id).access_mode != resource_access::Mode::Disabled =>
+            {
+                (Some(id.to_owned()), false)
+            }
             Some(Recommendation::Pending) => (None, true),
             _ => (None, false),
         },
@@ -2000,7 +2164,7 @@ async fn runtime_default(
 }
 
 async fn list_agent_manifests(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2010,11 +2174,12 @@ async fn list_agent_manifests(
 }
 
 async fn list_skills(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let prompt_guidance = subagents::prompt_guidance_ids(&directory, &id)?;
     let declared = directory.skills(&id)?;
     let skills = state
@@ -2029,11 +2194,12 @@ async fn list_skills(
 }
 
 async fn get_skill(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, skill_id)): Path<(String, String)>,
 ) -> Result<Json<cuemesh_core::SkillView>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     if agent.agent_type == AgentType::Monica {
         let skills = state
             .adapter_for(agent.agent_type)
@@ -2060,12 +2226,13 @@ struct InvokeSkillRequest {
 }
 
 async fn invoke_skill(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, skill_id)): Path<(String, String)>,
     Json(request): Json<InvokeSkillRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Change)?;
     if agent.agent_type == AgentType::Monica {
         let skills = state
             .adapter_for(agent.agent_type)
@@ -2100,6 +2267,7 @@ async fn list_mcp_servers(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let mut declared = directory.mcp_servers(&id)?;
     if let Some(items) = declared.items.as_mut() {
         let overrides = state.store.plugin_overrides(&id).await?;
@@ -2113,7 +2281,22 @@ async fn list_mcp_servers(
         .adapter_for(agent.agent_type)
         .list_mcp_servers(agent, declared)
         .await?;
-    Ok(Json(json!({ "agent_id": id, "servers": servers })))
+    let policy = state.policy()?;
+    let mut response = json!({ "agent_id": id, "servers": servers });
+    if let Some(servers) = response["servers"]["items"].as_array_mut() {
+        for item in servers {
+            let id = item["id"].as_str().unwrap_or("");
+            let decision = policy
+                .mcp(id)
+                .restrict(policy.provider_for(agent))
+                .binding(id, item["enabled"].as_bool().unwrap_or(true));
+            if decision.access_mode == resource_access::Mode::Disabled {
+                item["enabled"] = json!(false);
+            }
+            decision.annotate(item);
+        }
+    }
+    Ok(Json(response))
 }
 
 async fn list_mcp_tools(
@@ -2122,26 +2305,9 @@ async fn list_mcp_tools(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
-    if agent.agent_type == AgentType::Monica {
-        let servers = state
-            .adapter_for(agent.agent_type)
-            .list_mcp_servers(agent, directory.mcp_servers(&id)?)
-            .await?;
-        if !servers
-            .items
-            .unwrap_or_default()
-            .iter()
-            .any(|server| server.id == server_id)
-        {
-            return Err(DirectoryError::McpServerNotFound {
-                agent_id: id,
-                server_id,
-            }
-            .into());
-        }
-    } else {
-        let _ = directory.mcp_server(&id, &server_id)?;
-    }
+    state
+        .require_mcp_binding(&directory, agent, &server_id, None)
+        .await?;
     let tools = state
         .adapter_for(agent.agent_type)
         .list_tools(agent, &server_id)
@@ -2166,26 +2332,9 @@ async fn call_mcp_tool(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
-    if agent.agent_type == AgentType::Monica {
-        let servers = state
-            .adapter_for(agent.agent_type)
-            .list_mcp_servers(agent, directory.mcp_servers(&id)?)
-            .await?;
-        if !servers
-            .items
-            .unwrap_or_default()
-            .iter()
-            .any(|server| server.id == server_id)
-        {
-            return Err(DirectoryError::McpServerNotFound {
-                agent_id: id,
-                server_id,
-            }
-            .into());
-        }
-    } else {
-        let _ = directory.mcp_server(&id, &server_id)?;
-    }
+    state
+        .require_mcp_binding(&directory, agent, &server_id, Some(&tool))
+        .await?;
     if let Some(session_id) = &request.session_id {
         ensure_session(&state, session_id).await?;
     }
@@ -2204,12 +2353,45 @@ async fn call_mcp_tool(
         updated_at: timestamp,
         finished_at: None,
     };
+    let dcc = if agent.agent_type == AgentType::DccMcp {
+        Some(state.dcc_mcp_adapter.tool_target(agent, &tool).await?)
+    } else {
+        None
+    };
+    let contract = deployment::admit_mcp(
+        &state,
+        &run,
+        agent,
+        &server_id,
+        dcc.as_ref().map(|target| target.instance_id.as_str()),
+    )
+    .await?;
     state.store.upsert_run(&run).await?;
-
-    let adapter_result = state
-        .adapter_for(agent.agent_type)
-        .call_tool(agent, &server_id, &tool, request.arguments)
-        .await;
+    let adapter_result: Result<_, ServerError> = async {
+        let operation = state.policy()?.operation(&server_id, &tool);
+        contract.require_mcp(&server_id, operation)?;
+        state.require_provider(agent, operation)?;
+        state.require_mcp(&server_id, Some(&tool))?;
+        let selected = if let Some(target) = &dcc {
+            state.require_dcc(Some(&target.instance_id), operation)?;
+            &target.slug
+        } else {
+            &tool
+        };
+        state
+            .adapter_for(agent.agent_type)
+            .call_admitted_tool(
+                agent,
+                &server_id,
+                selected,
+                request.arguments,
+                &contract,
+                operation,
+            )
+            .await
+            .map_err(ServerError::from)
+    }
+    .await;
     match adapter_result {
         Ok(mut result) => {
             let failed = mcp_result_failed(&result.result);
@@ -2261,11 +2443,12 @@ async fn call_mcp_tool(
 }
 
 async fn list_tools(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let tools = state
         .adapter_for(agent.agent_type)
         .list_tools(agent, "all")
@@ -2281,7 +2464,7 @@ struct ToolSearchQuery {
 /// Targeted tool discovery. Lets a client find a callable tool beyond the
 /// Gateway default result window without knowing its exact name.
 async fn search_tools(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Query(params): Query<ToolSearchQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -2293,6 +2476,7 @@ async fn search_tools(
     }
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
     let tools = state
         .adapter_for(agent.agent_type)
         .search_tools(agent, query)
@@ -2309,7 +2493,7 @@ fn mcp_result_failed(result: &Value) -> bool {
 }
 
 async fn list_computers(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2320,7 +2504,7 @@ async fn list_computers(
 }
 
 async fn list_routines(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2376,6 +2560,7 @@ fn project_session_with_meta(
         .unwrap_or(false));
     for key in [
         "project_dir",
+        "project_id",
         "git_branch",
         "worktree_path",
         "source",
@@ -2455,8 +2640,24 @@ struct CreateSessionRequest {
 
 async fn create_session(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(request): Json<CreateSessionRequest>,
+    Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    let mut selected = None;
+    if request.project_dir.is_none() && request.worktree_path.is_none() {
+        let directory = custom_agents::for_agent(&state, &request.agent_id).await?;
+        state.require_runtime(directory.agent(&request.agent_id)?, Operation::Read)?;
+        if let Some(path) =
+            automation_mcp::active_project_dir_for_agent(&state, &request.agent_id).await?
+        {
+            selected = Some(automation_mcp::local_project_id(&path));
+            request.project_dir = Some(path);
+        }
+    }
+    state.check_conversation_paths(
+        &request.agent_id,
+        request.project_dir.as_deref(),
+        request.worktree_path.as_deref(),
+    )?;
     let session = open_session_for_agent(&state, &request.agent_id).await?;
     let has_meta = request
         .title
@@ -2491,6 +2692,7 @@ async fn create_session(
                 archived: Some(false),
                 is_default_inbox: request.is_default_inbox,
                 project_dir: request.project_dir,
+                selected_project: selected,
                 git_branch: request.git_branch,
                 worktree_path: request.worktree_path,
                 source: None,
@@ -2561,6 +2763,8 @@ pub(crate) struct UpdateSessionRequest {
     pub(crate) has_voice: Option<bool>,
     #[serde(skip_deserializing)]
     pub(crate) forked_from: Option<Value>,
+    #[serde(skip)]
+    pub(crate) selected_project: Option<String>,
 }
 
 pub(crate) async fn apply_session_meta_patch(
@@ -2568,6 +2772,11 @@ pub(crate) async fn apply_session_meta_patch(
     session: &SessionRecord,
     request: UpdateSessionRequest,
 ) -> Result<Value, ServerError> {
+    state.check_conversation_paths(
+        &session.agent_id,
+        request.project_dir.as_deref(),
+        request.worktree_path.as_deref(),
+    )?;
     let (revision, current_map) = load_session_threads_meta(state).await?;
     let mut entry = current_map
         .get(&session.id)
@@ -2603,6 +2812,10 @@ pub(crate) async fn apply_session_meta_patch(
     }
     if let Some(has_voice) = request.has_voice {
         entry.insert("has_voice".into(), json!(has_voice));
+    }
+    if request.project_dir.is_some() {
+        // A path explicitly changed by the client supersedes an automatic pin.
+        entry.insert("project_id".into(), json!(request.selected_project));
     }
     for (key, value) in [
         ("project_dir", request.project_dir),
@@ -2859,9 +3072,19 @@ async fn get_task(
 
 async fn cancel_task(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<TaskRecord>, ServerError> {
-    Ok(Json(request_cancel(&state, &id).await?))
+    Ok(Json(
+        run_control::cancel(
+            &state,
+            &id,
+            run_control::Caller::new(&principal, "http"),
+            request_key(&headers)?,
+        )
+        .await?,
+    ))
 }
 
 fn timestamp_after_seconds(seconds: i64) -> String {
@@ -2918,13 +3141,21 @@ impl DeltaSink<'_> {
     /// Freshly fence the claim after potentially slow preflight, immediately before a prompt send.
     async fn mark_dispatch(self, user: &MessageRecord) -> Result<(), ServerError> {
         let mut marker = user.clone();
-        marker.created_at = now();
-        if !self.store.start_prompt_attempt(self.task, &marker).await? {
-            return Err(ServerError::InvalidRequest(
-                "run stopped before dispatch".into(),
-            ));
+        loop {
+            marker.created_at = now();
+            match self.store.start_prompt_attempt(self.task, &marker).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(ServerError::InvalidRequest(
+                        "run stopped before dispatch".into(),
+                    ))
+                }
+                Err(PersistError::Conflict(cuemesh_persist::run_control::TAKEN_OVER)) => {
+                    run_control::wait_for_runtime(self.store, self.task).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok(())
     }
 }
 
@@ -2947,6 +3178,7 @@ async fn prompt_acp_session(
                 .as_str()
                 .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
             let pid = dcc_context::requested_pid(context.pointer("/attrs/pid"))?;
+            state.require_dcc(Some(id), Operation::Read)?;
             let receipt = state
                 .dcc_mcp_adapter
                 .inspect_instance_for_pid(app, id, pid)
@@ -2971,6 +3203,17 @@ async fn prompt_acp_session(
     let agent_id = &task.agent_id;
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
+    if let Some(contract) = &state.deployment {
+        contract.require_runtime(agent_id)?;
+        state.require_runtime(
+            agent,
+            if contract.read_only() {
+                Operation::Read
+            } else {
+                Operation::Change
+            },
+        )?;
+    }
     let agent_backend =
         external_sessions::detect_agent_backend(agent).unwrap_or_else(|| "acp".to_string());
     let (resolved_external_resume, resolved_binding_gen) =
@@ -2985,6 +3228,11 @@ async fn prompt_acp_session(
     if task.source == cuemesh_persist::coding_thread::SOURCE && resolved_external_resume.is_some() {
         return Err(ServerError::Conflict(
             "A coding thread cannot resume an external transcript".into(),
+        ));
+    }
+    if task_checkpoints::is_rewind(task) && resolved_external_resume.is_some() {
+        return Err(ServerError::Conflict(
+            "a rewind cannot reopen a later external thread".into(),
         ));
     }
     if model_api::is_model_api_agent(agent) {
@@ -3023,14 +3271,15 @@ async fn prompt_acp_session(
         // In particular, do not load agent memory or a compaction checkpoint.
         json!([{ "type": "text", "text": task.prompt }])
     } else if include_history {
-        let messages = state.store.list_messages(session_id).await?;
-        let raw_history = messages
-            .iter()
-            .position(|message| message.id == user_message_id)
-            .map(|position| &messages[..position])
-            .unwrap_or(&messages);
-        let (effective_history, _) =
-            context_budget::apply_compaction_checkpoint(state, session_id, raw_history).await;
+        let raw_history =
+            task_checkpoints::history(state, task, session_id, user_message_id).await?;
+        let effective_history = if task_checkpoints::is_rewind(task) {
+            raw_history
+        } else {
+            context_budget::apply_compaction_checkpoint(state, session_id, &raw_history)
+                .await
+                .0
+        };
         let history = effective_history.as_slice();
         let (windowed_history, personal_mem_block, ctx_receipt) =
             personal::compile_turn_context(state, agent_id, history, &task.prompt);
@@ -3097,6 +3346,14 @@ async fn prompt_acp_session(
         }
     };
     leader_recall::attach(state, entrypoint, task, &mut prompt).await?;
+    if let Some(checkpoint) = user_tasks::turn_checkpoint(state, task).await? {
+        if let Some(blocks) = prompt.as_array_mut() {
+            blocks.insert(
+                blocks.len().saturating_sub(1),
+                json!({"type":"text","text":checkpoint}),
+            );
+        }
+    }
     if entrypoint.extra.contains_key("studio_dcc_agent") && receipt.is_none() {
         let targets = studio::available_targets(state).await;
         if let Some(blocks) = prompt.as_array_mut() {
@@ -3205,8 +3462,8 @@ async fn prompt_acp_session(
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         let mut instructions = settings::instructions(state, agent).await?;
-        let overrides = state.store.plugin_overrides(agent_id).await?;
-        let projection = plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?;
+        let mounts = runtime_mcp::mounts(state, &directory, agent).await?;
+        let projection = &mounts.projection;
         let mut codex_mcp_args = projection.codex_config_args()?;
         let _automation = automation_mcp::Connection::open(state, task, entrypoint).await?;
         if let Some(conn) = &_automation {
@@ -3216,7 +3473,9 @@ async fn prompt_acp_session(
                 automation_mcp::allows_external_sessions(state),
             ));
         }
+        let launch = state.runtime_launch()?;
         let output = codex_app_server::prompt(
+            &launch,
             selection.as_ref(),
             agent_default_model.as_deref(),
             projection.env.launch(entrypoint),
@@ -3345,6 +3604,7 @@ async fn list_runs(
         .map(prompt_run)
         .collect::<Vec<_>>();
     runs.extend(state.store.list_runs().await?.iter().map(|run| json!(run)));
+    deployment::expose_list(&state, &mut runs).await?;
     Ok(Json(json!({ "runs": runs })))
 }
 
@@ -3354,6 +3614,10 @@ async fn get_run(
 ) -> Result<Json<Value>, ServerError> {
     if let Some(task) = state.store.get_task(&id).await? {
         let mut run = prompt_run(&task);
+        run["taken_over"] = json!(state.store.taken_over(&id).await?);
+        if task.waiting_reason.as_deref() == Some("waiting_for_input") {
+            run["questions"] = json!(state.store.pending_questions(Some(&id), 1).await?);
+        }
         run["steer"] = json!(if task.kind == "prompt" {
             steer::capability(&state, &task.agent_id).await
         } else {
@@ -3367,6 +3631,7 @@ async fn get_run(
                 json!(run_output(&state, &task).await?)
             };
         }
+        deployment::expose(&state, &mut run).await?;
         return Ok(Json(run));
     }
     let run = state
@@ -3374,7 +3639,9 @@ async fn get_run(
         .get_run(&id)
         .await?
         .ok_or_else(|| ServerError::NotFound(id))?;
-    Ok(Json(json!(run)))
+    let mut run = json!(run);
+    deployment::expose(&state, &mut run).await?;
+    Ok(Json(run))
 }
 
 /// ADR 0006: a run's parent link and its direct children with their status.
@@ -3396,6 +3663,7 @@ async fn run_children(
             "on_parent_cancel": link.on_parent_cancel,
             "linked_at": link.created_at,
             "status": child.as_ref().map(|task| task.status.clone()),
+            "waiting_reason": child.as_ref().and_then(|task| task.waiting_reason.clone()),
             "agent_id": child.as_ref().map(|task| task.agent_id.clone()),
             "session_id": child.and_then(|task| task.session_id),
         }));
@@ -3474,18 +3742,24 @@ async fn list_approvals(
 #[derive(Deserialize)]
 struct DecideApprovalRequest {
     decision: String,
+    idempotency_key: Option<String>,
     account_id: Option<String>,
 }
 
-/// Owner-only approvals may opt into an isolated account's scope explicitly.
-/// Isolated account credentials lack `owner`, so the owner must resolve the
-/// target scope after authentication; an absent `account_id` stays on the
-/// caller's already-scoped store.
+/// Shared PostgreSQL treats an explicit account as an assertion, never as
+/// authorization to select a different database. Local SQLite retains the
+/// legacy instance-owner workflow for managing isolated accounts.
 async fn owner_approval_scope(
     state: &AppState,
     account_id: Option<&str>,
 ) -> Result<AppState, ServerError> {
     if let Some(id) = account_id.filter(|id| !id.trim().is_empty()) {
+        if id == state.account_id {
+            return Ok(state.clone());
+        }
+        if state.store.tenants().is_some() {
+            return Err(ServerError::Forbidden);
+        }
         if state.account_id != accounts::DEFAULT_ACCOUNT_ID {
             return Err(ServerError::Forbidden);
         }
@@ -3504,36 +3778,24 @@ async fn decide_approval(
     accounts::ScopedState(state): accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
-    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let target = owner_approval_scope(&state, request.account_id.as_deref()).await?;
-    if request.decision != "allow" && request.decision != "deny" {
-        return Err(ServerError::InvalidRequest(
-            "decision must be allow or deny".to_string(),
-        ));
-    }
-    let mut approval = target
-        .store
-        .get_approval(&id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
-    if approval.status != "pending" {
-        return Err(ServerError::InvalidRequest(
-            "approval is already decided".to_string(),
-        ));
-    }
-    approval.status = if request.decision == "allow" {
-        "approved".into()
-    } else {
-        "denied".into()
-    };
-    approval.decided_at = Some(now());
-    approval.decided_by = Some(principal.subject_id.clone());
-    if !target.store.decide_pending_approval(&approval).await? {
-        return Err(ServerError::Conflict("approval already decided".into()));
-    }
-    Ok(Json(approval))
+    Ok(Json(
+        run_control::decide_durable(
+            &target,
+            run_control::Caller::new(&principal, "http"),
+            &id,
+            &request.decision,
+            request
+                .idempotency_key
+                .as_deref()
+                .or(request_key(&headers)?),
+        )
+        .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3565,6 +3827,36 @@ async fn acp_request_inner(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;
     let agent = directory.agent(id)?;
+    if scope.is_none() {
+        if request
+            .params
+            .pointer("/_meta/cuemesh~1deployment_contract")
+            .is_some()
+        {
+            return Err(ServerError::AccessDenied(
+                "deployment contract metadata is server-owned".into(),
+            ));
+        }
+        let op = match request.method.as_str() {
+            "initialize" | "session/list" | "model/list" | "config/read" | "session/close" => {
+                Operation::Read
+            }
+            _ => Operation::Change,
+        };
+        state.require_runtime(agent, op)?;
+        if (state.resource_policy.configured()
+            || state.isolation.is_some()
+            || state.account_id != accounts::DEFAULT_ACCOUNT_ID)
+            && request
+                .params
+                .get("mcpServers")
+                .is_some_and(|s| !s.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(ServerError::AccessDenied(
+                "raw ACP cannot add unmanaged MCP servers".into(),
+            ));
+        }
+    }
     if agent.agent_type == cuemesh_manifest::AgentType::ModelApi {
         return Err(ServerError::InvalidRequest(
             "model-api agents do not support raw ACP requests; use sessions and messages APIs instead"
@@ -3575,6 +3867,26 @@ async fn acp_request_inner(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".to_string()))?;
+    let raw_session = scope.is_none()
+        && request.method == "session/new"
+        && session_runtime::managed_stdio(entrypoint);
+    let validated_cwd = match (state.runtime_home()?, request.params.get("cwd")) {
+        (Some(home), Some(Value::String(cwd))) => Some(home.resolve("cwd", cwd)?),
+        (None, Some(Value::String(cwd))) if raw_session => {
+            Some(automation_mcp::validated_directory(state, id, cwd)?)
+        }
+        (None, Some(value)) if raw_session && !value.is_null() => {
+            return Err(ServerError::InvalidRequest(
+                "cwd must be a directory path".into(),
+            ));
+        }
+        (Some(_), Some(value)) if !value.is_null() => {
+            return Err(ServerError::InvalidRequest(
+                "cwd must be a directory path".into(),
+            ));
+        }
+        _ => None,
+    };
     if let Some(variable) = missing_endpoint_variable(entrypoint) {
         return Err(ServerError::InvalidRequest(format!(
             "ACP endpoint environment variable is not set: {variable}"
@@ -3604,12 +3916,13 @@ async fn acp_request_inner(
         } else {
             None
         };
-        let projection = if !is_studio && request.method == "session/prompt" {
-            let overrides = state.store.plugin_overrides(id).await?;
-            plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?
+        let mounts = if !is_studio && request.method == "session/prompt" {
+            Some(runtime_mcp::mounts(state, &directory, agent).await?)
         } else {
-            plugins::Projection::default()
+            None
         };
+        let empty = plugins::Projection::default();
+        let projection = mounts.as_ref().map_or(&empty, |m| &m.projection);
         let (mcp_config, strict_mcp) = if is_studio {
             instructions = Some(studio::instructions(instructions.as_deref(), context));
             (
@@ -3636,8 +3949,10 @@ async fn acp_request_inner(
             )
             .await?;
             let base = projection.claude_config().or_else(|| {
-                runtime_discovery::is_automatic(entrypoint)
-                    .then(|| r#"{"mcpServers":{}}"#.to_owned())
+                (runtime_discovery::is_automatic(entrypoint)
+                    || state.isolation.is_some()
+                    || state.resource_policy.configured())
+                .then(|| r#"{"mcpServers":{}}"#.to_owned())
             });
             if let Some(conn) = &_automation {
                 instructions = Some(automation_mcp::append_instructions(
@@ -3672,6 +3987,18 @@ async fn acp_request_inner(
         "params": request.params
     });
     let mut rpc = rpc;
+    if let Some(contract) = &state.deployment {
+        if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
+            let meta = params.entry("_meta").or_insert_with(|| json!({}));
+            let map = meta
+                .as_object_mut()
+                .ok_or_else(|| ServerError::InvalidRequest("invalid ACP metadata".into()))?;
+            map.insert(
+                "cuemesh/deployment_contract".into(),
+                json!(contract.as_ref()),
+            );
+        }
+    }
     inject_agent_instructions(&mut rpc, instructions.as_deref());
     let bound_task = match scope {
         Some(session) => state.runtime_sessions.bound_task(session).await,
@@ -3681,6 +4008,9 @@ async fn acp_request_inner(
         Some(session) => state.runtime_sessions.bound_worktree_cwd(session).await,
         None => None,
     };
+    if let Some(cwd) = validated_cwd {
+        rpc["params"]["cwd"] = json!(cwd);
+    }
     if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
         let cwd = state
             .task_cwd(
@@ -3688,9 +4018,31 @@ async fn acp_request_inner(
                 bound_cwd.as_deref(),
                 entrypoint,
             )
-            .await;
+            .await?;
         if let Some(cwd) = cwd {
             rpc["params"]["cwd"] = json!(cwd);
+        }
+    }
+    if let (Some(home), Some(cwd)) = (state.runtime_home()?, rpc["params"]["cwd"].as_str()) {
+        rpc["params"]["cwd"] = json!(home.runtime_cwd(cwd)?);
+    }
+    if raw_session {
+        // If neither side set a cwd, the process inherits the service cwd.
+        // Apply the same checks to that implicit directory before spawning.
+        let dir = match rpc["params"]["cwd"].as_str() {
+            Some(raw) => std::path::PathBuf::from(raw),
+            None => std::env::current_dir().map_err(|_| {
+                ServerError::Unavailable("Cannot determine the ACP process directory".into())
+            })?,
+        };
+        let path = dir
+            .to_str()
+            .ok_or_else(|| ServerError::InvalidRequest("Invalid ACP directory".into()))?;
+        state.check_conversation_paths(id, Some(path), None)?;
+        if task_workspace::has_git_metadata(state, &dir)? {
+            return Err(ServerError::AccessDenied(
+                "Raw ACP cannot open a repository. Submit a run to obtain a task checkout.".into(),
+            ));
         }
     }
     let is_prompt = request.method == "session/prompt";
@@ -3720,10 +4072,13 @@ async fn acp_request_inner(
             .timeout(Duration::from_millis(remote_timeout_ms.unwrap_or(30_000)))
             .json(&rpc);
         if let Some(token_env) = entrypoint.extra.get("token_env").and_then(Value::as_str) {
-            let token = std::env::var(token_env)
-                .ok()
-                .filter(|token| !token.trim().is_empty())
-                .ok_or_else(|| {
+            if agent_env::withheld(token_env) {
+                return Err(ServerError::AccessDenied(
+                    "ACP cannot use a service credential".into(),
+                ));
+            }
+            let token =
+                model_api::resolve_env_secret(&state.scope, token_env).ok_or_else(|| {
                     ServerError::InvalidRequest("ACP endpoint token is not configured".to_string())
                 })?;
             call = call.bearer_auth(token);
@@ -3844,15 +4199,23 @@ async fn acp_request_inner(
     let call_lineage = extract_call_lineage(delta_sink);
     // `session/new` arrives before a `DeltaSink` exists, so resolve the bound
     // lane's task workspace for the spawned process at connect time as well.
-    let cwd = state
-        .task_cwd(
-            delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
-            bound_cwd.as_deref(),
-            entrypoint,
-        )
-        .await;
+    let cwd = if (state.isolation.is_some() || raw_session) && request.method == "session/new" {
+        rpc.pointer("/params/cwd")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        state
+            .task_cwd(
+                delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+                bound_cwd.as_deref(),
+                entrypoint,
+            )
+            .await?
+    };
+    let launch = state.runtime_launch()?;
     let env = plugins::Environment::masked(&directory);
     let process = spawn_agent_process(
+        &launch,
         env.launch(entrypoint),
         instructions.as_deref(),
         None,
@@ -3894,10 +4257,9 @@ async fn acp_request_inner(
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty);
             if empty_servers {
-                let overrides = state.store.plugin_overrides(id).await?;
-                let http_servers =
-                    plugins::Projection::resolve(&state.scope, &directory, agent, &overrides)?
-                        .acp_http_servers()?;
+                let mounts = runtime_mcp::mounts(state, &directory, agent).await?;
+                let http_servers = mounts.projection.acp_http_servers()?;
+                process_guard.mcp_lease = mounts.lease;
                 if !http_servers.is_empty() {
                     if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
                         params.insert("mcpServers".to_string(), Value::Array(http_servers));
@@ -3995,12 +4357,13 @@ async fn claude_cli_request<'a>(
                 Some((target, gen_val)) => (target, Some(gen_val)),
                 None => (None, None),
             };
-            let cwd = match resolve_claude_cli_cwd(delta_sink.map(|sink| sink.task)) {
-                Some(dir) => Some(dir),
-                None => {
-                    state
-                        .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
-                        .await
+            let task = delta_sink.map(|sink| sink.task);
+            let cwd = if state.isolation.is_some() {
+                state.task_cwd(task, None, entrypoint).await?
+            } else {
+                match resolve_claude_cli_cwd(task) {
+                    Some(dir) => Some(dir),
+                    None => state.task_cwd(task, None, entrypoint).await?,
                 }
             };
             let session_id_for_policy = delta_sink
@@ -4037,7 +4400,9 @@ async fn claude_cli_request<'a>(
                 None
             };
             let spawn_opts = effective_run_options.as_ref().or(run_options);
+            let runtime = state.runtime_launch()?;
             let mut process = spawn_agent_process_with_resume(
+                &runtime,
                 launch,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
@@ -4289,6 +4654,7 @@ fn extract_call_lineage(delta_sink: Option<DeltaSink<'_>>) -> Option<(u32, Vec<S
 }
 
 async fn spawn_agent_process<'a>(
+    runtime: &agent_env::Launch,
     launch: impl Into<plugins::Launch<'a>>,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
@@ -4297,6 +4663,7 @@ async fn spawn_agent_process<'a>(
     cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
     spawn_agent_process_with_resume(
+        runtime,
         launch.into(),
         instructions,
         mcp_config,
@@ -4308,7 +4675,9 @@ async fn spawn_agent_process<'a>(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_agent_process_with_resume(
+    runtime: &agent_env::Launch,
     launch: plugins::Launch<'_>,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
@@ -4326,21 +4695,9 @@ async fn spawn_agent_process_with_resume(
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
     let mut process = runtime_discovery::agent_command(program, &command[1..]);
-    agent_env::withhold_service_environment(&mut process);
-    agent_env::augment_dccmcp_path(&mut process);
+    runtime.configure(&mut process, entrypoint)?;
     if let Some((depth, chain)) = call_lineage {
         agent_env::apply_call_lineage(&mut process, *depth, chain);
-    }
-    if let Some(env_map) = entrypoint.extra.get("env").and_then(Value::as_object) {
-        for (k, v) in env_map {
-            let key = k.trim();
-            if key.is_empty() || agent_env::withheld(key) {
-                continue;
-            }
-            if let Some(val) = v.as_str() {
-                process.env(key, val);
-            }
-        }
     }
     launch.apply(&mut process);
     if let Some((config, strict)) = mcp_config {
@@ -4361,6 +4718,7 @@ async fn spawn_agent_process_with_resume(
             "--output-format",
             "stream-json",
             "--include-partial-messages",
+            "--replay-user-messages",
         ]);
         if let Some(resume_id) = resume_session_id {
             process.args(["--resume", resume_id]);
@@ -4418,12 +4776,7 @@ async fn spawn_agent_process_with_resume(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some(cwd) = cwd
-        .map(str::to_owned)
-        .or_else(|| entrypoint_cwd(entrypoint))
-    {
-        process.current_dir(cwd);
-    }
+    runtime.set_cwd(&mut process, cwd, entrypoint)?;
     let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {
         ServerError::InvalidRequest(format!("ACP command failed to start: {error}"))
     })?;
@@ -4434,6 +4787,7 @@ async fn spawn_agent_process_with_resume(
         ServerError::InvalidRequest("ACP command stdout is unavailable".to_string())
     })?);
     Ok(AcpProcess {
+        mcp_lease: None,
         child,
         stdin,
         stdout,
@@ -4523,19 +4877,6 @@ mod claude_resume_tests {
     use super::*;
     use cuemesh_persist::SqliteStore;
     use tempfile::tempdir;
-
-    fn resolve_test_python() -> String {
-        for candidate in ["python3", "python"] {
-            if std::process::Command::new(candidate)
-                .arg("--version")
-                .output()
-                .is_ok_and(|out| out.status.success())
-            {
-                return candidate.to_owned();
-            }
-        }
-        panic!("python3 or python is required for mock Claude CLI tests");
-    }
 
     fn write_mock_claude(dir: &std::path::Path) -> std::path::PathBuf {
         let script = dir.join("mock_claude.py");
@@ -4669,7 +5010,7 @@ elif mode == "error_list":
         std::fs::create_dir_all(&project_dir).unwrap();
         let capture = dir.path().join("claude_capture.json");
         let script = write_mock_claude(dir.path());
-        let python = resolve_test_python();
+        let python = crate::agent_env::fixture_python();
 
         let (state, store) = build_state_with_agents(
             dir.path(),
@@ -4858,7 +5199,7 @@ elif mode == "error_list":
         std::fs::create_dir_all(&ws).unwrap();
         let capture = dir.path().join("claude_capture.json");
         let script = write_mock_claude(dir.path());
-        let python = resolve_test_python();
+        let python = crate::agent_env::fixture_python();
 
         for (mode, expected_substr) in [
             ("mismatch_init", "unexpected session_id"),
@@ -5099,8 +5440,9 @@ async fn claude_cli_send_prompt(
             let mut streamed = false;
             let mut streamed_thinking = false;
             let mut active_tool_ids: Vec<String> = Vec::new();
-            let mut inbox = steer::Inbox::new();
+            let mut inbox = steer::Inbox::new(account_id);
             let mut awaiting: Option<String> = None;
+            let mut replayed = false;
             loop {
                 let ready = active_tool_ids.is_empty() && awaiting.is_none();
                 let response = match inbox.read(process, delta_sink, ready).await {
@@ -5128,6 +5470,7 @@ async fn claude_cli_send_prompt(
                             ));
                         }
                         awaiting = Some(input.id);
+                        replayed = false;
                         continue;
                     }
                     Err(error) => {
@@ -5329,6 +5672,12 @@ async fn claude_cli_send_prompt(
 
                 // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
                 if kind == Some("user") {
+                    if let Some(id) = awaiting.as_deref() {
+                        // Some stream-json versions place the UUID only on
+                        // the acknowledged user message, not on the result.
+                        replayed |=
+                            steer::claude_replay(&response, id, native_session_id.as_deref());
+                    }
                     if let Some(items) = response
                         .pointer("/message/content")
                         .and_then(Value::as_array)
@@ -5554,7 +5903,21 @@ async fn claude_cli_send_prompt(
                     continue;
                 }
                 if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
-                    let matched = claude_acknowledges_input(&response, id);
+                    if let (Some(expected), Some(actual)) = (
+                        native_session_id.as_deref(),
+                        response["session_id"].as_str(),
+                    ) {
+                        if actual != expected {
+                            return Err(ServerError::BadGateway(
+                                "Claude CLI input result belongs to another session".into(),
+                            ));
+                        }
+                    }
+                    let matched = claude_acknowledges_input(&response, id)
+                        || (replayed
+                            && response["is_error"] != true
+                            && response.get("user_message_uuids").is_none()
+                            && response.get("user_message_uuid").is_none());
                     if !matched && response["is_error"] != true {
                         // The result does not confirm the buffered step. Withdraw
                         // the previous reply before streaming its replacement.
@@ -6578,6 +6941,12 @@ async fn acp_reply_to_agent(
         } else {
             json!({"outcome":"cancelled"})
         };
+        if outcome["outcome"] == "selected" {
+            if let Some(sink) = delta_sink {
+                let _wait = activity.begin_waiting();
+                run_control::wait_for_runtime(sink.store, sink.task).await?;
+            }
+        }
         json!({
             "jsonrpc": "2.0",
             "id": request.get("id").cloned().unwrap_or(Value::Null),
@@ -6612,6 +6981,7 @@ struct A2aRequest {
 
 async fn a2a_message(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(request): Json<A2aRequest>,
 ) -> Response {
     let id = request.id.clone();
@@ -6659,7 +7029,17 @@ async fn a2a_message(
             Err(error) => a2a_failure(&id, error),
         },
         "tasks/cancel" => match a2a_task_id(&request.params) {
-            Ok(task_id) => match request_cancel(&state, &task_id).await {
+            Ok(task_id) => match run_control::cancel(
+                &state,
+                &task_id,
+                run_control::Caller::new(&principal, "a2a"),
+                request
+                    .params
+                    .get("idempotency_key")
+                    .and_then(Value::as_str),
+            )
+            .await
+            {
                 Ok(task) => a2a_result(&id, a2a_task(&state, &task).await),
                 Err(error) => a2a_failure(&id, error),
             },
@@ -7131,6 +7511,10 @@ fn agui_tool_event(
         "prompt.tool.completed" | "prompt.tool.failed" => {
             Some(("TOOL_CALL_END", json!({ "toolCallId": tool_call_id() })))
         }
+        kind @ ("prompt.input.requested" | "prompt.input.resolved" | "prompt.control") => Some((
+            "CUSTOM",
+            json!({ "name": kind.replacen("prompt.", "cuemesh.", 1), "value": data }),
+        )),
         "prompt.approval.requested" => Some((
             "CUSTOM",
             json!({ "name": "cuemesh.approval.requested", "value": data }),
@@ -8024,9 +8408,8 @@ async fn open_session_for_agent(
     state: &AppState,
     agent_id: &str,
 ) -> Result<SessionRecord, ServerError> {
-    custom_agents::for_agent(state, agent_id)
-        .await?
-        .agent(agent_id)?;
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    state.require_runtime(directory.agent(agent_id)?, Operation::Read)?;
     if local_runtime_discovery(state, false)
         .await
         .and_then(|item| item.available(agent_id))
@@ -8048,9 +8431,8 @@ async fn open_channel_session(
     channel_id: &str,
     conversation_id: &str,
 ) -> Result<SessionRecord, ServerError> {
-    custom_agents::for_agent(state, agent_id)
-        .await?
-        .agent(agent_id)?;
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    state.require_runtime(directory.agent(agent_id)?, Operation::Read)?;
     let (session, created) = state
         .store
         .bind_channel_session(channel_id, conversation_id, &new_session(agent_id))
@@ -8356,6 +8738,7 @@ mod tests {
         assert!(store.list_tasks().await.unwrap().is_empty());
 
         let supported = version();
+        assert_eq!(supported as usize, SqliteStore::SCHEMA_VERSION);
         raw.execute_batch("PRAGMA user_version=2147483647").unwrap();
         let error = serve_until_ready(
             async { panic!("bound before migration") },
@@ -9559,6 +9942,7 @@ agents:
         let stdin = child.take_stdin().unwrap();
         let stdout = BufReader::new(child.take_stdout().unwrap());
         let mut process = AcpProcess {
+            mcp_lease: None,
             child,
             stdin,
             stdout,

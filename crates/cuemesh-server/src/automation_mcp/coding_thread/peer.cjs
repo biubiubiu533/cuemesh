@@ -44,7 +44,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
       cwd: params.cwd, sandbox: params.sandbox, approvalPolicy: params.approvalPolicy })
   }
   if (method === 'turn/start') {
-    let result = { cwd: thread.cwd, sandbox: thread.sandbox, approval: thread.approvalPolicy,
+    let result = { cwd: thread.cwd, processCwd: process.cwd(), sandbox: thread.sandbox, approval: thread.approvalPolicy,
       private: line.includes('private original') }
     reply({ turn: { id: 'turn' } })
     const origin = process.argv.find(arg => arg.startsWith('mcp_servers.cuemesh_automation.url='))

@@ -3,6 +3,7 @@ use super::types::*;
 use super::workspace::*;
 use crate::{now, redact_secrets, AppState, MessageRecord, ServerError, TaskRecord};
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -726,13 +727,31 @@ pub fn record_turn_diary(
 #[derive(Deserialize)]
 pub(crate) struct RecallQuery {
     q: String,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 pub(crate) async fn recall_endpoint(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    principal: Option<axum::Extension<cuemesh_core::platform::Principal>>,
+    headers: axum::http::HeaderMap,
     Path(agent_id): Path<String>,
     Query(query): Query<RecallQuery>,
-) -> Result<Json<Value>, ServerError> {
+) -> Result<Response, ServerError> {
+    if let Some(provider) = crate::memory_provider::ScopedMemory::desktop_agent(
+        &state,
+        principal.as_deref(),
+        &headers,
+        &agent_id,
+        false,
+    )? {
+        if !query.extra.is_empty() {
+            return Err(ServerError::InvalidRequest(
+                "unexpected memory recall parameters".into(),
+            ));
+        }
+        return super::memory_api::desktop::recall(&provider, &query.q).await;
+    }
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let sid = personal_session_id(&agent_id);
@@ -749,7 +768,7 @@ pub(crate) async fn recall_endpoint(
         ),
         json!({ "query": query.q, "hits_count": hits.len() }),
     );
-    Ok(Json(json!({ "query": query.q, "hits": hits })))
+    Ok(Json(json!({ "query": query.q, "hits": hits })).into_response())
 }
 
 pub(crate) async fn compact_now(

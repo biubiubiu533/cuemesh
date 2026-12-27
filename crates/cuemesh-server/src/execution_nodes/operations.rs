@@ -66,6 +66,7 @@ pub(super) fn receipt(request: &Request, state: CommandState) -> CommandReceipt 
 /// The owner explicitly supplies an argv. Never interpolate it into an SSH,
 /// PowerShell or cmd.exe command line. A shell is itself an explicit program.
 pub(super) async fn execute(
+    state: &crate::AppState,
     request: &Request,
     cwd: &Path,
     argv: &[String],
@@ -82,6 +83,22 @@ pub(super) async fn execute(
     } else {
         process::clean_command(program)
     };
+    let configured = state.runtime_home().and_then(|home| {
+        if let Some(home) = home {
+            home.configure(&mut command)?;
+            home.resolve("node workspace", &cwd.to_string_lossy())?;
+        }
+        command.env(
+            "CUEMESH_DEPLOYMENT_CONTRACT",
+            serde_json::to_string(&request.admission.contract)?,
+        );
+        Ok(())
+    });
+    if configured.is_err() {
+        result.state = CommandState::LaunchFailed;
+        result.termination_reason = Some(TerminationReason::LaunchError);
+        return result;
+    }
     command.args(&argv[1..]).current_dir(cwd);
     match process::run(
         &mut command,

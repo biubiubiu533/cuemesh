@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,26 +21,28 @@ const replacement = runId + "-replacement";
 const bad = runId + "-invalid";
 const badPool = runId + "-invalid-pool";
 const password = randomBytes(24).toString("hex");
+const adminPassword = randomBytes(24).toString("hex");
 const invalidPassword = randomBytes(24).toString("hex");
 const token = randomBytes(24).toString("hex");
 const webhookSecret = randomBytes(24).toString("hex");
 const auth = { Authorization: "Bearer " + token };
-const dsn = (secret, name) => "postgresql://cuemesh:" + secret
+const dsn = (secret, name) => "postgresql://cuemesh_app:" + secret
   + "@pg:5432/cuemesh?sslmode=disable&options=-c%20search_path%3Dpublic&application_name=" + name;
 const owned = [];
 let networkCreated = false;
 
 function redact(output) {
   return String(output).replaceAll(password, "[redacted]")
+    .replaceAll(adminPassword, "[redacted]")
     .replaceAll(invalidPassword, "[redacted]").replaceAll(token, "[redacted]")
     .replaceAll(webhookSecret, "[redacted]");
 }
 
-function cli(args) {
+function cli(args, input) {
   try {
     return execFileSync(engine, args, {
       cwd: root, encoding: "utf8", timeout: 90000, windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       env: process.env,
     }).trim();
   } catch (error) {
@@ -86,6 +89,8 @@ async function request(base, path, { method = "GET", body, headers, status, time
 function createApp(name, secret, poolSize) {
   create(name, [
     "--memory", "256m", "--pids-limit", "128", "-p", "127.0.0.1::7474",
+    "-e", "CUEMESH_ACCOUNTS_DIR=/tmp/" + name + "-accounts",
+    "-e", "CUEMESH_PERSONAL_DIR=/tmp/" + name + "-personal",
     "-e", "CUEMESH_TOKEN=" + token, "-e", "CUEMESH_DATABASE_URL=" + dsn(secret, name),
     "-e", "CUEMESH_WEBHOOK_POSTGRES_E2E=" + webhookSecret,
     ...(poolSize === undefined ? [] : ["-e", "CUEMESH_POSTGRES_POOL_SIZE=" + poolSize]),
@@ -111,7 +116,7 @@ async function expectStartupFailure(name, errorPattern) {
   await waitFor(() => cli(["inspect", "--format", "{{.State.Status}}", name]), (state) => state === "exited", name);
   assert.notEqual(cli(["inspect", "--format", "{{.State.ExitCode}}", name]), "0");
   const failure = logs(name);
-  assert(![password, invalidPassword, token].some((secret) => failure.includes(secret)), "Credentials leaked in startup logs");
+  assert(![password, adminPassword, invalidPassword, token].some((secret) => failure.includes(secret)), "Credentials leaked in startup logs");
   assert.match(redact(failure), errorPattern);
 }
 
@@ -122,15 +127,35 @@ function countInvocations(name) {
 }
 
 const terminal = (run) => ["completed", "failed", "cancelled"].includes(run.status);
-const psql = (sql) => cli(["exec", database, "psql", "-XAt", "--no-password", "-U", "cuemesh", "-d", "cuemesh", "-c", sql]);
+const psql = (sql) => cli(["exec", "-i", database, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+  "--no-password", "-U", "cuemesh", "-d", "cuemesh"], sql);
 
 function assertSchemaMigrations() {
-  const expectedVersions = Array.from({ length: 18 }, (_, index) => index + 1);
-  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{" + expectedVersions.join(",") + "}");
-  assert.equal(psql("SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'notify_outcome'"), "1");
-  for (const table of ["usage_details", "handoffs", "steer_inputs", "handoff_returns", "handoff_senders", "steer_receipts", "issue_records", "issue_terms", "issue_approval_links"]) {
-    assert.equal(psql("SELECT to_regclass('" + table + "')::text"), table);
+  const source = readFileSync(new URL("../../crates/cuemesh-persist/src/postgres_store.rs", import.meta.url), "utf8");
+  const migrationList = source.match(/const MIGRATIONS:[^=]+?=\s*&\[([\s\S]*?)\];/);
+  assert(migrationList, "PostgreSQL migration list is missing");
+  const steps = migrationList[1].match(/include_str!\(/g)?.length ?? 0;
+  assert(steps >= 28, "PostgreSQL migration history was truncated");
+  const versions = Array.from({length: steps}, (_, i) => i + 1);
+  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), `{${versions.join(",")}}`);
+  // A direct connection with the application role and no bound
+  // tenant must not see even the populated schema history.
+  assert.equal(psql("SET ROLE cuemesh_app; SELECT count(*) FROM cuemesh_schema_migrations"), "0");
+  for (const table of [
+    "usage_details", "handoffs", "steer_inputs", "handoff_returns", "handoff_senders",
+    "steer_receipts", "issue_records", "issue_terms", "issue_approval_links",
+    "external_bindings", "external_event_receipts", "task_checkpoint_bindings",
+    "task_checkpoints", "task_step_receipts", "task_rewinds",
+    "user_tasks", "user_task_events", "user_task_runs", "user_task_aliases",
+    "user_task_calls", "live_control_receipts", "user_task_actions",
+    "sync_memory_binding", "sync_memory_private", "sync_memory_records", "sync_memory_inbox",
+    "task_dispatch", "request_quotas", "cuemesh_sqlite_import", "artifacts", "tool_artifacts",
+    "run_controls", "run_questions", "run_takeovers",
+  ]) {
+    assert.equal(psql("SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='"
+      + table + "'::regclass"), "t", table + " needs forced row security");
   }
+  assert.equal(psql("SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND (table_name,column_name) IN (('tasks','notify_outcome'),('bot_schedules','notification_json'),('tasks','quota_subject'),('steer_inputs','quota_subject'),('bot_schedules','quota_subject'))"), "5");
 }
 
 function backendCount(name, predicate = "true") {
@@ -254,10 +279,15 @@ try {
   create(database, [
     "--network-alias", "pg", "--memory", "256m", "--pids-limit", "128",
     "-e", "POSTGRES_USER=cuemesh", "-e", "POSTGRES_DB=cuemesh",
-    "-e", "POSTGRES_PASSWORD=" + password, pgImage,
+    "-e", "POSTGRES_PASSWORD=" + adminPassword, pgImage,
   ]);
   cli(["start", database]);
   await readyDatabase();
+  // Keep the bootstrap login for the test harness. The two application
+  // instances must exercise forced row security, including after reconnect.
+  psql("CREATE ROLE cuemesh_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '" + password + "'; "
+    + "GRANT CREATE ON DATABASE cuemesh TO cuemesh_app; "
+    + "GRANT USAGE, CREATE ON SCHEMA public TO cuemesh_app;");
 
   createApp(bad, invalidPassword);
   await expectStartupFailure(bad, /PostgreSQL connection failed/);

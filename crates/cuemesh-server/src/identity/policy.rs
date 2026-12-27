@@ -51,6 +51,9 @@ struct Mapping {
     issuer: String,
     external_subject: String,
     account_id: String,
+    /// Optional stable internal quota subject for users sharing an account.
+    #[serde(default)]
+    user_id: Option<String>,
     tenant_id: String,
     workspace_id: String,
     #[serde(default)]
@@ -164,6 +167,10 @@ impl Policy {
                 .ok_or("unknown mapping provider or issuer")?;
             if !identifier(&mapping.external_subject)
                 || accounts::validate_account_id(&mapping.account_id).is_err()
+                || mapping
+                    .user_id
+                    .as_ref()
+                    .is_some_and(|id| !identifier(id) || id.len() > 128)
                 || !identifier(&mapping.tenant_id)
                 || !identifier(&mapping.workspace_id)
                 || !mapping.roles.iter().all(|r| account_role(r))
@@ -204,7 +211,10 @@ impl Issuer {
             }
         }
         Some(Principal {
-            subject_id: format!("account:{}", grant.account_id),
+            subject_id: match &grant.user_id {
+                Some(user) => format!("account:{}:user:{user}", grant.account_id),
+                None => format!("account:{}", grant.account_id),
+            },
             tenant_id: grant.tenant_id.clone(),
             workspace_id: grant.workspace_id.clone(),
             roles,

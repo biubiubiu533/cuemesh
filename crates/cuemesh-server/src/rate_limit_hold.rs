@@ -481,6 +481,7 @@ mod tests {
             thread_id: None,
             worker_id: None,
             execution_dir: None,
+            deployment_admission: None,
             prompt: "hello".into(),
             options_json: options_json.map(str::to_owned),
             context: Some(json!({})),

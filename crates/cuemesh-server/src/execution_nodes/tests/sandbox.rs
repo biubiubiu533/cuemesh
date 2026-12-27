@@ -51,6 +51,7 @@ impl SandboxCli for Guest {
                 let request: Request = serde_json::from_slice(&bytes).unwrap();
                 request.validate().unwrap();
                 let reply = Response {
+                    admission_digest: crate::execution_nodes::digest(&request.admission).unwrap(),
                     protocol: PROTOCOL.into(),
                     nonce: request.nonce,
                     binding: request.binding,
@@ -146,6 +147,7 @@ async fn guest_is_pinned_across_reconnect_and_stopped_once_after_reclamation() {
         mcp: None,
     };
     let mut request = Request {
+        admission: crate::execution_nodes::access::Admission::new(&state, &binding).unwrap(),
         binding,
         protocol: PROTOCOL.into(),
         nonce: Uuid::new_v4().simple().to_string(),
@@ -155,7 +157,7 @@ async fn guest_is_pinned_across_reconnect_and_stopped_once_after_reclamation() {
         operation_id: None,
         operation: Action::Prepare,
     };
-    let task = task::load_or_create(&state, &node.binding, &request.run_id, 1, true)
+    let task = task::load_or_create(&state, &node.binding, &request.run_id, 1, true, None)
         .await
         .unwrap();
     for operation in [Action::Prepare, Action::Status] {
