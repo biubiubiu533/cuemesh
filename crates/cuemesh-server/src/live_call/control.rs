@@ -28,12 +28,16 @@ pub(crate) async fn post_control(
         .await?
         .filter(|t| {
             t.source == "live"
+                && t.agent_id == call.agent_id
                 && t.session_id.as_ref() == Some(&call.session_id)
                 && t.context
                     .as_ref()
                     .is_some_and(|ctx| ctx["attrs"]["call_id"] == call_id)
         })
         .ok_or_else(missing)?;
+    if state.store.voice_call_for_run(&run).await?.as_deref() != Some(call_id.as_str()) {
+        return Err(missing());
+    }
     if let Some(receipt) = state.store.control_receipt(&meta).await? {
         return Ok(Json(receipt));
     }

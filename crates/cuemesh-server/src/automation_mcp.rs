@@ -1219,13 +1219,37 @@ async fn read_external_session_tool(scope: &Scope, args: Value) -> Result<Value,
     Ok(payload)
 }
 
-fn tools(
+/// Capability discovery and the MCP catalog must use the same scoped checks.
+/// Dispatch still validates current access and lease ownership independently.
+#[derive(Clone, Copy)]
+struct ToolAccess {
     can_recall: bool,
     can_read_external_sessions: bool,
     can_connect: bool,
     can_bind_external: bool,
     can_tasks: bool,
-) -> Value {
+}
+
+impl Scope {
+    async fn tool_access(&self) -> ToolAccess {
+        ToolAccess {
+            can_recall: self.recall().await.is_ok(),
+            can_read_external_sessions: self.can_read_external_sessions(),
+            can_connect: tracker_connections::authorized(self).await,
+            can_bind_external: wake_tools::available(self).await,
+            can_tasks: self.request_turn().await.is_ok(),
+        }
+    }
+}
+
+fn tools(access: ToolAccess) -> Value {
+    let ToolAccess {
+        can_recall,
+        can_read_external_sessions,
+        can_connect,
+        can_bind_external,
+        can_tasks,
+    } = access;
     let mut catalog = json!({ "tools": [
         {
             "name": "create_schedule",
@@ -2282,9 +2306,15 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
             "Invalid get_effective_capabilities arguments: {error}"
         ))
     })?;
-    let can_recall = scope.recall().await.is_ok();
+    let access = scope.tool_access().await;
+    let ToolAccess {
+        can_recall,
+        can_read_external_sessions,
+        can_connect,
+        can_bind_external,
+        can_tasks,
+    } = access;
     let allows_external = allows_external_sessions(&scope.state);
-    let can_read_external_sessions = scope.can_read_external_sessions();
     let session_active = scope.active.load(Ordering::SeqCst);
     let refreshed = req.refresh.unwrap_or(false);
     let requested_client_version = req
@@ -2307,16 +2337,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
     let version_match =
         capability_version_match(service_version, negotiated_client_version.as_deref());
 
-    let can_connect = tracker_connections::authorized(scope).await;
-    let can_bind_external = wake_tools::available(scope).await;
-    let can_tasks = scope.request_turn().await.is_ok();
-    let listed = tools(
-        can_recall,
-        can_read_external_sessions,
-        can_connect,
-        can_bind_external,
-        can_tasks,
-    );
+    let listed = tools(access);
     let available: Vec<String> = listed["tools"]
         .as_array()
         .map(|arr| {
@@ -2626,13 +2647,7 @@ async fn rpc(
             json!({"protocolVersion":version,"serverInfo":{"name":"cuemesh-automation","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
-        "tools/list" => tools(
-            scope.recall().await.is_ok(),
-            scope.can_read_external_sessions(),
-            tracker_connections::authorized(&scope).await,
-            wake_tools::available(&scope).await,
-            scope.request_turn().await.is_ok(),
-        ),
+        "tools/list" => tools(scope.tool_access().await),
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
             let args = if args.is_null() { json!({}) } else { args };
