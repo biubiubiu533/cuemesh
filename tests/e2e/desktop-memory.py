@@ -5,6 +5,7 @@ See docs/memory-providers.md for dependencies and the scope of the evidence.
 """
 import argparse
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -61,6 +62,8 @@ def identity(root):
     with HTTPServer((HOST, 0), Keys) as server:
         issuer = f"http://{HOST}:{server.server_port}"
         subjects = {"workstation": "alice", "portal": "alice", "other": "bob"}
+        if options.blender:
+            subjects["blender"] = "alice"
         issued = node(root, "issue", issuer=issuer, subjects=list(subjects))
         policy = root / "identity.json"
         policy.write_text(json.dumps({
@@ -114,7 +117,7 @@ class DesktopMemory(unittest.TestCase):
             self.origin = owner.base_url.rstrip("/")
             alice = self.request(owner.token, "/api/v1/accounts", {"id": "alice"}, 201)["token"]
             self.request(owner.token, "/api/v1/accounts", {"id": "bob"}, 201)
-            self.assertEqual(len({tokens["workstation"], tokens["portal"], alice}), 3)
+            self.assertEqual(len(set(tokens.values()) | {alice}), len(tokens) + 1)
             self.peer = client(owner, alice)
             for subject in ("workstation", "portal"):
                 me = self.request(tokens[subject], "/api/v1/accounts/me")
@@ -154,6 +157,22 @@ class DesktopMemory(unittest.TestCase):
     def records(self, **payload):
         return self.request(self.tokens["portal"], PATH + "/records", payload)
 
+    def check_blender(self, source, calls, *, present):
+        if not options.blender:
+            return
+        from blender_memory import probe
+        start = len(calls())
+        receipt = probe(options.blender, self.root, origin=self.origin, token=self.tokens["blender"],
+                        agent=AGENT, source=source, **SEARCH)
+        self.assertEqual(receipt["identity"], ["alice", "team", "studio"])
+        self.assertEqual(receipt["found"], present)
+        self.assertEqual(receipt["digest"], sha256(FACT.encode()).hexdigest() if present else None)
+        # An exact read of a retired ID stops in CueMesh, before bridge dispatch.
+        ops = [op for op in calls()[start:] if op != "request"]
+        self.assertEqual(ops, ["search", "read"] if present else ["search"])
+        print("Blender", receipt["version"], "Python", receipt["python"],
+              "search hit / exact text matched" if present else "no matching ID / exact 404", flush=True)
+
     def configure(self, account="alice", **changes):
         folder = self.root / "accounts" / account / "personal"
         folder.mkdir(parents=True, exist_ok=True)
@@ -183,6 +202,7 @@ class DesktopMemory(unittest.TestCase):
         source = receipt["source"]
         self.assertRegex(source, r"^m_[0-9a-f]{64}$")
         self.assertEqual(hits["results"], [FACT])
+        self.check_blender(source, calls, present=True)
         self.assertEqual(self.records(op="search", **SEARCH)["hits"][0]["source"], source)
         self.assertEqual(self.records(op="read", source=source)["hit"]["text"], FACT)
         self.assertEqual(self.mcp(op="read", source=source)["hit"]["text"], FACT)
@@ -198,6 +218,7 @@ class DesktopMemory(unittest.TestCase):
         self.assertEqual(calls(), before)
         self.assertEqual(self.mcp(op="read", source=source)["hit"]["text"], FACT)
         self.assertTrue(self.desktop(forget)[0]["ok"])
+        self.check_blender(source, calls, present=False)
         self.assertEqual(self.mcp(op="read", source=second)["hit"]["text"], "Keep blue fill lights")
         self.assertNotIn(FACT, self.desktop(SEARCH)[0]["results"])
         self.assertNotIn(source, [hit["source"] for hit in self.records(op="search", **SEARCH)["hits"]])
@@ -254,6 +275,7 @@ class DesktopMemory(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blender", type=Path, help="optional Blender binary for isolated background SDK reads")
     for name in ("binary", "desktop", "node", "memorycore", "mem0-python"):
         parser.add_argument("--" + name, type=Path, required=name in ("binary", "desktop", "node"))
     options, tests = parser.parse_known_args()

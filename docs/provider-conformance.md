@@ -79,8 +79,8 @@ for a provider was placed in any client environment.
 | TencentDB Agent Memory | Passed with standalone MemoryCore 1.0.2-beta.1, SQLite FTS5 and v3 strict isolation. | No cloud backend, model extraction or external credentials. |
 
 On both providers, the module saved one text fact and returned its opaque
-source. Both independent clients found and read that source. Exact deletion
-from Desktop removed it from all three clients while a second fact survived.
+source. The HTTP records and MCP clients found and read that source. Exact
+deletion from Desktop removed it from those clients while a second fact survived.
 Deleting the second fact via MCP left all searches empty. A different
 account's delete returned 404. A keyword delete returned 400. Neither
 attempt reached the provider. Revoking the workstation mapping returned
@@ -97,14 +97,39 @@ the local result. This verifies a client module running headlessly. It does
 not test the installed Desktop UI, Tauri native HTTP transport, a browser
 view, DCC panels, or the text of any confirmation shown to a user.
 
+### Background Blender read-back
+
+The optional [Blender probe](../tests/e2e/fixtures/blender_memory.py) ran
+inside Blender **5.2.3 LTS** (build `e13b728c6880`, embedded Python 3.13.13)
+on Windows with the same Desktop module and CueMesh binary identified above.
+It used a distinct short-lived identity mapped to the same account, tenant
+and workspace. The expected fact text stayed in the parent test process.
+
+| Backend | After the Desktop save | Fresh Blender process after the Desktop delete |
+| --- | --- | --- |
+| Mem0 OSS with local Qdrant and synthetic embeddings | Provider search found the source and the exact text digest matched | Search excluded the source and the exact read returned 404 |
+| TencentDB Agent Memory with local MemoryCore and SQLite FTS5 | Provider search found the source and the exact text digest matched | Search excluded the source and the exact read returned 404 |
+
+Each launch used a fresh profile, factory startup, disabled auto-execution
+and offline background mode. The script checked its profile paths before
+reading the credential from stdin. It loaded this checkout's unmodified
+Python SDK and made only GET requests to the loopback service. The SDK's
+`token=` option sends two headers, so the fixture uses its internal
+`_exchange` transport with the single Bearer header required for mapped
+identities. Read-only describes the requests. The mapped account retains
+its normal permissions. This exercised the real Blender runtime without a
+panel, rendering or Desktop UI automation.
+
 With the local provider dependencies from the reproduction steps below,
 set `$desktopCheckout` to an unmodified Desktop checkout with its dependencies
-installed. Omit either provider argument to run only the other one.
+installed. Omit either provider argument to run only the other one. Omit
+`--blender` to run the Desktop, HTTP and MCP checks without a DCC host.
 
 ```powershell
 vx python -IB -X utf8 tests/e2e/desktop-memory.py --binary $binary `
   --desktop $desktopCheckout --node $nodeExecutable `
-  --mem0-python $mem0Python --memorycore $memoryCoreDirectory
+  --mem0-python $mem0Python --memorycore $memoryCoreDirectory `
+  --blender 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe'
 ```
 
 ## Plugin hosts
