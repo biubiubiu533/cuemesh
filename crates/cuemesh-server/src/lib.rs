@@ -43,6 +43,7 @@ mod mcp_skills;
 mod memory_provider;
 mod model_api;
 mod multica_feed;
+mod notification;
 mod openmausbot;
 mod personal;
 mod pi_rpc;
@@ -210,6 +211,7 @@ impl std::ops::Deref for AppState {
 struct WecomConnection {
     sender: mpsc::UnboundedSender<Value>,
     reply: Option<WecomReplyContext>,
+    pending_notifications: HashMap<String, tokio::sync::oneshot::Sender<bool>>,
 }
 
 struct WecomReplyContext {
@@ -2744,6 +2746,7 @@ async fn post_message(
 #[derive(Debug, Deserialize)]
 struct CreateTaskRequest {
     agent_id: String,
+    notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -2782,6 +2785,7 @@ async fn create_task(
     {
         return Err(ServerError::InvalidRequest("reserved task source".into()));
     }
+    let mut options = request.options.with_notification(request.notification)?;
     let session = if let Some(session_id) = request.session_id {
         ensure_session(&state, &session_id).await?
     } else {
@@ -2797,7 +2801,6 @@ async fn create_task(
             "session agent does not match task agent".into(),
         ));
     }
-    let mut options = request.options;
     if options.ignore_rate_limit_hold.is_none() {
         options.ignore_rate_limit_hold = request.ignore_rate_limit_hold;
     }
@@ -3333,7 +3336,12 @@ async fn get_run(
             steer::Capability::None
         });
         if task.status == "completed" {
-            run["output"] = json!(run_output(&state, &task).await?);
+            // A team run has a checkpoint and no prompt session of its own.
+            run["output"] = if task.kind == "team" {
+                workflows::view(&state, &task).await?["steps"].take()
+            } else {
+                json!(run_output(&state, &task).await?)
+            };
         }
         return Ok(Json(run));
     }
@@ -7278,6 +7286,7 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
             WecomConnection {
                 sender: sender.clone(),
                 reply: None,
+                pending_notifications: HashMap::new(),
             },
         );
         let mut heartbeat = live_updates::bridge_heartbeat(ping_interval);
@@ -7338,8 +7347,8 @@ async fn handle_wecom_frame(
     frame: Value,
 ) {
     if let Some(errcode) = frame.get("errcode").and_then(Value::as_i64) {
-        if errcode != 0 {
-            return;
+        if let Some(id) = frame.pointer("/headers/req_id").and_then(Value::as_str) {
+            notification::wecom::acknowledge(state, &channel.id, sender, id, errcode == 0).await;
         }
         return;
     }
@@ -7362,6 +7371,10 @@ async fn handle_wecom_frame(
     if super_agent::handle_wecom(state, channel, sender, &frame).await {
         return;
     }
+    let Ok(policy) = notification::channel_policy(channel) else {
+        eprintln!("CueMesh rejected an invalid WeCom notification policy");
+        return;
+    };
     let Ok(is_new) = state
         .store
         .remember_channel_event(&channel.id, event_id)
@@ -7425,21 +7438,55 @@ async fn handle_wecom_frame(
         ));
         return;
     }
-    let _ = sender.send(wecom_response_frame(
-        request_id,
-        &stream_id,
-        acknowledgement,
-        false,
-    ));
+    if !policy.as_ref().is_some_and(|p| p.filters_outcomes()) {
+        let _ = sender.send(wecom_response_frame(
+            request_id,
+            &stream_id,
+            acknowledgement,
+            false,
+        ));
+    }
 
     let state = state.clone();
     let sender = sender.clone();
     let request_id = request_id.to_string();
     let stream_id_for_task = stream_id.clone();
     let key = format!("wecom:{}:{event_id}", channel.id);
+    let channel_id = channel.id.clone();
     tokio::spawn(async move {
-        let output = match enqueue_prompt(&state, &session, &text, "wecom", Some(&key)).await {
-            Ok(task) => await_output(&state, &task).await.ok().flatten(),
+        let mut request = prompt_request(&text, "wecom", Some(&key));
+        request.options.notification = policy;
+        let output = match enqueue_turn(&state, &session, request).await {
+            Ok(task) => {
+                if let Some(policy) = task.notification().filter(|p| p.filters_outcomes()) {
+                    let result = notification::deliver_filtered(
+                        &state,
+                        &task,
+                        &policy,
+                        &channel_id,
+                        |message| {
+                            notification::wecom::send(
+                                &state,
+                                &channel_id,
+                                &sender,
+                                &request_id,
+                                wecom_response_frame(
+                                    &request_id,
+                                    &stream_id_for_task,
+                                    &message,
+                                    true,
+                                ),
+                            )
+                        },
+                    )
+                    .await;
+                    if result.is_err() {
+                        eprintln!("CueMesh could not process WeCom run notifications");
+                    }
+                    return;
+                }
+                await_output(&state, &task).await.ok().flatten()
+            }
             Err(_) => None,
         }
         .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string());
@@ -7528,6 +7575,7 @@ async fn ingest_bridge_event(
     identifier(&event.event_id, "event_id")?;
     identifier(&event.conversation_id, "conversation_id")?;
     validate_prompt(&event.text)?;
+    let policy = notification::channel_policy(channel)?;
 
     let agent_id = channel
         .route
@@ -7544,7 +7592,9 @@ async fn ingest_bridge_event(
         "bridge:{}",
         hex::encode(Sha256::digest(event.event_id.as_bytes()))
     );
-    let run = enqueue_prompt(&state, &session, &event.text, "bridge", Some(&key)).await?;
+    let mut request = prompt_request(&event.text, "bridge", Some(&key));
+    request.options.notification = policy;
+    let run = enqueue_turn(&state, &session, request).await?;
     Ok((StatusCode::ACCEPTED, Json(prompt_run(&run))))
 }
 
@@ -7582,6 +7632,7 @@ async fn accept_channel_event(
     headers: &HeaderMap,
     payload: Value,
 ) -> Result<Json<Value>, ServerError> {
+    let policy = notification::channel_policy(channel)?;
     let event_id = payload
         .get("event_id")
         .or_else(|| payload.get("eventId"))
@@ -7626,7 +7677,9 @@ async fn accept_channel_event(
     let mut run_id = None;
     if reply_pending {
         let key = format!("channel:{}:{event_id}", channel.id);
-        let run = enqueue_prompt(state, &session, &text, &channel.channel_type, Some(&key)).await?;
+        let mut request = prompt_request(&text, &channel.channel_type, Some(&key));
+        request.options.notification = policy;
+        let run = enqueue_turn(state, &session, request).await?;
         run_id = Some(run.id.clone());
         let state = state.clone();
         let channel = channel.clone();
@@ -7658,6 +7711,27 @@ async fn process_http_channel_message(
         return;
     };
     if channel.channel_type != "feishu" {
+        return;
+    }
+    if let Some(policy) = run.notification().filter(|p| p.filters_outcomes()) {
+        let channel = &channel;
+        let payload = &payload;
+        let result = notification::deliver_filtered(
+            &state,
+            &run,
+            &policy,
+            &channel.id,
+            |message| async move {
+                matches!(
+                    send_feishu_reply(channel, payload, &message).await,
+                    Ok(true)
+                )
+            },
+        )
+        .await;
+        if result.is_err() {
+            eprintln!("CueMesh could not process Feishu run notifications");
+        }
         return;
     }
     let Ok(Some(output)) = await_output(&state, &run).await else {
@@ -8309,6 +8383,7 @@ channels:
             WecomConnection {
                 sender,
                 reply: None,
+                pending_notifications: HashMap::new(),
             },
         );
         let guest_state = state.for_account_id("guest").await.unwrap();

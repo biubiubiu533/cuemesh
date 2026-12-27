@@ -318,7 +318,11 @@ pub(crate) async fn set_watcher_enabled(
     append_trace_event(
         &root,
         "watcher",
-        if enabled { "watcher.enabled" } else { "watcher.disabled" },
+        if enabled {
+            "watcher.enabled"
+        } else {
+            "watcher.disabled"
+        },
         &format!(
             "{} watcher '{}'",
             if enabled { "Enabled" } else { "Disabled" },
@@ -407,7 +411,11 @@ pub(crate) async fn run_watcher(
             &root,
             "watcher",
             "watcher.events",
-            &format!("Watcher '{}' emitted {} event(s)", watcher.name, outcome.events.len()),
+            &format!(
+                "Watcher '{}' emitted {} event(s)",
+                watcher.name,
+                outcome.events.len()
+            ),
             json!({ "watcher_id": watcher.id, "events": outcome.events.len() }),
         );
     }
@@ -525,7 +533,10 @@ async fn run_process(watcher: &ScriptWatcherItem) -> Result<String, String> {
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err(format!("watcher script timed out after {}s", watcher.timeout_seconds));
+            return Err(format!(
+                "watcher script timed out after {}s",
+                watcher.timeout_seconds
+            ));
         }
     };
     let stdout = stdout_task.await.unwrap_or_default();
@@ -609,7 +620,12 @@ pub(crate) async fn tick_watchers(state: &AppState, agent_id: &str) {
                         .transpose()
                         .ok()
                         .flatten()
-                        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M").to_string() != key)
+                        .map(|dt| {
+                            dt.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%dT%H:%M")
+                                .to_string()
+                                != key
+                        })
                         .unwrap_or(true)
             }
             None => {
@@ -660,6 +676,7 @@ mod tests {
     fn item() -> ScriptWatcherItem {
         ScriptWatcherItem {
             id: "watch_pr".into(),
+            notification: None,
             name: "PR/CI poll".into(),
             command: "python".into(),
             args: vec!["watcher.py".into()],
@@ -732,7 +749,10 @@ mod tests {
     fn deduplicates_events_by_id() {
         let root = tempfile::tempdir().unwrap();
         let event = json!({"id":"ci-1","event_type":"ci.failed","wake_agent":false});
-        assert_eq!(write_events(root.path(), "watch_pr", &[event.clone()]).len(), 1);
+        assert_eq!(
+            write_events(root.path(), "watch_pr", &[event.clone()]).len(),
+            1
+        );
         assert!(write_events(root.path(), "watch_pr", &[event.clone()]).is_empty());
         assert_eq!(read_events(root.path(), "watch_pr").len(), 1);
     }
@@ -749,7 +769,10 @@ mod tests {
         }
         let events = read_events(root.path(), "watch_pr");
         assert_eq!(events.len(), MAX_LOG_ENTRIES);
-        assert_eq!(events.last().unwrap()["id"], format!("e{}", MAX_LOG_ENTRIES + 9));
+        assert_eq!(
+            events.last().unwrap()["id"],
+            format!("e{}", MAX_LOG_ENTRIES + 9)
+        );
     }
 
     #[test]

@@ -125,7 +125,9 @@ const terminal = (run) => ["completed", "failed", "cancelled"].includes(run.stat
 const psql = (sql) => cli(["exec", database, "psql", "-XAt", "--no-password", "-U", "cuemesh", "-d", "cuemesh", "-c", sql]);
 
 function assertSchemaMigrations() {
-  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}");
+  const expectedVersions = Array.from({ length: 18 }, (_, index) => index + 1);
+  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{" + expectedVersions.join(",") + "}");
+  assert.equal(psql("SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'notify_outcome'"), "1");
   for (const table of ["usage_details", "handoffs", "steer_inputs", "handoff_returns", "handoff_senders", "steer_receipts", "issue_records", "issue_terms", "issue_approval_links"]) {
     assert.equal(psql("SELECT to_regclass('" + table + "')::text"), table);
   }

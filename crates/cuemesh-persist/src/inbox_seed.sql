@@ -10,6 +10,9 @@ WITH candidates AS MATERIALIZED (
         SELECT id FROM messages WHERE session_id=s.id ORDER BY seq DESC, created_at DESC, id DESC LIMIT 1)
     WHERE NOT EXISTS (SELECT 1 FROM inbox_items WHERE id='conversation:' || s.id)
       AND NOT EXISTS (SELECT 1 FROM tasks WHERE session_id=s.id AND source='provider-check')
+      AND NOT EXISTS (
+          SELECT 1 FROM events e JOIN tasks t ON t.id=json_extract(e.data_json,'$.run_id')
+          WHERE e.id='evt_' || m.id AND e.session_id=s.id AND t.notify_outcome IS NOT NULL)
     UNION ALL
     SELECT 'approval:' || a.id, 'approval', s.agent_id, 'approval',
         'Approval ' || a.status, substr(a.summary,1,240),
@@ -24,6 +27,7 @@ WITH candidates AS MATERIALIZED (
         substr(COALESCE(t.last_error,t.prompt),1,240), t.updated_at,
         json_object('team_run_id',t.id,'instance_id',json_extract(t.context_json,'$.instance_id')), 0
     FROM tasks t WHERE t.kind='team' AND t.status IN ('completed','failed')
+      AND COALESCE(t.notify_outcome, 1)=1
       AND NOT EXISTS (SELECT 1 FROM inbox_items WHERE id='run_outcome:' || t.id)
 ), numbered AS MATERIALIZED (
     SELECT *, (SELECT n - 1 FROM inbox_next_revision) + ROW_NUMBER() OVER (ORDER BY updated_at, id) AS rev
