@@ -26,6 +26,7 @@ mod gateway;
 pub use gateway::validate_gateway_registry;
 mod handoff;
 mod harness_runtime;
+mod hotspot_read_state;
 mod images;
 mod inbox;
 mod integrations;

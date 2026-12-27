@@ -136,7 +136,7 @@ impl AccountScope {
         let (schedule_events_tx, _) = tokio::sync::broadcast::channel(128);
         Arc::new(Self {
             account_id: account_id.to_string(),
-            store,
+            store: store.clone(),
             personal_dir_override: None,
             artifact_dir_override: None,
             artifact_store_cache: Arc::new(OnceLock::new()),
@@ -147,7 +147,7 @@ impl AccountScope {
             acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
-            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
+            surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             live_calls: live_call::LiveCallRegistry::default(),
@@ -608,7 +608,7 @@ impl AccountRegistry {
         let (schedule_events_tx, _) = tokio::sync::broadcast::channel(128);
         let scope = Arc::new(AccountScope {
             account_id: account_id.to_string(),
-            store,
+            store: store.clone(),
             personal_dir_override: Some(personal_dir),
             artifact_dir_override: Some(artifact_dir),
             artifact_store_cache: Arc::new(OnceLock::new()),
@@ -619,7 +619,7 @@ impl AccountRegistry {
             acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
-            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
+            surface_bridge: surface_bridge::SurfaceBridgeRegistry::with_store(store),
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             live_calls: live_call::LiveCallRegistry::default(),

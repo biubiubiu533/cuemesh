@@ -96,6 +96,8 @@ token. For a remote host, tunnel the loopback port over SSH or terminate TLS
 at a trusted reverse proxy. Keep the token required and turn off buffering
 for event streams. Run one process per SQLite volume.
 For a separate or managed database, see [PostgreSQL persistence](docs/postgresql.md).
+For account provisioning, isolated runtimes and desktop memory sync, see
+[Running CueMesh for a team](docs/team-container-deployment.md).
 
 Web Chat, the Console, and the API run in the base image. The
 [runtime walkthrough](skills/cuemesh-quickstart/references/first-run.md#start-with-docker-on-a-linux-host)
