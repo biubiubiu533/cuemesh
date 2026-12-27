@@ -1125,10 +1125,18 @@ async fn claude_cli_stdio_stream_open_tool_and_timeout_metadata_behave_accuratel
 
 #[tokio::test]
 async fn claude_cli_and_acp_timeouts_flush_timed_out_command_receipts() {
+    // A cold Node process on Windows can exhaust the 500 ms budget before
+    // reporting its first command. Exercise receipt flushing after startup.
+    let (idle, tool_idle, absolute) = if cfg!(windows) {
+        (10_000, 11_000, 25_000)
+    } else {
+        (500, 1_200, 3_000)
+    };
+
     // Claude CLI real timeout flushes open command as TimedOut (not dropped).
     {
         let dir = tempfile::tempdir().unwrap();
-        let f = StdioFixture::open(dir.path(), 500, 1_200, 3_000).await;
+        let f = StdioFixture::open(dir.path(), idle, tool_idle, absolute).await;
         let task = f
             .enqueue_and_claim("claude", "scenario:claude-cmd-timeout")
             .await;
@@ -1149,7 +1157,7 @@ async fn claude_cli_and_acp_timeouts_flush_timed_out_command_receipts() {
     // ACP real timeout flushes open execute command as TimedOut (not dropped).
     {
         let dir = tempfile::tempdir().unwrap();
-        let f = StdioFixture::open(dir.path(), 500, 1_200, 3_000).await;
+        let f = StdioFixture::open(dir.path(), idle, tool_idle, absolute).await;
         let task = f.enqueue_and_claim("acp", "scenario:acp-cmd-timeout").await;
         let session_id = task.session_id.clone().unwrap();
         execute_task(&f.state, task.clone()).await;
