@@ -1,21 +1,50 @@
 //! Exercise the published notification schema, pending wake outbox and rewind
 //! ledger together. All fixtures are disposable, including the PostgreSQL schema.
-use cuemesh_core::{EventRecord, MessageRecord, SessionRecord, TaskRecord};
+use cuemesh_core::{platform::Principal, EventRecord, MessageRecord, SessionRecord, TaskRecord};
 use cuemesh_persist::{
-    external_wakes::{ExternalEvent, NewExternalBinding},
-    task_checkpoints::{Boundary, RewindRequest},
+    deployment_key,
+    external_wakes::{ExternalEvent, ExternalWakeStore, NewExternalBinding},
+    quota::{Limits, Subject},
+    task_checkpoints::{Boundary, CheckpointStore, RewindRequest},
     work::{EventSource, Workspace},
-    InboxFilter, PersistError, PostgresStore, SqliteStore, Store,
+    InboxFilter, PersistError, PostgresStore, SqliteStore, Store, SyncRole, TenantStorage,
 };
 use serde_json::json;
 
 const AT: &str = "2025-01-01T00:00:00Z";
 const UNTIL: &str = "2025-01-01T00:10:00Z";
-const REMOVE_CHECKPOINTS: &str = "
+// Reconstruct the actual historical prefix, including removal of later
+// non-idempotent ALTERs. Never rewind just the schema version counter.
+const AFTER_WAKES: &str = "
+    DROP TABLE task_dispatch;
+    DROP TABLE request_quotas;
+    DROP INDEX tasks_by_subject;
+    ALTER TABLE tasks DROP COLUMN quota_subject;
+    ALTER TABLE steer_inputs DROP COLUMN quota_subject;
+    ALTER TABLE bot_schedules DROP COLUMN quota_subject;
+    DROP TABLE sync_memory_inbox;
+    DROP TABLE sync_memory_records;
+    DROP TABLE sync_memory_private;
+    DROP TABLE sync_memory_binding;
+    DROP TABLE run_questions;
+    DROP TABLE run_takeovers;
+    DROP TABLE run_controls;
+    DROP TABLE user_task_actions;
+    DROP TABLE live_control_receipts;
+    DROP TABLE user_task_calls;
+    DROP TABLE user_task_aliases;
+    DROP TABLE user_task_runs;
+    DROP TABLE user_task_events;
+    DROP TABLE user_tasks;
     DROP TABLE task_rewinds;
     DROP TABLE task_step_receipts;
     DROP TABLE task_checkpoints;
     DROP TABLE task_checkpoint_bindings;";
+const POSTGRES_CATALOGS: &str = "
+    DROP TABLE tool_artifact_comments, tool_artifact_kv, tool_artifact_versions, tool_artifacts;
+    DROP TABLE artifact_comments, artifact_kv, artifact_versions, artifacts;
+    DROP TABLE cuemesh_sqlite_import;
+    DROP INDEX messages_search;";
 
 fn binding(id: &str) -> NewExternalBinding {
     NewExternalBinding {
@@ -63,13 +92,14 @@ async fn seed_notification(db: &dyn Store) {
     })
     .await
     .unwrap();
-    let task: TaskRecord = serde_json::from_value(json!({
+    let mut task: TaskRecord = serde_json::from_value(json!({
         "id":"origin","kind":"prompt","source":"schedule","session_id":"session",
         "thread_id":"session","agent_id":"artist","status":"queued","prompt":"render",
         "attempts":0,"max_attempts":1,"run_after":AT,"created_at":AT,"updated_at":AT,
         "options_json":json!({"notification":"silent"}).to_string(),
     }))
     .unwrap();
+    task.deployment_admission = Some(json!({"artist":{"version":"original"}}));
     db.enqueue_task(&task, None).await.unwrap();
 }
 
@@ -80,7 +110,7 @@ async fn seed_wake(db: &dyn Store) {
     assert_eq!(db.receive_external_event(event("job-1")).await.unwrap(), 1);
 }
 
-async fn check_rewind(db: &dyn Store) {
+async fn prepare_report(db: &dyn Store) -> (TaskRecord, RewindRequest) {
     db.migrate().await.unwrap();
     assert_eq!(db.external_bindings("origin").await.unwrap().len(), 2);
     let mut original = db
@@ -148,7 +178,7 @@ async fn check_rewind(db: &dyn Store) {
     assert_eq!(cps[1].event_id.as_deref(), Some("approval"));
     assert_eq!(cps[2].receipts[0]["message_id"], output.id);
     let pending = db.pending_external_wakes().await.unwrap().pop().unwrap();
-    let report: TaskRecord = serde_json::from_value(json!({
+    let mut report: TaskRecord = serde_json::from_value(json!({
         "id":"report","kind":"prompt","source":"handoff_wake","session_id":"session",
         "thread_id":"session","agent_id":"artist","status":"queued","prompt":"render complete",
         "attempts":0,"max_attempts":1,"run_after":AT,"created_at":AT,"updated_at":AT,
@@ -157,6 +187,7 @@ async fn check_rewind(db: &dyn Store) {
             "external_binding_id":pending.binding_id,"parent_run_id":"origin"}}
     }))
     .unwrap();
+    report.deployment_admission = Some(json!({"artist":{"version":"report"}}));
     assert!(db
         .admit_external_wake(&pending, &report, "fixture")
         .await
@@ -168,9 +199,27 @@ async fn check_rewind(db: &dyn Store) {
         new_run_id: "rewind_done".into(),
         at: AT.into(),
     };
+    (report, command)
+}
+
+async fn check_rewind(db: &dyn Store) {
+    let (_, command) = prepare_report(db).await;
+    let inbox = || {
+        db.inbox_page(InboxFilter {
+            limit: 50,
+            ..Default::default()
+        })
+    };
     let receipt = db.rewind_task(command.clone()).await.unwrap();
     assert_eq!(receipt.status, "completed");
     assert_eq!(db.rewind_task(command).await.unwrap(), receipt);
+    let ledger = db
+        .settings(&deployment_key(&receipt.attempt_id))
+        .await
+        .unwrap()
+        .1;
+    assert_eq!(ledger["snapshots"]["artist"]["version"], "original");
+    assert_eq!(ledger["attempts"], json!([]));
     assert_eq!(
         db.get_task("origin").await.unwrap().unwrap().status,
         "completed"
@@ -204,8 +253,93 @@ async fn check_rewind(db: &dyn Store) {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable non-bypass PostgreSQL schema"]
+async fn postgres_import_keeps_wakes_rewinds_and_sync() {
+    let owner = Principal {
+        tenant_id: "studio".into(),
+        subject_id: "author".into(),
+        ..Principal::local_owner()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scheduler.db");
+    let local = SqliteStore::open(&path).unwrap();
+    local.migrate().await.unwrap();
+    local
+        .set_sync_role(SyncRole::Node, Some("https://hub.invalid"))
+        .await
+        .unwrap();
+    Subject::authenticated(&owner)
+        .unwrap()
+        .scope(seed_notification(&local))
+        .await;
+    seed_wake(&local).await;
+    let (report, command) = prepare_report(&local).await;
+    let records = local.outbox_batch(0, 100).await.unwrap();
+    drop(local);
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let root = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
+    root.validate_role().unwrap();
+    root.migrate().await.unwrap();
+    let db = root.for_principal(&owner).await.unwrap();
+    let imported = db.import_sqlite(&path).await.unwrap();
+    assert_eq!(imported.tables["external_bindings"], 2);
+    assert_eq!(imported.tables["external_event_receipts"], 1);
+    assert_eq!(imported.tables["task_checkpoints"], 3);
+    assert_eq!(db.outbox_batch(0, 100).await.unwrap(), records);
+    assert!(root.external_bindings("origin").await.unwrap().is_empty());
+    assert!(root.pending_external_wakes().await.unwrap().is_empty());
+    assert_eq!(db.receive_external_event(event("job-1")).await.unwrap(), 1);
+    assert!(db.pending_external_wakes().await.unwrap().is_empty());
+    let (mut wake, subject) = db
+        .claim_scheduled(
+            AT,
+            UNTIL,
+            "worker",
+            &[],
+            Some(Limits { tenant: 1, user: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.id, report.id);
+    assert_eq!(wake.deployment_admission, report.deployment_admission);
+    assert_eq!(subject.as_str(), "author");
+    assert!(subject.scope(root.get_task("origin")).await.is_err());
+    wake.status = "completed".into();
+    wake.completed_at = Some(AT.into());
+    db.finish_claimed_task(&wake, None, None).await.unwrap();
+    let done = db.rewind_task(command.clone()).await.unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(db.rewind_task(command).await.unwrap(), done);
+    assert_eq!(db.list_messages("session").await.unwrap().len(), 2);
+    let records = db.outbox_batch(0, 100).await.unwrap();
+    for id in ["origin", "report", "rewind_done"] {
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.kind == "run.receipt" && r.key == id)
+                .count(),
+            1
+        );
+    }
+    let page = db
+        .inbox_page(InboxFilter {
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["kind"] == "approval"));
+    assert!(root.task_checkpoints("origin", 0, 10).await.is_err());
+}
+
+#[tokio::test]
 async fn sqlite_scheduler_upgrade_and_rewind() {
-    const LATEST: i64 = 8;
+    const LATEST: i64 = SqliteStore::SCHEMA_VERSION as i64;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scheduler.sqlite");
     let db = SqliteStore::open(&path).unwrap();
@@ -218,7 +352,7 @@ async fn sqlite_scheduler_upgrade_and_rewind() {
             .unwrap()
     };
     assert_eq!(version(), LATEST);
-    raw.execute_batch(REMOVE_CHECKPOINTS).unwrap();
+    raw.execute_batch(AFTER_WAKES).unwrap();
     raw.execute_batch(
         "DROP TABLE external_event_receipts; DROP TABLE external_bindings;
         PRAGMA user_version=4;",
@@ -229,7 +363,7 @@ async fn sqlite_scheduler_upgrade_and_rewind() {
     assert_eq!(version(), LATEST);
     seed_wake(&db).await;
     drop(db);
-    raw.execute_batch(REMOVE_CHECKPOINTS).unwrap();
+    raw.execute_batch(AFTER_WAKES).unwrap();
     raw.execute_batch("PRAGMA user_version=5;").unwrap();
     check_rewind(&SqliteStore::open(&path).unwrap()).await;
     assert_eq!(version(), LATEST);
@@ -242,7 +376,8 @@ fn postgres_scheduler_upgrade_and_rewind() {
     let schema = format!("scheduler_{}", std::process::id());
     let mut raw = postgres::Client::connect(&dsn, postgres::NoTls).unwrap();
     raw.batch_execute(&format!(
-        "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+        "CREATE SCHEMA {schema}; SET search_path TO {schema};
+         SET cuemesh.tenant_schema TO '{schema}'"
     ))
     .unwrap();
     let mut url = url::Url::parse(&dsn).unwrap();
@@ -259,7 +394,7 @@ fn postgres_scheduler_upgrade_and_rewind() {
             rows.iter()
                 .map(|row| row.get::<_, i64>(0))
                 .collect::<Vec<_>>(),
-            (1..=22).collect::<Vec<_>>()
+            (1..=PostgresStore::SCHEMA_VERSION as i64).collect::<Vec<_>>()
         );
     };
     let connect =
@@ -269,7 +404,8 @@ fn postgres_scheduler_upgrade_and_rewind() {
     current(&mut raw);
     futures_executor::block_on(seed_notification(&db));
     drop(db);
-    raw.batch_execute(REMOVE_CHECKPOINTS).unwrap();
+    raw.batch_execute(POSTGRES_CATALOGS).unwrap();
+    raw.batch_execute(AFTER_WAKES).unwrap();
     raw.batch_execute(
         "DROP TABLE external_event_receipts; DROP TABLE external_bindings;
         DELETE FROM cuemesh_schema_migrations WHERE version>18;",
@@ -280,7 +416,8 @@ fn postgres_scheduler_upgrade_and_rewind() {
     current(&mut raw);
     futures_executor::block_on(seed_wake(&db));
     drop(db);
-    raw.batch_execute(REMOVE_CHECKPOINTS).unwrap();
+    raw.batch_execute(POSTGRES_CATALOGS).unwrap();
+    raw.batch_execute(AFTER_WAKES).unwrap();
     raw.batch_execute("DELETE FROM cuemesh_schema_migrations WHERE version>19;")
         .unwrap();
     futures_executor::block_on(check_rewind(&connect()));

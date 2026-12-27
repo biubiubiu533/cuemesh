@@ -34,8 +34,8 @@ pub(super) fn insert_task_row(
 ) -> Result<(), PersistError> {
     connection.execute(
         &format!(
-            "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23)"
+            "INSERT INTO tasks({TASK_COLUMNS}, notify_outcome, quota_subject) VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23, ?24)"
         ),
         params![
             task.id,
@@ -60,7 +60,8 @@ pub(super) fn insert_task_row(
             task.options_json,
             task.context,
             task.waiting_reason,
-            notification::outcome(connection, task, None)?
+            notification::outcome(connection, task, None)?,
+            quota::Subject::current().as_str()
         ],
     )?;
     deployment::admit(connection, task)?;

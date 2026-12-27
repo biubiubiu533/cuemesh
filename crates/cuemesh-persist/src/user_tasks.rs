@@ -15,7 +15,7 @@ mod query;
 mod tests;
 pub use actions::{Action, ActionChange, ActionState, NewAction};
 pub(crate) use journal::{
-    on_activity, on_followup, on_reconciliation, on_run_event, on_steer, register,
+    on_activity, on_followup, on_reconciliation, on_rewind, on_run_event, on_steer, register,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

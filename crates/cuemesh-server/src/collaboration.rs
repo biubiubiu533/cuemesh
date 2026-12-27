@@ -14,11 +14,26 @@ pub(super) fn routes() -> Router<AppState> {
             get(reconciliation_receipt).post(acknowledge),
         )
         .route("/api/v1/feed", get(list_feed).post(append_feed))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+}
+
+/// PostgreSQL accounts have their own guarded memory namespace. Keep the
+/// existing instance-owner gate for local SQLite installations.
+pub(super) fn memory_routes(state: &AppState) -> Router<AppState> {
+    let routes = Router::new()
         .route("/api/v1/agents/{id}/memory", post(remember))
         .route("/api/v1/agents/{id}/memory/hot", get(hot))
         .route("/api/v1/agents/{id}/memory/{memory_id}", delete(forget))
         // Large enough even for JSON escapes in every bounded text field.
-        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(DefaultBodyLimit::max(32 * 1024));
+    if state.store.tenants().is_some() {
+        routes
+    } else {
+        routes.route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_instance_owner,
+        ))
+    }
 }
 
 /// Checked before request extraction and conditional responses. As on the work
@@ -51,7 +66,7 @@ pub(super) async fn require_instance_owner(
 
 // A logical namespace, not necessarily a currently installed manifest. This
 // keeps explicit memories accessible after an agent goes offline/is removed.
-fn agent_namespace(id: &str) -> Result<(), ServerError> {
+pub(super) fn agent_namespace(id: &str) -> Result<(), ServerError> {
     if id.is_empty()
         || id.len() > 256
         || id.trim() != id
@@ -162,7 +177,7 @@ async fn append_feed(
 }
 
 async fn remember(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<NewMemory>,
 ) -> Result<Json<AgentMemory>, ServerError> {
@@ -171,7 +186,7 @@ async fn remember(
 }
 
 async fn forget(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((id, memory_id)): Path<(String, i64)>,
 ) -> Result<StatusCode, ServerError> {
     agent_namespace(&id)?;
@@ -195,7 +210,10 @@ struct HotQuery {
 fn hot_etag(state: &AppState, id: &str, limit: usize, revision: i64) -> String {
     // Restoring a database starts a new instance. Agent ID never enters a raw
     // header; limits and agent namespaces cannot accidentally share validators.
-    let digest = Sha256::digest(format!("{}\0{id}\0{limit}\0{revision}", state.instance_id));
+    let digest = Sha256::digest(format!(
+        "{}\0{}\0{id}\0{limit}\0{revision}",
+        state.instance_id, state.account_id
+    ));
     format!("\"hot-{}\"", hex::encode(digest))
 }
 
@@ -226,7 +244,7 @@ fn hot_response(etag: String, body: impl IntoResponse) -> Response {
 }
 
 async fn hot(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<HotQuery>,
     headers: HeaderMap,

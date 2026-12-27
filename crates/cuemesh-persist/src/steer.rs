@@ -106,9 +106,9 @@ fn insert(tx: &Connection, run: &str, key: &str, input: &SteerInput) -> Result<(
         return Err(PersistError::InvalidInput("invalid initial input state"));
     }
     tx.execute(
-        "INSERT INTO steer_inputs(run_id,seq,input_id,key_hash,content,state,created_at)
-        SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4,?5,?6 FROM steer_inputs WHERE run_id=?1",
-        params![run, input.id, key, input.content, input.state, now()],
+        "INSERT INTO steer_inputs(run_id,seq,input_id,key_hash,content,state,created_at,quota_subject)
+        SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4,?5,?6,?7 FROM steer_inputs WHERE run_id=?1",
+        params![run, input.id, key, input.content, input.state, now(), quota::Subject::current().as_str()],
     )?;
     if let Some(fingerprint) = &input.fingerprint {
         tx.execute(
@@ -149,6 +149,8 @@ pub(super) fn submit_in(
         input.state = "next_turn".into();
     }
     insert(tx, run, key, &input)?;
+    // Only user corrections update the request summary. The dispatcher
+    // also uses insert() for its own generated coordination prompts.
     user_tasks::on_steer(tx, run, &input)?;
     Ok(Some(input))
 }
@@ -380,7 +382,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
     )? {
         return Ok(());
     }
-    let pending = tx.prepare("SELECT i.run_id,i.input_id,i.content FROM steer_inputs i
+    let pending = tx.prepare("SELECT i.run_id,i.input_id,i.content,i.quota_subject FROM steer_inputs i
         JOIN tasks t ON t.id=i.run_id JOIN sessions s ON s.id=t.session_id
         WHERE i.state IN ('queued','next_turn') AND t.status IN ('completed','failed') AND s.status='open'
         AND NOT EXISTS (SELECT 1 FROM tasks f WHERE f.session_id=t.session_id AND f.status IN ('failed','cancelled')
@@ -389,9 +391,9 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
             AND (prev.state IN ('queued','sending','starting','next_turn') OR (prev.state='scheduled' AND EXISTS
                (SELECT 1 FROM tasks child WHERE child.id='run_steer_' || prev.input_id AND child.status NOT IN ('completed','failed','cancelled')))))
         ORDER BY i.created_at,i.seq LIMIT 32")?
-        .query_map(params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<String>(2)?)))?
+        .query_map(params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<String>(2)?,r.get::<String>(3)?)))?
         .collect::<Result<Vec<_>,_>>()?;
-    for (parent, id, content) in pending {
+    for (parent, id, content, subject) in pending {
         let original = turns::task_by_id(tx, &parent)?
             .ok_or_else(|| PersistError::NotFound(parent.clone()))?;
         let old = original.context.as_ref().and_then(|c| c.get("attrs"));
@@ -456,14 +458,18 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
             }
             Err(error) => return Err(error),
         }
-        turns::admit_new(
-            tx,
-            &task,
-            Some(&Admission {
-                parent: Some((parent.clone(), REQUEST_CANCEL.into())),
-                ..Default::default()
-            }),
-        )?;
+        // The scheduler may promote this input after a restart or while a
+        // different user is active. Preserve the original submitter.
+        quota::Subject::restored(subject).sync_scope(|| {
+            turns::admit_new(
+                tx,
+                &task,
+                Some(&Admission {
+                    parent: Some((parent.clone(), REQUEST_CANCEL.into())),
+                    ..Default::default()
+                }),
+            )
+        })?;
         user_tasks::on_followup(tx, &parent, &task, &id)?;
         tx.execute(
             "UPDATE steer_inputs SET state='scheduled' WHERE input_id=?1",

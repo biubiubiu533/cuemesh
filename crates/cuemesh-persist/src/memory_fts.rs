@@ -9,6 +9,8 @@ use cuemesh_core::MessageRecord;
 use rusqlite::params;
 use serde_json::{json, Value};
 
+mod postgres;
+
 const MAX_READ_LIMIT: usize = 200;
 const MAX_SQL_ROWS: usize = 200;
 const MAX_CELL_BYTES: usize = 4096;
@@ -352,56 +354,37 @@ pub(crate) fn search_messages_fts(
         return Ok(hits);
     }
 
-    // PostgreSQL backend: use ILIKE search (universal for ASCII + CJK).
-    let pattern = format!("%{trimmed}%");
-    let rows = if let Some(sid) = session_id {
-        let mut stmt = connection.prepare(
+    // The schema-local GIN index covers word matches. Retain the substring
+    // fallback for identifiers and scripts without word boundaries.
+    for predicate in [
+        "to_tsvector('simple', content) @@ plainto_tsquery('simple', ?1)",
+        "strpos(lower(content), lower(?1)) > 0",
+    ] {
+        let mut stmt = connection.prepare(&format!(
             "SELECT id, session_id, seq, role, content, created_at, context_json
-             FROM messages
-             WHERE session_id = ?1 AND content ILIKE ?2
-             ORDER BY seq DESC
-             LIMIT ?3",
-        )?;
-        stmt.query_map(params![sid, pattern, limit], |row| {
-            let content: String = row.get(4)?;
-            let ctx: Option<String> = row.get(6)?;
-            Ok(MemorySearchHit {
-                message_id: row.get(0)?,
-                session_id: row.get(1)?,
-                seq: row.get(2)?,
-                role: row.get(3)?,
-                snippet: clip_snippet(&content, trimmed),
-                created_at: row.get(5)?,
-                score: 1.0,
-                origin_node_id: extract_origin_node_id(ctx),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-    } else {
-        let mut stmt = connection.prepare(
-            "SELECT id, session_id, seq, role, content, created_at, context_json
-             FROM messages
-             WHERE content ILIKE ?1
-             ORDER BY created_at DESC, seq DESC
-             LIMIT ?2",
-        )?;
-        stmt.query_map(params![pattern, limit], |row| {
-            let content: String = row.get(4)?;
-            let ctx: Option<String> = row.get(6)?;
-            Ok(MemorySearchHit {
-                message_id: row.get(0)?,
-                session_id: row.get(1)?,
-                seq: row.get(2)?,
-                role: row.get(3)?,
-                snippet: clip_snippet(&content, trimmed),
-                created_at: row.get(5)?,
-                score: 1.0,
-                origin_node_id: extract_origin_node_id(ctx),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-    };
-    Ok(rows)
+             FROM messages WHERE (?2::text IS NULL OR session_id = ?2) AND {predicate}
+             ORDER BY created_at DESC, seq DESC LIMIT ?3"
+        ))?;
+        let hits = stmt
+            .query_map(params![trimmed, session_id, limit], |row| {
+                let content: String = row.get(4)?;
+                Ok(MemorySearchHit {
+                    message_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    role: row.get(3)?,
+                    snippet: clip_snippet(&content, trimmed),
+                    created_at: row.get(5)?,
+                    score: 1.0,
+                    origin_node_id: extract_origin_node_id(row.get(6)?),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// The authorized context search projection contains no raw context or event data.
@@ -748,6 +731,8 @@ pub fn validate_readonly_memory_sql(raw: &str) -> Result<String, &'static str> {
         }
     }
     const FORBIDDEN_TABLES: &[&str] = &[
+        "REQUEST_QUOTAS",
+        "TASK_DISPATCH",
         "WORKSPACE_SETTINGS",
         "GRANTS",
         "WORK_GRANTS",
@@ -760,6 +745,7 @@ pub fn validate_readonly_memory_sql(raw: &str) -> Result<String, &'static str> {
         if FORBIDDEN_TABLES.contains(&tok.as_str())
             || tok.starts_with("RECALL_")
             || tok.starts_with("CONTEXT_TEXT_")
+            || tok.starts_with("SYNC_MEMORY_")
         {
             return Err("Query references a restricted table outside the memory event log");
         }
@@ -767,7 +753,7 @@ pub fn validate_readonly_memory_sql(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
-/// Execute a validated read-only SQL query against the local SQLite memory event log.
+/// Execute a validated read-only SQL query within the active account.
 pub(crate) fn query_memory_readonly(
     connection: &db::Connection,
     sql: &str,
@@ -776,9 +762,7 @@ pub(crate) fn query_memory_readonly(
     let clean_sql = validate_readonly_memory_sql(sql).map_err(PersistError::Conflict)?;
     let max_rows = limit.clamp(1, MAX_SQL_ROWS);
     let Some(sqlite) = connection.sqlite() else {
-        return Err(PersistError::Conflict(
-            "Ad-hoc read-only SQL memory queries are currently supported on the local SQLite store; use memory_search or memory_read on PostgreSQL.",
-        ));
+        return postgres::query(connection, &clean_sql, max_rows);
     };
 
     let mut stmt = sqlite.prepare(&clean_sql)?;
@@ -850,6 +834,9 @@ mod tests {
             "recall_memory_fts",
             "context_text_keys",
             "context_text_fts_idx",
+            "sync_memory_records",
+            "sync_memory_binding",
+            "sync_memory_inbox",
         ] {
             let statement = format!("SELECT * FROM {table}");
             assert!(validate_readonly_memory_sql(&statement).is_err(), "{table}");

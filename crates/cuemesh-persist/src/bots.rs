@@ -309,19 +309,22 @@ pub(super) fn save_schedule(
         .map(serde_json::to_string)
         .transpose()?;
     let start = config.start_at_unix.unwrap_or_default();
+    // The authenticated editor is responsible for future firings. No field
+    // in the public schedule document can set or impersonate this identity.
+    let editor = quota::Subject::current();
     let changed = if schedule.revision == 0 {
         transaction.execute(
-            "INSERT INTO bot_schedules(id, bot_id, revision, interval_seconds, start_at, enabled, next_run_at, calendar_json, notification_json)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(bot_id, id) DO NOTHING",
-            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, notification],
+            "INSERT INTO bot_schedules(id, bot_id, revision, interval_seconds, start_at, enabled, next_run_at, calendar_json, notification_json, quota_subject)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(bot_id, id) DO NOTHING",
+            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, notification, editor.as_str()],
         )?
     } else {
         transaction.execute(
             "UPDATE bot_schedules SET revision=revision+1,
              next_run_at=CASE WHEN interval_seconds=?3 AND start_at=?4 AND calendar_json IS NOT DISTINCT FROM ?7 THEN next_run_at ELSE ?6 END,
-             interval_seconds=?3, start_at=?4, enabled=?5, calendar_json=?7, notification_json=?8
+             interval_seconds=?3, start_at=?4, enabled=?5, calendar_json=?7, notification_json=?8, quota_subject=?10
              WHERE id=?1 AND bot_id=?2 AND revision=?9",
-            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, notification, schedule.revision],
+            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, notification, schedule.revision, editor.as_str()],
         )?
     };
     if changed == 0 {
@@ -363,21 +366,24 @@ pub(super) fn dispatch(
     task: Result<&TaskRecord, &str>,
 ) -> Result<(), PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = transaction.execute(
+    let subject = transaction.query_row(
         "UPDATE bot_schedules SET next_run_at=?1, last_error=?2
          WHERE bot_id=?3 AND id=?4 AND revision=?5 AND next_run_at=?6 AND enabled=1
-           AND EXISTS(SELECT 1 FROM bots WHERE id=?3 AND revision=?7 AND CAST(json_extract(config,'$.enabled') AS TEXT) IN ('1', 'true'))",
+           AND EXISTS(SELECT 1 FROM bots WHERE id=?3 AND revision=?7 AND CAST(json_extract(config,'$.enabled') AS TEXT) IN ('1', 'true'))
+         RETURNING quota_subject",
         params![next_run, task.as_ref().err(), bot.id, schedule.id, schedule.revision, schedule.next_run_at_unix,
             bot.revision],
-    )?;
-    if let (1, Ok(task)) = (changed, task) {
+        |r| r.get::<String>(0),
+    ).optional()?;
+    if let (Some(subject), Ok(task)) = (subject, task) {
         let busy = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM bot_schedules s JOIN tasks t ON t.id=s.last_run_id
              WHERE s.bot_id=?1 AND s.id=?2 AND t.status IN ('queued','running','retry_wait','cancel_requested'))",
             params![bot.id, schedule.id], |row| row.get::<bool>(0),
         )?;
         if !busy {
-            turns::insert_task(&transaction, task)?;
+            quota::Subject::restored(subject)
+                .sync_scope(|| turns::insert_task(&transaction, task))?;
             transaction.execute(
                 "UPDATE bot_schedules SET last_run_id=?3 WHERE bot_id=?1 AND id=?2",
                 params![bot.id, schedule.id, task.id],

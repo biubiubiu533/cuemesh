@@ -109,21 +109,7 @@ pub struct ArtifactManifest {
 /// Viewer comment or sign-off annotation attached either to a CueMesh interactive
 /// artifact (`target_kind = "artifact"`) or overlaid non-destructively onto an
 /// immutable `dcc-mcp-core#3069` Gateway review (`target_kind = "gateway_review"`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ArtifactComment {
-    pub id: String,
-    pub target_kind: String,
-    pub target_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<i64>,
-    pub author: String,
-    pub surface: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub anchor: Option<Value>,
-    pub body: String,
-    pub status: String,
-    pub created_at: String,
-}
+pub use cuemesh_persist::artifact_catalog::Comment as ArtifactComment;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CreateCommentRequest {

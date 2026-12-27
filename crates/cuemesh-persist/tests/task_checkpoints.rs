@@ -1,8 +1,11 @@
 //! Exercise the same claim/dispatch/recovery paths against both relational stores.
-use cuemesh_core::{EventRecord, MessageRecord, SessionRecord, TaskRecord};
+use cuemesh_core::{platform::Principal, EventRecord, MessageRecord, SessionRecord, TaskRecord};
 use cuemesh_persist::{
+    deployment_key,
+    quota::{Limits, Subject},
     task_checkpoints::{Boundary, CheckpointStore, RewindRequest, RuntimeBinding, HELD},
-    PersistError, PostgresStore, SqliteStore, Store,
+    user_tasks::{Intent, Registration},
+    PersistError, PostgresStore, SqliteStore, Store, TenantStorage,
 };
 use serde_json::{json, Value};
 
@@ -10,6 +13,18 @@ const AT: &str = "2026-01-01T00:00:00Z";
 const LATER: &str = "2026-01-01T00:00:01Z";
 const END: &str = "2026-01-01T00:01:00Z";
 const AFTER: &str = "2026-01-01T00:03:00Z";
+
+fn actor(id: &str) -> Subject {
+    Subject::authenticated(&Principal {
+        subject_id: id.into(),
+        ..Principal::local_owner()
+    })
+    .unwrap()
+}
+
+fn snapshots() -> Value {
+    json!({"agent":{"deployment":"pinned","version":4}})
+}
 
 fn prompt(id: &str) -> TaskRecord {
     serde_json::from_value(json!({
@@ -82,7 +97,26 @@ fn progress(task: &TaskRecord, kind: &str, id: &str) -> EventRecord {
 }
 
 async fn running_prompt(db: &dyn Store) -> TaskRecord {
-    db.enqueue_task(&prompt("original"), None).await.unwrap();
+    let mut run = prompt("original");
+    run.deployment_admission = Some(snapshots());
+    actor("author")
+        .scope(db.admit_request(
+            &run,
+            None,
+            &Default::default(),
+            Registration {
+                intent: Intent::New,
+                summary: "Checkpoint".into(),
+                summary_supplied: true,
+                target_id: None,
+                target_alias: None,
+                alias: None,
+                call_id: None,
+                source_digest: None,
+            },
+        ))
+        .await
+        .unwrap();
     let task = claim(db, AT).await;
     db.bind_checkpoint_runtime(&task, AT, binding())
         .await
@@ -133,9 +167,27 @@ async fn verify_prompt(db: &dyn Store) {
         Err(PersistError::NotFound(_))
     ));
     let cmd = request(&old.id, &cp.checkpoint_id, "first");
-    let result = db.rewind_task(cmd.clone()).await.unwrap();
+    let result = actor("reviewer")
+        .scope(db.rewind_task(cmd.clone()))
+        .await
+        .unwrap();
     assert_eq!(result.previous_attempt_id, old.id);
     assert_eq!(result.status, HELD);
+    let ledger = db
+        .settings(&deployment_key(&result.attempt_id))
+        .await
+        .unwrap()
+        .1;
+    assert_eq!(ledger["snapshots"], snapshots());
+    assert_eq!(ledger["attempts"], json!([]));
+    let request_task = db.task_for_run(&result.attempt_id).await.unwrap().unwrap();
+    assert_eq!(request_task.id, "ut_original");
+    assert_eq!(request_task.blocker.as_deref(), Some(HELD));
+    let held = db.user_task(&request_task.id).await.unwrap();
+    assert!(held
+        .runs
+        .iter()
+        .any(|run| run.run_id == result.attempt_id && run.needs_reconciliation));
     assert_eq!(result.reason.as_deref(), Some("unconfirmed_effect"));
     assert_eq!(db.rewind_task(cmd.clone()).await.unwrap(), result);
     assert!(matches!(
@@ -187,7 +239,27 @@ async fn verify_prompt(db: &dyn Store) {
             .await
             .unwrap()
     );
-    let replacement = claim(db, LATER).await;
+    let journal = db.user_task("ut_original").await.unwrap();
+    assert_eq!(journal.runs.len(), 2);
+    assert!(journal.runs.iter().all(|run| !run.needs_reconciliation));
+    assert_eq!(journal.task.last_run_id, result.attempt_id);
+    assert!(journal.task.blocker.is_none());
+    for kind in ["rewind", "rewind_reconciled"] {
+        assert_eq!(journal.history.iter().filter(|e| e.kind == kind).count(), 1);
+    }
+    let (replacement, subject) = db
+        .claim_scheduled(
+            LATER,
+            END,
+            "worker",
+            &[],
+            Some(Limits { tenant: 2, user: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(subject.as_str(), "author");
+    assert_eq!(replacement.deployment_admission, Some(snapshots()));
     assert_eq!(replacement.id, result.attempt_id);
     assert_eq!(replacement.attempts, 1);
     assert_eq!(
@@ -351,6 +423,122 @@ async fn sqlite_team_restores_only_the_selected_prefix() {
     verify_team(&SqliteStore::open_memory().unwrap()).await;
 }
 
+async fn held_team(db: &dyn Store) -> RewindRequest {
+    db.migrate().await.unwrap();
+    let mut task = workflow();
+    task.deployment_admission = Some(snapshots());
+    actor("author")
+        .scope(db.enqueue_task(&task, None))
+        .await
+        .unwrap();
+    let team = claim(db, AT).await;
+    db.bind_checkpoint_runtime(&team, AT, binding())
+        .await
+        .unwrap();
+    let step = json!({"id":"a","agent_id":"agent","request_id":"receipt-a","output":"kept"});
+    for (revision, active) in [(0, false), (1, true)] {
+        db.checkpoint_team_task(&team, AT, revision, state(vec![step.clone()], active))
+            .await
+            .unwrap();
+    }
+    let cp = &db
+        .task_checkpoints("team", 0, 20)
+        .await
+        .unwrap()
+        .checkpoints[0];
+    let cmd = request("team", &cp.checkpoint_id, "held");
+    let held = actor("reviewer")
+        .scope(db.rewind_task(cmd.clone()))
+        .await
+        .unwrap();
+    assert_eq!(held.status, HELD);
+    cmd
+}
+
+async fn resume_team(db: &dyn Store, cmd: RewindRequest) {
+    let saved = db.rewind_task(cmd.clone()).await.unwrap();
+    assert_eq!(saved.status, HELD);
+    assert_eq!(
+        db.settings("team-run:rewind_held").await.unwrap().1["results"][0]["output"],
+        "kept"
+    );
+    db.reconcile_rewind(&saved.attempt_id, &cmd.checkpoint_id, LATER)
+        .await
+        .unwrap();
+    let (next, subject) = db
+        .claim_scheduled(
+            LATER,
+            END,
+            "replacement",
+            &[],
+            Some(Limits { tenant: 1, user: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(subject.as_str(), "author");
+    assert_eq!(next.deployment_admission, Some(snapshots()));
+    assert_eq!(next.id, saved.attempt_id);
+    assert_eq!(
+        db.settings(&deployment_key(&next.id)).await.unwrap().1["attempts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Rewind to the same first step after release with no new side effects.
+    // The selected source is still the initial attempt.
+    let cmd = request("team", &cmd.checkpoint_id, "again");
+    let reviewer = Subject::authenticated(&Principal {
+        tenant_id: "team".into(),
+        subject_id: "reviewer".into(),
+        ..Principal::local_owner()
+    })
+    .unwrap();
+    let again = reviewer.scope(db.rewind_task(cmd)).await.unwrap();
+    assert_eq!(
+        db.settings(&deployment_key(&again.attempt_id))
+            .await
+            .unwrap()
+            .1["snapshots"],
+        snapshots()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_rewind_preserves_origin_admission() {
+    let db = SqliteStore::open_memory().unwrap();
+    let command = held_team(&db).await;
+    resume_team(&db, command).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable non-bypass PostgreSQL schema"]
+async fn postgres_import_keeps_held_team_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("team.db");
+    let source = SqliteStore::open(&path).unwrap();
+    let command = held_team(&source).await;
+    drop(source);
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let root = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
+    root.validate_role().unwrap();
+    root.migrate().await.unwrap();
+    let db = root
+        .for_principal(&Principal {
+            tenant_id: "team".into(),
+            ..Principal::local_owner()
+        })
+        .await
+        .unwrap();
+    let report = db.import_sqlite(&path).await.unwrap();
+    assert_eq!(report.tables["task_rewinds"], 1);
+    assert_eq!(report.tables["task_step_receipts"], 2);
+    assert_eq!(report.tables["task_checkpoint_bindings"], 1);
+    assert!(root.task_checkpoints("team", 0, 10).await.is_err());
+    resume_team(&db, command).await;
+}
+
 #[test]
 #[ignore = "requires a disposable PostgreSQL database"]
 fn postgres_checkpoint_rewind_and_reconciliation() {
@@ -429,7 +617,12 @@ async fn simultaneous_rewind_requests_have_one_commit_and_one_lease() {
     let path = dir.path().join("concurrent.sqlite");
     let db = SqliteStore::open(&path).unwrap();
     db.migrate().await.unwrap();
-    db.enqueue_task(&workflow(), None).await.unwrap();
+    let mut original = workflow();
+    original.deployment_admission = Some(snapshots());
+    actor("author")
+        .scope(db.enqueue_task(&original, None))
+        .await
+        .unwrap();
     let old = claim(&db, AT).await;
     db.bind_checkpoint_runtime(&old, AT, binding())
         .await
@@ -462,7 +655,20 @@ async fn simultaneous_rewind_requests_have_one_commit_and_one_lease() {
     assert_eq!(receipt.status, "queued");
     assert!(receipt.reason.is_none());
     assert_eq!(db.list_tasks().await.unwrap().len(), 2);
-    assert_eq!(claim(&db, LATER).await.id, receipt.attempt_id);
+    let (claimed, subject) = db
+        .claim_scheduled(
+            LATER,
+            END,
+            "worker",
+            &[],
+            Some(Limits { tenant: 1, user: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, receipt.attempt_id);
+    assert_eq!(subject.as_str(), "author");
+    assert_eq!(claimed.deployment_admission, Some(snapshots()));
     assert!(db
         .claim_next_task(LATER, END, "second")
         .await

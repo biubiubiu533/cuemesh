@@ -30,7 +30,7 @@ pub(super) fn routes(state: AppState) -> Router<AppState> {
 }
 
 async fn request_policy(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {

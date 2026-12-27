@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod hybrid;
+
 const HUB_OWNER: &str = "hub-owner-token";
 const NODE_OWNER: &str = "node-owner-token";
 const NODE_TOKEN: &str = "cm_node_Q2xS9fd8a6b3e1c47f0a9d2b5c8e7f6a1b4c3d";
@@ -28,13 +30,20 @@ struct Instance {
 }
 
 async fn instance(token: Option<&str>, sync: SyncRuntime) -> Instance {
+    instance_with_store(token, sync, Arc::new(SqliteStore::open_memory().unwrap())).await
+}
+
+async fn instance_with_store(
+    token: Option<&str>,
+    sync: SyncRuntime,
+    store: Arc<dyn Store>,
+) -> Instance {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("team.cuemesh.yaml"),
         "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: [{ id: leader, type: generic, entrypoints: { acp: { command: [unused-test-fixture] } } }]\n",
     )
     .unwrap();
-    let store = Arc::new(SqliteStore::open_memory().unwrap());
     store.migrate().await.unwrap();
     let mut state = AppState::new(
         Directory::new(ManifestSet::load(dir.path()).unwrap()),
@@ -43,7 +52,10 @@ async fn instance(token: Option<&str>, sync: SyncRuntime) -> Instance {
         "127.0.0.1:7474",
         token.map(str::to_owned),
     )
-    .unwrap();
+    .unwrap()
+    .with_accounts_directory(dir.path().join("accounts"))
+    .with_personal_directory(dir.path().join("personal"))
+    .with_artifact_directory(dir.path().join("artifacts"));
     state.sync = sync;
     Instance {
         _dir: dir,

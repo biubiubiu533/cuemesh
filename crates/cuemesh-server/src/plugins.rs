@@ -168,7 +168,7 @@ pub(super) struct SearchQuery {
 }
 
 pub(super) async fn search_plugins(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Value>, ServerError> {
     let q = query.q.trim();

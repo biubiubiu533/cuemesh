@@ -1250,6 +1250,25 @@ pub(crate) fn require_human_approval_actor(
     Ok(principal.subject_id.clone())
 }
 
+pub(crate) fn require_scoped_approver(
+    state: &AppState,
+    principal: Option<&cuemesh_core::platform::Principal>,
+) -> Result<String, ServerError> {
+    let actor = principal.ok_or(ServerError::Forbidden)?;
+    if crate::identity::storage_account(actor) != Some(state.account_id.as_str()) {
+        return Err(ServerError::Forbidden);
+    }
+    // Mapped external roles are labels, including a label named "approver".
+    // Only the dedicated human grant or an actual owner can authorize this.
+    if actor.auth_method == cuemesh_core::platform::AuthMethod::StaticToken
+        && actor.subject_id.starts_with("member:")
+        && actor.roles.iter().any(|role| role == "approver")
+    {
+        return Ok(actor.subject_id.clone());
+    }
+    require_human_approval_actor(principal)
+}
+
 async fn call_super_approve(
     state: &AppState,
     principal: Option<&cuemesh_core::platform::Principal>,
@@ -1259,7 +1278,7 @@ async fn call_super_approve(
     match action {
         "list" => {
             if args.get("account_id").is_some() {
-                require_human_approval_actor(principal)?;
+                require_scoped_approver(state, principal)?;
             }
             let target =
                 crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
@@ -1284,7 +1303,7 @@ async fn call_super_approve(
             }))
         }
         "decide" => {
-            let actor = require_human_approval_actor(principal)?;
+            let actor = require_scoped_approver(state, principal)?;
             let target =
                 crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
                     .await?;

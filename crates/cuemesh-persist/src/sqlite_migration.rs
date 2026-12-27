@@ -14,13 +14,12 @@ const STEPS: &[Step] = &[
     external_wakes,
     task_checkpoints,
     user_tasks,
-    |db| {
-        db.sqlite()
-            .expect("SQLite migration")
-            .execute_batch(include_str!("run_control.sql"))?;
-        Ok(())
-    },
+    run_control,
+    hybrid_memory,
+    task_quotas,
 ];
+
+pub(super) const SCHEMA_VERSION: usize = STEPS.len();
 
 fn external_wakes(db: &Connection) -> Result<(), PersistError> {
     db.execute_batch(include_str!("external_wakes.sql"))?;
@@ -29,6 +28,31 @@ fn external_wakes(db: &Connection) -> Result<(), PersistError> {
 
 fn task_checkpoints(db: &Connection) -> Result<(), PersistError> {
     db.execute_batch(include_str!("task_checkpoints.sql"))?;
+    Ok(())
+}
+
+fn run_control(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("run_control.sql"))?;
+    Ok(())
+}
+
+fn hybrid_memory(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("hybrid.sql"))?;
+    Ok(())
+}
+
+fn task_quotas(db: &Connection) -> Result<(), PersistError> {
+    let connection = db.sqlite().expect("SQLite migration");
+    for table in ["tasks", "steer_inputs", "bot_schedules"] {
+        ensure_column(
+            connection,
+            table,
+            "quota_subject",
+            "TEXT NOT NULL DEFAULT 'system'",
+        )?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS tasks_by_subject ON tasks(status, quota_subject, created_at, id)")?;
+    db.execute_batch(include_str!("quota.sql"))?;
     Ok(())
 }
 

@@ -117,13 +117,39 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             get(ecosystem::get_dcc_mcp_binding_status).put(ecosystem::put_dcc_mcp_binding_policy),
         );
 
-    // Only this exact POST uses the authenticated account's store and the
-    // shared HTTP/MCP recall permission check. Keep every other personal route
-    // behind the owner layer, including the memory file, SQL and update APIs.
-    personal_routes(state).merge(ecosystem).route(
-        "/api/v1/personal/{id}/memory/records",
-        post(memory_api::memory_records),
-    )
+    personal_routes(state)
+        .merge(ecosystem)
+        .route(
+            "/api/v1/personal/{id}/memory/records",
+            post(memory_api::memory_records),
+        )
+        .merge(history_routes(state))
+}
+
+// Only these three read-only handlers operate solely on the scoped store.
+// Keep vault, device, workspace and connector APIs behind the owner guard.
+fn history_routes(state: &AppState) -> Router<AppState> {
+    let history = Router::new()
+        .route(
+            "/api/v1/personal/{id}/memory/search",
+            get(memory_api::search_memory_fts),
+        )
+        .route(
+            "/api/v1/personal/{id}/memory/read",
+            get(memory_api::read_memory_window),
+        )
+        .route(
+            "/api/v1/personal/{id}/memory/query",
+            post(memory_api::query_memory_sql),
+        );
+    if state.store.tenants().is_some() {
+        history
+    } else {
+        history.route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_personal_owner,
+        ))
+    }
 }
 
 fn personal_routes(state: &AppState) -> Router<AppState> {
@@ -164,18 +190,6 @@ fn personal_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/api/v1/personal/{id}/memory/recall",
             get(context::recall_endpoint),
-        )
-        .route(
-            "/api/v1/personal/{id}/memory/search",
-            get(memory_api::search_memory_fts),
-        )
-        .route(
-            "/api/v1/personal/{id}/memory/read",
-            get(memory_api::read_memory_window),
-        )
-        .route(
-            "/api/v1/personal/{id}/memory/query",
-            post(memory_api::query_memory_sql),
         )
         .route("/api/v1/personal/{id}/compact", post(context::compact_now))
         .route(

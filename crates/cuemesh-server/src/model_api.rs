@@ -1314,6 +1314,21 @@ pub(crate) async fn execute_prompt(
         } else {
             ready.await?;
         }
+        // Charge every attempt before sending, including retries. Database
+        // admission shares the auxiliary turn deadline with provider I/O.
+        let admission = crate::quotas::model_attempt(state);
+        if let Some(deadline) = auxiliary_deadline {
+            tokio::time::timeout_at(deadline.into(), admission)
+                .await
+                .map_err(|_| {
+                    ModelApiError::Timeout(format!(
+                        "auxiliary turn exceeded {timeout_ms}ms during quota admission"
+                    ))
+                    .into_server_error()
+                })??;
+        } else {
+            admission.await?;
+        }
         let Some(attempt_timeout) = attempt_timeout(auxiliary_deadline, timeout_ms, Instant::now())
         else {
             // Budget exhausted before dispatch: no fence or reconciliation needed.

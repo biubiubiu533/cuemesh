@@ -176,6 +176,7 @@ async fn invalid_or_ambiguous_trust_configuration_fails_closed() {
         ("/providers/0/claim_roles/0/role", json!("admin")),
         ("/providers/0/claim_roles/0/role", json!("owner")),
         ("/mappings/0/roles", json!(["owner"])),
+        ("/mappings/0/roles", json!(["Approver"])),
         ("/mappings/0/provider", json!("missing")),
         ("/mappings/0/issuer", json!("different")),
         ("/mappings/0/account_id", json!("default")),

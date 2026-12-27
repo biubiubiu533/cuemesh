@@ -1170,7 +1170,7 @@ pub(super) async fn decide(
     headers: HeaderMap,
     Json(input): Json<DecideRunApprovalInput>,
 ) -> Result<Json<Value>, ServerError> {
-    let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let actor = crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
     let key = input.idempotency_key.as_deref().or(request_key(&headers)?);
     let receipt = run_control::submit(

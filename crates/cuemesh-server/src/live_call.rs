@@ -2835,8 +2835,10 @@ async fn submit_live_input(
             classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
         match intent {
             VoiceApprovalIntent::Approve => {
-                let actor =
-                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(principal))?;
+                let actor = crate::artifacts::mcp_provider::require_scoped_approver(
+                    &state,
+                    Some(principal),
+                )?;
                 if let Some(opt_id) = pending
                     .allow_option_id
                     .as_deref()
@@ -2898,8 +2900,10 @@ async fn submit_live_input(
                 }
             }
             VoiceApprovalIntent::Deny => {
-                let actor =
-                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(principal))?;
+                let actor = crate::artifacts::mcp_provider::require_scoped_approver(
+                    &state,
+                    Some(principal),
+                )?;
                 if let Some(opt_id) = pending.deny_option_id.as_deref() {
                     call.decide(&state, &pending, opt_id, "deny", &actor)
                         .await?;

@@ -6,7 +6,11 @@ fn user_task_migration_is_appended_once_after_notifications() {
     let notification = include_str!("../postgres/010_notification_policy.sql");
     let journal = include_str!("../user_tasks.sql");
     assert_eq!(MIGRATIONS[17], notification);
-    assert_eq!(MIGRATIONS[18], journal);
+    assert_eq!(MIGRATIONS[18], include_str!("../external_wakes.sql"));
+    assert_eq!(MIGRATIONS[19], include_str!("../task_checkpoints.sql"));
+    assert_eq!(MIGRATIONS[20], journal);
+    assert_eq!(MIGRATIONS[21], include_str!("../run_control.sql"));
+    assert_eq!(MIGRATIONS[22], include_str!("../hybrid.sql"));
     for sql in [notification, journal] {
         assert_eq!(MIGRATIONS.iter().filter(|step| **step == sql).count(), 1);
     }
@@ -24,6 +28,9 @@ fn postgres_user_tasks_upgrade_and_replay() {
         ))
         .unwrap();
     let db = db::Connection::postgres(client);
+    // The direct fixture connection needs the same binding as a pool worker
+    // once even the historical prefix has forced row security.
+    tenant::Scope::root(&db).unwrap().bind(&db).unwrap();
     migrate_through(&db, &MIGRATIONS[..18]).unwrap();
     let version = || {
         db.query_row(
@@ -51,7 +58,7 @@ fn postgres_user_tasks_upgrade_and_replay() {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        assert_eq!(version(), MIGRATIONS.len() as i64);
+        assert_eq!(version(), PostgresStore::SCHEMA_VERSION as i64);
         assert!(store.get_session("legacy").await.unwrap().is_some());
         store.connect_call("legacy", "call").await.unwrap();
         let control = ControlEvent {

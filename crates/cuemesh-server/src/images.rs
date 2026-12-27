@@ -85,7 +85,7 @@ async fn load(state: &AppState, session: &str, id: &str) -> Result<Value, Server
 }
 
 pub(super) async fn upload(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(session): Path<String>,
     Json(input): Json<Upload>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
@@ -110,7 +110,7 @@ pub(super) async fn upload(
 }
 
 pub(super) async fn get(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((session, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &session).await?;

@@ -83,7 +83,7 @@ pub(crate) fn register(
                 current = query::get(db, &current.id)?;
             } else if matches!(
                 previous.status.as_str(),
-                "queued" | "running" | "retry_wait" | "cancel_requested"
+                "queued" | "running" | "retry_wait" | "cancel_requested" | task_checkpoints::HELD
             ) && !(previous.status == "running"
                 && reg.intent == Intent::Correct
                 && previous.thread_id == run.thread_id)
@@ -375,6 +375,53 @@ pub(crate) fn on_steer(db: &Connection, run: &str, input: &SteerInput) -> Result
     let detail = json!({"intent":"correct","request_ref":format!("steer:{}",input.id),
         "summary":task.summary,"summary_source":"excerpt","run_id":run});
     write(db, &mut task, "steer", detail, &now())
+}
+
+/// Keep the request attached to all its replacement runs without transferring
+/// the original voice idempotency key, control receipts or action ownership.
+pub(crate) fn on_rewind(
+    db: &Connection,
+    receipt: &task_checkpoints::RewindReceipt,
+    at: &str,
+) -> Result<(), PersistError> {
+    let Some(mut task) = query::by_run(db, &receipt.previous_attempt_id)? else {
+        return Ok(());
+    };
+    let released = receipt.decided_at.is_some();
+    if !released {
+        db.execute(
+            "INSERT INTO user_task_runs(run_id,task_id) VALUES(?1,?2)",
+            params![receipt.attempt_id, task.id],
+        )?;
+        // A later correction can already own the request. A historical
+        // rewind must never grant its worker authority over that run.
+        if task.last_run_id == receipt.previous_attempt_id {
+            task.last_run_id.clone_from(&receipt.attempt_id);
+        }
+    }
+    if task.last_run_id == receipt.attempt_id && task.status != "done" {
+        task.status = if receipt.status == "completed" {
+            "active"
+        } else {
+            "queued"
+        }
+        .into();
+        task.blocker = receipt
+            .needs_reconciliation
+            .then(|| task_checkpoints::HELD.into());
+    }
+    write(
+        db,
+        &mut task,
+        if released {
+            "rewind_reconciled"
+        } else {
+            "rewind"
+        },
+        json!({"run_id":receipt.attempt_id,"previous_run_id":receipt.previous_attempt_id,
+               "checkpoint_id":receipt.checkpoint_id,"run_status":receipt.status}),
+        at,
+    )
 }
 
 pub(crate) fn on_followup(

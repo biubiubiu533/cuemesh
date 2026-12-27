@@ -6,7 +6,7 @@ const LEASE_SECONDS: i64 = 120;
 
 /// Independent queued tasks may run in parallel lanes; a lane keeps its permit
 /// for the whole task so a completed lane wakes the loop for the next claim.
-const MAX_CONCURRENT_LANES: usize = 6;
+pub(super) const MAX_CONCURRENT_LANES: usize = 6;
 const CAPACITY_REASON: &str = cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -256,7 +256,12 @@ fn task_runtime_keys(task: &TaskRecord) -> Vec<String> {
     keys
 }
 
-/// Claim the oldest eligible task in `scoped.store` whose runtime and agent
+struct ScheduledPermit {
+    _runtime: RuntimePermit,
+    subject: cuemesh_persist::quota::Subject,
+}
+
+/// Claim the next eligible task in `scoped.store` whose runtime and agent
 /// keys still have available capacity, returning the claimed task paired with
 /// its held `RuntimePermit`. Saturated tasks remain `queued`/`retry_wait` with
 /// `waiting_reason = "waiting_for_runtime_capacity"`.
@@ -264,19 +269,47 @@ async fn claim_with_capacity(
     scoped: &AppState,
     claim_at: &str,
     lease_until: &str,
-) -> Result<Option<(TaskRecord, RuntimePermit)>, PersistError> {
+) -> Result<Option<(TaskRecord, ScheduledPermit)>, PersistError> {
     let _claim_guard = scoped.runtime_usage.claim_lock.lock().await;
     let limits = effective_limits(scoped).await;
     let saturated = scoped.runtime_usage.saturated_keys(&limits);
     let claim = scoped
         .store
-        .claim_next_task_excluding(claim_at, lease_until, &scoped.instance_id, &saturated)
+        .claim_scheduled(
+            claim_at,
+            lease_until,
+            &scoped.instance_id,
+            &saturated,
+            quotas::lane_limits(scoped),
+        )
         .await?;
-    let Some(task) = claim else {
+    let Some((task, subject)) = claim else {
         return Ok(None);
     };
     let permit = RuntimePermit::acquire(task_runtime_keys(&task), &scoped.runtime_usage);
-    Ok(Some((task, permit)))
+    Ok(Some((
+        task,
+        ScheduledPermit {
+            _runtime: permit,
+            subject,
+        },
+    )))
+}
+
+/// Round-robin across eligible accounts and resume after the last *grant*,
+/// even when just one global lane is released between ticks. Registry hash
+/// order, empty ticks and accounts opening or closing cannot reset priority.
+fn claim_order<'a>(
+    scopes: &'a [AppState],
+    last: Option<&str>,
+) -> std::collections::VecDeque<&'a AppState> {
+    let mut ordered: Vec<_> = scopes.iter().collect();
+    ordered.sort_unstable_by_key(|scope| &scope.account_id);
+    if let Some(last) = last {
+        let next = ordered.partition_point(|scope| scope.account_id.as_str() <= last);
+        ordered.rotate_left(next);
+    }
+    ordered.into()
 }
 
 impl Health {
@@ -359,6 +392,9 @@ pub(super) async fn get(accounts::ScopedState(state): accounts::ScopedState) -> 
         "worker_model": "lease-per-instance", "task_lineage": ["source", "thread_id", "worker_id", "execution_dir"],
         "lease": state.store.database_backend(), "lease_seconds": LEASE_SECONDS,
         "waiting_reason": CAPACITY_REASON,
+        "lane_limits": quotas::lane_limits(&state).map(|limits| json!({
+            "global": MAX_CONCURRENT_LANES, "tenant": limits.tenant, "user": limits.user
+        })),
         "waiting_for_runtime_capacity": waiting,
         "runtime_capacity": runtimes
     }))
@@ -402,6 +438,7 @@ pub(super) fn start(
     let lanes_for_task = active_lanes.clone();
     let task = tokio::spawn(async move {
         let mut recovered = false;
+        let mut last_grant: Option<String> = None;
         Health::configure(&state).await;
         loop {
             {
@@ -514,68 +551,77 @@ pub(super) fn start(
                 if stop_requested {
                     break;
                 }
+                for scoped in &scoped_states {
+                    if *stopping.borrow() {
+                        break;
+                    }
+                    if handoff::dispatch_pending(scoped).await.is_err() {
+                        fault = Some(Fault::ScheduleDispatch);
+                    }
+                    if external_wakes::dispatch_pending(scoped).await.is_err() {
+                        fault = Some(Fault::ScheduleDispatch);
+                    }
+                    rate_limit_hold::release_expired(scoped).await;
+                }
+                // Bound each pass even if short jobs keep returning permits.
+                // Rebuild the active account set before spending those grants.
+                let mut remaining = lanes.available_permits();
+                let mut ready = claim_order(&scoped_states, last_grant.as_deref());
+                while let Some(scoped) = ready.pop_front() {
+                    if *stopping.borrow() || remaining == 0 {
+                        break;
+                    }
+                    // Secure every permit before a durable claim. A blocked
+                    // account drops out of this pass without consuming a lane.
+                    let Ok(permit) = lanes.clone().try_acquire_owned() else {
+                        break;
+                    };
+                    let Ok(account_permit) = scoped.lanes.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let Ok(claim) = state.scheduler_gate.clone().try_read_owned() else {
+                        break;
+                    };
+                    let claim_at = now();
+                    rate_limit_hold::hold_due(scoped, &claim_at).await;
+                    let lease_until = timestamp_after_seconds(LEASE_SECONDS);
+                    let (mut task, scheduled) =
+                        match claim_with_capacity(scoped, &claim_at, &lease_until).await {
+                            Ok(Some(claimed)) => claimed,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                fault = Some(Fault::Claim);
+                                continue;
+                            }
+                        };
+                    remaining -= 1;
+                    last_grant = Some(scoped.account_id.clone());
+                    ready.push_back(scoped);
+                    rate_limit_hold::clear(scoped, &mut task).await;
+                    let lane_state = scoped.clone();
+                    let lane = tokio::spawn(async move {
+                        let _claim = claim;
+                        let _permit = permit;
+                        let _account_permit = account_permit;
+                        let _runtime_permit = scheduled._runtime;
+                        scheduled
+                            .subject
+                            .scope(execute_task(&lane_state, task))
+                            .await;
+                        drop((_runtime_permit, _account_permit, _permit, _claim));
+                        lane_state.scheduler_notify.notify_one();
+                    });
+                    lanes_for_task
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(lane.abort_handle());
+                }
                 for scoped in scoped_states {
                     if *stopping.borrow() {
                         break;
                     }
-                    if handoff::dispatch_pending(&scoped).await.is_err() {
-                        fault = Some(Fault::ScheduleDispatch);
-                    }
-                    if external_wakes::dispatch_pending(&scoped).await.is_err() {
-                        fault = Some(Fault::ScheduleDispatch);
-                    }
-                    // Holds are persisted on queued tasks so they survive a restart.
-                    // Release expired or recovered holds in every account scope
-                    // before claiming new work.
-                    rate_limit_hold::release_expired(&scoped).await;
-                    let account_lanes = scoped.lanes.clone();
-                    while !*stopping.borrow() {
-                        // Acquire global, account, and drain-gate permits before claiming
-                        // from durable storage so a claimed running task can never be dropped
-                        // when a semaphore saturates mid-iteration.
-                        let Ok(permit) = lanes.clone().try_acquire_owned() else {
-                            break;
-                        };
-                        let Ok(account_permit) = account_lanes.clone().try_acquire_owned() else {
-                            break;
-                        };
-                        let Ok(claim) = state.scheduler_gate.clone().try_read_owned() else {
-                            break;
-                        };
-                        // Evaluate rate-limit holds against the same clock used for
-                        // the claim so exhausted-quota tasks stay queued with zero
-                        // attempts while healthy runtimes can still be claimed.
-                        let claim_at = now();
-                        rate_limit_hold::hold_due(&scoped, &claim_at).await;
-                        // Each claim carries its own deadline: a claim that waited on
-                        // a database lock must not shorten the next run's lease.
-                        let lease_until = timestamp_after_seconds(LEASE_SECONDS);
-                        let (mut task, runtime_permit) =
-                            match claim_with_capacity(&scoped, &claim_at, &lease_until).await {
-                                Ok(Some(claimed)) => claimed,
-                                Ok(None) => break,
-                                Err(_) => {
-                                    fault = Some(Fault::Claim);
-                                    break;
-                                }
-                            };
-                        rate_limit_hold::clear(&scoped, &mut task).await;
-                        let lane_state = scoped.clone();
-                        let lane = tokio::spawn(async move {
-                            let _claim = claim;
-                            let _permit = permit;
-                            let _account_permit = account_permit;
-                            let _runtime_permit = runtime_permit;
-                            execute_task(&lane_state, task).await;
-                            lane_state.scheduler_notify.notify_one();
-                        });
-                        lanes_for_task
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(lane.abort_handle());
-                    }
-                    // Keep capacity waiting reasons accurate even when global or
-                    // account lane pools are full after claiming.
+                    // Update waiting reasons even for accounts that could
+                    // not acquire a global permit in this pass.
                     let limits = effective_limits(&scoped).await;
                     let saturated = scoped.runtime_usage.saturated_keys(&limits);
                     let _ = scoped

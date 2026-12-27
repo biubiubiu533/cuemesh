@@ -8,6 +8,9 @@ use cuemesh_persist::{
 use serde_json::json;
 use tokio::time::{timeout, Duration};
 
+#[path = "run_control/import.rs"]
+mod import;
+
 const FUTURE: &str = "2099-01-01T00:00:00+00:00";
 
 fn signal(kind: &'static str, key: &str) -> Control {
@@ -24,7 +27,7 @@ fn signal(kind: &'static str, key: &str) -> Control {
     }
 }
 
-async fn seed(store: &dyn Store) {
+async fn prepare(store: &dyn Store) -> TaskRecord {
     store.migrate().await.unwrap();
     let at = now();
     store
@@ -44,6 +47,11 @@ async fn seed(store: &dyn Store) {
         "run_after":at,"created_at":at,"updated_at":at
     }))
     .unwrap();
+    task
+}
+
+async fn seed(store: &dyn Store) {
+    let task = prepare(store).await;
     store.enqueue_task(&task, None).await.unwrap();
 }
 
@@ -265,6 +273,92 @@ async fn contract(first: &dyn Store, peer: &dyn Store) {
         .any(|e| e.event_type == "prompt.input.resolved"
             && e.data["request_id"] == "q2"
             && e.data["outcome"] == "cancelled"));
+}
+
+#[tokio::test]
+async fn dispatcher_preserves_the_request_summary_and_sender() {
+    use cuemesh_core::platform::Principal;
+    use cuemesh_persist::{
+        quota::{Limits, Subject},
+        user_tasks::{Intent, Registration, UserTaskStore},
+    };
+    let store = SqliteStore::open_memory().unwrap();
+    let mut task = prepare(&store).await;
+    task.thread_id = Some("session:lane:frontdesk_active".into());
+    let registration = Registration {
+        intent: Intent::New,
+        summary: "Original request".into(),
+        summary_supplied: true,
+        target_id: None,
+        target_alias: None,
+        alias: None,
+        call_id: None,
+        source_digest: None,
+    };
+    store
+        .admit_request(&task, None, &Default::default(), registration)
+        .await
+        .unwrap();
+    let mut active = store
+        .claim_next_task(&now(), FUTURE, "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let dispatcher = TaskRecord {
+        id: "dispatcher".into(),
+        thread_id: Some("session:lane:dispatcher".into()),
+        ..task
+    };
+    let input = SteerInput {
+        id: "coordinator".into(),
+        content: "Generated lane snapshot".into(),
+        state: "next_turn".into(),
+        fingerprint: Some("coordinator".into()),
+    };
+    for sender in ["author", "retry"] {
+        let subject = Subject::authenticated(&Principal {
+            subject_id: sender.into(),
+            ..Principal::local_owner()
+        })
+        .unwrap();
+        let (target, delivery) = subject
+            .scope(store.dispatch_message(
+                &dispatcher,
+                "dispatch:key",
+                input.clone(),
+                Some(&active.id),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(target.id, active.id);
+        assert_eq!(delivery.unwrap().id, input.id);
+    }
+    assert_eq!(
+        store.user_task("ut_run").await.unwrap().task.summary,
+        "Original request"
+    );
+    active.status = "completed".into();
+    active.completed_at = Some(now());
+    assert!(store
+        .finish_claimed_task(&active, None, None)
+        .await
+        .unwrap());
+    let (followup, subject) = store
+        .claim_scheduled(
+            &now(),
+            FUTURE,
+            "worker",
+            &[],
+            Some(Limits { tenant: 2, user: 1 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(followup.id, "run_steer_coordinator");
+    assert_eq!(subject.as_str(), "author");
+    let journal = store.user_task("ut_run").await.unwrap();
+    assert_eq!(journal.task.summary, "Original request");
+    assert_eq!(journal.runs.len(), 2);
 }
 
 #[tokio::test]

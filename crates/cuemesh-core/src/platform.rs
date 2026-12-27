@@ -201,6 +201,24 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// The internal account encoded by a verified mapping, independent of
+    /// the issuer's organization label or an optional per-user suffix.
+    /// This is a projection, not an authentication or role check.
+    pub fn mapped_account_id(&self) -> Option<&str> {
+        let subject = self.subject_id.strip_prefix("account:")?;
+        let id = match self.auth_method {
+            AuthMethod::StaticToken if self.tenant_id == subject => subject,
+            AuthMethod::OidcJwt | AuthMethod::ExternalGateway => match subject.split_once(":user:")
+            {
+                Some((id, user)) if !user.trim().is_empty() => id,
+                None => subject,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (!id.is_empty() && !id.contains(':') && id != DEFAULT_TENANT_ID).then_some(id)
+    }
+
     pub fn local_owner() -> Self {
         Self {
             subject_id: LOCAL_OWNER_SUBJECT.to_string(),

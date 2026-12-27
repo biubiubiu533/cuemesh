@@ -5,9 +5,8 @@
 //! non-default account is assigned:
 //! - A cryptographically random bearer token (`cm_acct_<id>_<secret>`), stored
 //!   only as a SHA-256 digest and verified in constant time.
-//! - A physically separate SQLite database (`<accounts_dir>/<id>/cuemesh.db`),
-//!   eliminating cross-account leaks across sessions, messages, runs, events,
-//!   usage, settings, FTS5 search, and `query_memory_readonly`.
+//! - A private SQLite database (`<accounts_dir>/<id>/cuemesh.db`) or a
+//!   guarded schema in the service's shared PostgreSQL pool.
 //! - A physically separate personal workspace (`<accounts_dir>/<id>/personal/`)
 //!   and artifact store (`<accounts_dir>/<id>/artifacts/`).
 //! - An isolated [`AccountScope`] holding every account-private resource (store,
@@ -47,6 +46,21 @@ use subtle::ConstantTimeEq;
 
 pub const ACCOUNT_TOKEN_PREFIX: &str = "cm_acct_";
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
+
+/// Resolve an offline migration through the selected registry. Never
+/// provision an account or infer a tenant from a source filename.
+pub fn migration_source(directory: &FsPath, id: &str) -> Result<(Principal, PathBuf), ServerError> {
+    validate_account_id(id)?;
+    let records = load_records_from_dir(directory).ok_or_else(|| {
+        ServerError::InvalidRequest("cannot read migration account registry".into())
+    })?;
+    let principal = records
+        .get(id)
+        .filter(|rec| !rec.revoked)
+        .ok_or_else(|| ServerError::NotFound("active migration account".into()))?
+        .principal();
+    Ok((principal, directory.join(id)))
+}
 
 /// Per-account concurrency quota so one noisy account cannot starve the others.
 pub(crate) const DEFAULT_ACCOUNT_LANES: usize = 6;
@@ -113,6 +127,7 @@ pub struct AccountScope {
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
     pub(crate) mcp_apps: mcp_apps::Apps,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
+    pub(crate) mcp_apps: Arc<mcp_apps::Apps>,
     /// Account-private live voice sessions and their upstream process handles.
     pub(crate) live_calls: live_call::LiveCallRegistry,
     pub identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -154,6 +169,7 @@ impl AccountScope {
             hot_memory: Default::default(),
             mcp_apps: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            mcp_apps: Default::default(),
             live_calls: live_call::LiveCallRegistry::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
             account_secrets: Arc::new(RwLock::new(BTreeMap::new())),
@@ -219,6 +235,19 @@ struct AccountRecord {
     secrets: BTreeMap<String, String>,
 }
 
+impl AccountRecord {
+    fn principal(&self) -> Principal {
+        Principal {
+            subject_id: format!("account:{}", self.id),
+            tenant_id: self.id.clone(),
+            workspace_id: DEFAULT_WORKSPACE_ID.into(),
+            roles: vec!["account-user".into()],
+            scopes: vec!["account:read".into(), "account:write".into()],
+            auth_method: AuthMethod::StaticToken,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountPublicView {
     pub id: String,
@@ -253,6 +282,8 @@ pub(crate) struct AccountEnv {
 }
 
 pub struct AccountRegistry {
+    shared_store: Option<Arc<dyn Store>>,
+    members: Arc<quotas::Members>,
     base_dir: RwLock<Option<PathBuf>>,
     master_key: Uuid,
     records: RwLock<HashMap<String, AccountRecord>>,
@@ -278,11 +309,58 @@ impl AccountRegistry {
             .and_then(load_records_from_dir)
             .unwrap_or_default();
         Self {
+            shared_store: None,
+            members: Default::default(),
             base_dir: RwLock::new(resolved_dir),
             master_key,
             records: RwLock::new(records),
             envs: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_backend(mut self, store: Arc<dyn Store>, members: quotas::Members) -> Self {
+        if store.tenants().is_some() {
+            self.shared_store = Some(store);
+        }
+        self.members = Arc::new(members);
+        self
+    }
+
+    /// A directory override must re-read that registry and start with no
+    /// cached scopes. Retain the service backend, and only retain the
+    /// operator's member grants when selecting their original home (or
+    /// assigning a directory for the first time).
+    pub(crate) fn in_directory(&self, directory: PathBuf) -> Self {
+        let same_home = self
+            .base_dir
+            .read()
+            .is_ok_and(|base| base.as_ref().is_none_or(|current| current == &directory));
+        let mut registry = Self::new(Some(directory), self.master_key);
+        registry.shared_store = self.shared_store.clone();
+        if same_home {
+            registry.members = self.members.clone();
+        }
+        registry
+    }
+
+    pub(crate) fn has_active_accounts(&self) -> bool {
+        self.records
+            .read()
+            .map(|r| r.values().any(|account| !account.revoked))
+            .unwrap_or(true)
+    }
+
+    fn shared(&self) -> Option<&dyn cuemesh_persist::TenantStorage> {
+        self.shared_store.as_deref().and_then(Store::tenants)
+    }
+
+    pub(crate) fn prepare_tenants(&self) -> Result<(), ServerError> {
+        if let Some(shared) = self.shared() {
+            if self.has_active_accounts() || self.members.configured() {
+                shared.validate_role()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_base_dir(&self, dir: PathBuf) {
@@ -317,19 +395,20 @@ impl AccountRegistry {
         }
         let candidate_hash = sha256_hex(token);
         let guard = self.records.read().ok()?;
+        // The dot cannot occur in an account ID or an account-token secret.
+        if let Some(secret) = token.strip_prefix("cm_acct_u.") {
+            if secret.len() < 32 {
+                return None;
+            }
+            let principal = self.members.resolve(&candidate_hash)?;
+            return (!guard.get(&principal.tenant_id)?.revoked).then_some(principal);
+        }
         for rec in guard.values() {
             if rec.revoked {
                 continue;
             }
             if bool::from(rec.token_hash.as_bytes().ct_eq(candidate_hash.as_bytes())) {
-                return Some(Principal {
-                    subject_id: format!("account:{}", rec.id),
-                    tenant_id: rec.id.clone(),
-                    workspace_id: DEFAULT_WORKSPACE_ID.to_string(),
-                    roles: vec!["account-user".into()],
-                    scopes: vec!["account:read".into(), "account:write".into()],
-                    auth_method: AuthMethod::StaticToken,
-                });
+                return Some(rec.principal());
             }
         }
         None
@@ -403,6 +482,9 @@ impl AccountRegistry {
     ) -> Result<(AccountPublicView, String), ServerError> {
         validate_account_id(id)?;
         validate_secrets(&secrets)?;
+        if let Some(shared) = self.shared() {
+            shared.validate_role()?;
+        }
         let base_dir = self.effective_base_dir()?;
         let root_dir = base_dir.join(id);
         let mut guard = self
@@ -556,9 +638,22 @@ impl AccountRegistry {
         }
         self.envs.lock().await.remove(id);
         if purge {
+            if let Some(root) = self.shared() {
+                root.purge_tenant(id).await?;
+            }
             let root_dir = base_dir.join(id);
+            // Preserve the local SQLite contract when outstanding reader
+            // handles keep the file open on Windows. Shared deployments must
+            // also report a partial purge of the account's blob directory.
             if root_dir.exists() {
-                let _ = fs::remove_dir_all(&root_dir);
+                let cleanup = fs::remove_dir_all(&root_dir);
+                if self.shared().is_some() {
+                    cleanup.map_err(|_| {
+                        ServerError::Unavailable(
+                            "account revoked but its files could not be purged".into(),
+                        )
+                    })?;
+                }
             }
         }
         Ok(())
@@ -639,10 +734,22 @@ impl AccountRegistry {
             ServerError::Unavailable(format!("failed to prepare account artifact dir: {err}"))
         })?;
 
-        let db_path = root_dir.join("cuemesh.db");
-        let relational = RelationalStore::open(&db_path).map_err(ServerError::Persist)?;
-        relational.migrate().await.map_err(ServerError::Persist)?;
-        let store: Arc<dyn Store> = Arc::new(relational);
+        let store: Arc<dyn Store> = if let Some(root) = self.shared() {
+            // Re-resolve from the trusted registry for cold opens, including
+            // scheduled jobs. Never choose a schema from a path, header or body.
+            let principal = self
+                .records
+                .read()
+                .map_err(|_| ServerError::Unauthorized)?
+                .get(account_id)
+                .filter(|rec| !rec.revoked && rec.generation == generation)
+                .ok_or(ServerError::Unauthorized)?
+                .principal();
+            root.open_tenant(&principal).await?
+        } else {
+            Arc::new(RelationalStore::open(&root_dir.join("cuemesh.db"))?)
+        };
+        store.migrate().await?;
 
         let (schedule_events_tx, _) = tokio::sync::broadcast::channel(128);
         let scope = Arc::new(AccountScope {
@@ -663,6 +770,7 @@ impl AccountRegistry {
             hot_memory: Default::default(),
             mcp_apps: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            mcp_apps: Default::default(),
             live_calls: live_call::LiveCallRegistry::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
             account_secrets: Arc::new(RwLock::new(secrets)),
@@ -997,11 +1105,7 @@ pub(crate) async fn artifact_scope(
             return unauthorized_response();
         };
         return match state.for_principal(&principal).await {
-            Ok(scoped) => {
-                request.extensions_mut().insert(principal);
-                request.extensions_mut().insert(ScopedAppState(scoped));
-                next.run(request).await
-            }
+            Ok(scoped) => quotas::authenticated(scoped, principal, request, next).await,
             Err(err) => err.into_response(),
         };
     }
@@ -1012,27 +1116,15 @@ pub(crate) async fn artifact_scope(
     {
         let mut principal = Principal::local_owner();
         principal.auth_method = AuthMethod::StaticToken;
-        request.extensions_mut().insert(principal);
-        request
-            .extensions_mut()
-            .insert(ScopedAppState(state.clone()));
-        return next.run(request).await;
+        return quotas::authenticated(state, principal, request, next).await;
     }
 
-    if let Some(account_id) = artifacts::capability_token_account(headers, &request) {
-        // The token segment only selects a scope; the handler still verifies the
-        // HMAC with that account's derived key, so a forged segment cannot read
-        // anything. `"default"` maps to the legacy root scope.
-        let scoped = if account_id == DEFAULT_ACCOUNT_ID {
-            Ok(state.clone())
-        } else if validate_account_id(&account_id).is_ok() {
-            state.for_account_id(&account_id).await
-        } else {
-            return unauthorized_response();
-        };
-        let Ok(scoped) = scoped else {
-            return unauthorized_response();
-        };
+    let Ok(capability) =
+        artifacts::capability_token_account(state.web_session_key, headers, &request)
+    else {
+        return unauthorized_response();
+    };
+    if let Some(account_id) = capability {
         let principal = Principal {
             subject_id: format!("artifact-capability:{account_id}"),
             tenant_id: account_id,
@@ -1041,18 +1133,15 @@ pub(crate) async fn artifact_scope(
             scopes: vec!["artifact:runtime".into()],
             auth_method: AuthMethod::ExternalGateway,
         };
-        request.extensions_mut().insert(principal);
-        request.extensions_mut().insert(ScopedAppState(scoped));
-        return next.run(request).await;
+        let Ok(scoped) = state.for_principal(&principal).await else {
+            return unauthorized_response();
+        };
+        return quotas::authenticated(scoped, principal, request, next).await;
     }
 
     if state.allows_anonymous_owner() {
         let principal = Principal::local_owner();
-        request.extensions_mut().insert(principal);
-        request
-            .extensions_mut()
-            .insert(ScopedAppState(state.clone()));
-        return next.run(request).await;
+        return quotas::authenticated(state, principal, request, next).await;
     }
 
     unauthorized_response()

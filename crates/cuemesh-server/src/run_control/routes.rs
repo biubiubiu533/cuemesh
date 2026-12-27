@@ -44,7 +44,7 @@ async fn scope(
     account: Option<&str>,
 ) -> Result<AppState, ServerError> {
     if account.is_some() {
-        caller.actor(true)?;
+        caller.approver(state)?;
     }
     owner_approval_scope(state, account).await
 }

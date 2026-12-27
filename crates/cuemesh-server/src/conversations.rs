@@ -1226,6 +1226,16 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
                 }
+                ServerError::Quota { retry_after, .. } => {
+                    task.last_error = Some(error_text);
+                    if task.attempts < task.max_attempts {
+                        task.status = "retry_wait".into();
+                        task.run_after = timestamp_after_seconds(i64::from(*retry_after));
+                    } else {
+                        task.status = "failed".into();
+                        task.completed_at = Some(timestamp);
+                    }
+                }
                 ServerError::ModelApi { retryable, .. } => {
                     task.last_error = Some(error_text);
                     if *retryable && task.attempts < task.max_attempts {

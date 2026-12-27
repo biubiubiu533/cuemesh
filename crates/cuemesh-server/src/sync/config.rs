@@ -113,6 +113,7 @@ pub(crate) enum Role {
 #[derive(Clone)]
 pub(crate) struct SyncRuntime {
     pub(crate) role: Role,
+    pub(super) memories: super::memory::Peers,
     pub(crate) poll: Duration,
     pub(crate) backoff_max: Duration,
     notify: Arc<Notify>,
@@ -139,6 +140,7 @@ impl SyncRuntime {
     pub(crate) fn off() -> Self {
         Self {
             role: Role::Off,
+            memories: Default::default(),
             poll: Duration::from_millis(DEFAULT_POLL_MS),
             backoff_max: Duration::from_millis(DEFAULT_BACKOFF_MAX_MS),
             notify: Arc::new(Notify::new()),
@@ -147,13 +149,17 @@ impl SyncRuntime {
 
     pub(crate) fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var_os(name);
-        Self::from_values(
+        let mut runtime = Self::from_values(
             var("CUEMESH_SYNC_NODES_FILE"),
             var("CUEMESH_SYNC_HUB_URL"),
             var("CUEMESH_SYNC_NODE_TOKEN"),
             var("CUEMESH_SYNC_POLL_MS"),
             var("CUEMESH_SYNC_BACKOFF_MAX_MS"),
-        )
+        )?;
+        if let Some(path) = present(var("CUEMESH_SYNC_ACCOUNTS_FILE")) {
+            runtime.memories = super::memory::load_peers(&runtime.role, FilePath::new(&path))?;
+        }
+        Ok(runtime)
     }
 
     /// Validate a complete configuration. Never echoes the token value.
@@ -202,6 +208,7 @@ impl SyncRuntime {
         .max(poll);
         Ok(Self {
             role,
+            memories: Default::default(),
             poll,
             backoff_max,
             notify: Arc::new(Notify::new()),

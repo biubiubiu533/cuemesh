@@ -20,6 +20,7 @@ use std::sync::{
 use tower::ServiceExt;
 
 mod lifecycle;
+mod tenants;
 mod validation;
 
 const ME: &str = "/api/v1/accounts/me";
@@ -156,13 +157,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_state(history::state().await).await
+    }
+
+    async fn with_state(base: AppState) -> Self {
         let key = Key::new("one");
         let issuer = Issuer::start(&key).await;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("identity.json");
         std::fs::write(&file, policy(&issuer).to_string()).unwrap();
-        let state = history::state()
-            .await
+        let state = base
             .with_personal_directory(dir.path().join("personal"))
             .with_accounts_directory(dir.path().join("accounts"))
             .with_identity_file(file.clone())

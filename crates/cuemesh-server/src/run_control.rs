@@ -43,11 +43,24 @@ impl<'a> Caller<'a> {
         envelope(
             state,
             run,
-            self.actor(signal.needs_owner())?,
+            match signal {
+                Signal::ApprovalDecision(_) => self.approver(state)?,
+                _ => self.actor(signal.needs_owner())?,
+            },
             self.source,
             key,
             signal,
         )
+    }
+
+    // The instance owner can explicitly target an isolated SQLite account.
+    // Shared stores always require a grant in the current tenant.
+    fn approver(self, state: &AppState) -> Result<String, ServerError> {
+        if state.store.tenants().is_none() && self.principal.is_some_and(|p| p.has_role("owner")) {
+            self.actor(true)
+        } else {
+            artifacts::mcp_provider::require_scoped_approver(state, self.principal)
+        }
     }
 
     fn actor(self, human: bool) -> Result<String, ServerError> {

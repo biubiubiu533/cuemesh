@@ -491,13 +491,17 @@ impl ExternalWakeStore for RelationalStore {
         if pending(&tx, Some(&expected.binding_id))?.first() != Some(expected) {
             return Ok(false);
         }
-        handoff::admit_wake_in(
-            &tx,
-            task,
-            Some(&expected.admission()),
-            &expected.wake_key(),
-            fingerprint,
-        )?;
+        // pending() just revalidated the stored binding and originating
+        // task. Delivery can happen much later, outside any user request.
+        quota::Subject::for_run(&tx, &expected.run_id)?.sync_scope(|| {
+            handoff::admit_wake_in(
+                &tx,
+                task,
+                Some(&expected.admission()),
+                &expected.wake_key(),
+                fingerprint,
+            )
+        })?;
         tx.execute(
             "UPDATE external_bindings SET wake_run_id=?1 WHERE binding_id=?2",
             params![task.id, expected.binding_id],

@@ -117,7 +117,11 @@ class Service:
         self.terminal = None
 
     def start(self, timeout=30):
+        profile = self.home / 'fixture-profile'
+        profile.mkdir(parents=True, exist_ok=True)
         env = {**fixture_env(), 'CUEMESH_HOME': str(self.home), 'CUEMESH_TOKEN': self.token,
+               'CUEMESH_ACCOUNTS_DIR': str(self.home / 'accounts'),
+               'HOME': str(profile), 'USERPROFILE': str(profile), 'LOCALAPPDATA': str(profile),
                **self.extra_env}
         deadline = time.monotonic() + timeout
         attempt = 0
@@ -127,6 +131,7 @@ class Service:
             self.proc = subprocess.Popen(
                 [self.binary, 'serve', '--mode', self.mode, '--bind', self.bind,
                  '--dir', self.root / 'manifests', '--owner-pid', str(os.getpid())],
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             log.close()
             record = self.home / 'run' / 'cuemesh.endpoint.json'
@@ -181,7 +186,18 @@ def write_grants(path, rows):
     pending = path.with_suffix('.next')
     pending.write_text(json.dumps(rows), encoding='utf-8')
     pending.chmod(0o600)
-    os.replace(pending, path)
+    # Windows can refuse replacement while the hub is reading the old file.
+    # Keep that complete grant set in force until a single atomic rename wins.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.replace(pending, path)
+            return
+        except PermissionError as exc:
+            if (os.name != 'nt' or exc.winerror not in (5, 32)
+                    or not path.is_file() or time.monotonic() >= deadline):
+                raise
+            time.sleep(.025)
 
 
 def feed_entry(key, agent='lead', source='node', title=None, padding=0):
@@ -275,6 +291,101 @@ def scenario(binary, root):
             for s in (hub, node):
                 print(f'---- {s.name} log tail ----\n{s.logs()[-6000:]}', file=sys.stderr)
             raise
+
+
+def scoped_memory_scenario(binary, root, postgres_hub=False):
+    """Exercise the real environment loader, account registry and crash recovery."""
+    hub_port = free_port()
+    grants, config = root / 'memory-grants.json', root / 'account-sync.json'
+    write_grants(grants, [])
+    token = 'cm_node_' + secrets.token_urlsafe(32)
+    binding = {'account_id': 'alice', 'tenant_id': 'studio', 'user_id': 'alice-42'}
+    mapping = {'local_account': 'work', 'binding': binding,
+               'hub_url': f'http://127.0.0.1:{hub_port}', 'token_env': 'CUEMESH_SYNC_TOKEN_WORK'}
+    hub = Service(binary, root, 'memory-hub', 'remote', f'127.0.0.1:{hub_port}', secrets.token_urlsafe(32),
+                  {'CUEMESH_SYNC_NODES_FILE': str(grants), 'CUEMESH_ACCOUNTS_DIR': str(root / 'hub-accounts')})
+    if postgres_hub:
+        # Only accept the private schema and disposable loopback DSN supplied
+        # by feed-postgres.ps1, never the invoking user's service DSN.
+        dsn = os.environ['CUEMESH_TEST_POSTGRES_DSN']
+        if not re.fullmatch(r'postgresql://feed_check:[0-9A-F]{64}@127\.0\.0\.1:\d+/postgres\?sslmode=disable&options=-crole%3Dcm_test_app%20-csearch_path%3Dcm_process', dsn):
+            raise ValueError('expected a disposable PostgreSQL hub fixture')
+        hub.extra_env['CUEMESH_DATABASE_URL'] = dsn
+    node = Service(binary, root, 'desktop', 'local', '127.0.0.1:0', secrets.token_urlsafe(32),
+                   {'CUEMESH_ACCOUNTS_DIR': str(root / 'desktop-accounts'), **FAST})
+    for service in (hub, node):
+        (root / service.name).mkdir()
+    memory = API + '/sync/memory'
+    agent = memory + '/agents/lead'
+    personal = {'scope': 'personal_cloud'}
+
+    def write(client, key, **scope):
+        return client.call('POST', agent, {**scope, 'memory': {
+            'source': 'fixture', 'event_key': key, 'content': key}})
+
+    def contents(client):
+        hits = client.call('POST', agent + '/recall', personal)['items']
+        return sorted(hit['content'] for hit in hits)
+
+    with supervised(hub, node):
+        desktop = node.start()
+        local = desktop.call('POST', API + '/accounts', {'id': 'work'}, status=201)['token']
+        work = desktop.as_token(local)
+        write(work, 'private')
+        promote_id = write(work, 'selected')['memory']['id']
+        node_id = work.call('GET', memory + '/status')['node_id']
+        node.kill()
+
+        write_grants(config, [mapping])
+        node.extra_env.update(CUEMESH_SYNC_ACCOUNTS_FILE=str(config), CUEMESH_SYNC_TOKEN_WORK=token)
+        work = node.start().as_token(local)
+        assert work.call('GET', memory + '/status')['status']['pending'] == 0
+        work.call('POST', agent + '/promote', {'local_id': promote_id})
+        work.call('PUT', memory + '/enabled', {'enabled': False})
+        node.kill()
+
+        # A new operator mapping cannot redirect an existing queue after a crash.
+        write_grants(config, [{**mapping, 'binding': {**binding, 'user_id': 'someone-else'}}])
+        work = node.start().as_token(local)
+        blocked = work.call('GET', memory + '/status')
+        assert not blocked['enabled'] and blocked['status']['pending'] == 1
+        assert blocked['status']['last_error_code'] == 'memory_binding_mismatch'
+        assert blocked['mapping']['binding']['remote'] == binding
+        node.kill()
+        write_grants(config, [mapping])
+
+        central = hub.start()
+        assert central.call('GET', API + '/runtime')['database'] == ('postgresql' if postgres_hub else 'sqlite')
+        remote = central.call('POST', API + '/accounts', {'id': 'alice'}, status=201)['token']
+        central.as_token(local).call('GET', API + '/accounts/me', status=401)
+        write_grants(grants, [{'node_id': node_id, 'token_sha256': hashlib.sha256(token.encode()).hexdigest(),
+                              'memory': {'binding': binding}}])
+        alice = central.as_token(remote)
+        write(alice, 'hub-native', **personal)
+        work = node.start().as_token(local)
+        work.as_token(remote).call('GET', API + '/accounts/me', status=401)
+        assert work.call('GET', memory + '/status')['enabled'] is False
+        assert contents(alice) == ['hub-native']
+        work.call('PUT', memory + '/enabled', {'enabled': True})
+        eventually(lambda: contents(alice), lambda v: v == ['hub-native', 'selected'], 30, 'scoped upload')
+        eventually(lambda: work.call('GET', memory + '/status')['status']['pull_after'],
+                   lambda v: v >= 2, 30, 'personal change cursor')
+        hub.kill()
+        cached = work.call('POST', agent + '/recall', personal)
+        assert cached['remote_status'] == 'remote_unavailable' and cached['complete'] is False
+        assert sorted(hit['content'] for hit in cached['items']) == ['hub-native', 'private', 'selected']
+        work.call('DELETE', f'{agent}/local/{promote_id}', status=204)
+        alice = hub.start().as_token(remote)
+        eventually(lambda: contents(alice), lambda v: v == ['hub-native'], 30, 'queued retirement')
+        assert token not in node.logs() and token not in hub.logs()
+        if postgres_hub:
+            assert not (root / 'hub-accounts/alice/cuemesh.db').exists()
+            assert dsn not in hub.logs()
+        for service in (hub, node):
+            assert (Path(service.extra_env['CUEMESH_ACCOUNTS_DIR']) / 'accounts.json').is_file()
+            assert not (service.home / 'accounts/accounts.json').exists()
+            assert not (service.home / 'fixture-profile/.cuemesh/accounts').exists()
+    print('PASS 7: scoped memory pairing, restart, binding pin, offline recall and retirement.', flush=True)
 
 
 def run_phases(hub, node, nodes_file, node_token):
@@ -484,10 +595,12 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--binary', type=Path)
     group.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--postgres-hub', action='store_true', help='Use the isolated feed-postgres.ps1 hub for scoped sync')
     args = parser.parse_args()
     if args.worker:
         worker()
     else:
         with TemporaryDirectory(prefix='cuemesh-hybrid-sync-') as tmp:
             scenario(args.binary.resolve(strict=True), Path(tmp))
+            scoped_memory_scenario(args.binary.resolve(strict=True), Path(tmp), args.postgres_hub)
         print('PASS: hybrid sync end-to-end.', flush=True)

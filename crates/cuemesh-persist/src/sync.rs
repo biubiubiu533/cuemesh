@@ -1,6 +1,7 @@
 //! ADR 0005 hybrid node/hub synchronization storage. Capture runs inside the
 //! caller's business transaction; nothing here performs network I/O. Execution
 //! state (leases, attempts, dispatch markers, queues) is never captured.
+pub mod hybrid;
 #[cfg(test)]
 mod tests;
 
@@ -232,6 +233,10 @@ pub(super) fn capture(
     if role == SyncRole::Off || (role == SyncRole::Hub && !pullable(kind)) {
         return Ok(());
     }
+    // Scoped nodes enqueue only explicitly shared memory, never generic writes.
+    if role == SyncRole::Node && hybrid::is_bound(db)? {
+        return Ok(());
+    }
     if let Some((key, payload)) = build(db, role)? {
         // The hub rejects keys over this bound before applying any record, so a
         // JSON-escaped natural key must be refused here. Otherwise one oversized
@@ -454,10 +459,14 @@ pub(super) fn capture_memory_add(db: &Connection, m: &AgentMemory) -> Result<()>
 }
 
 pub(super) fn capture_memory_retire(db: &Connection, agent_id: &str, id: i64) -> Result<()> {
+    if hybrid::is_bound(db)? {
+        return hybrid::retire_linked(db, agent_id, id);
+    }
     capture(db, "memory.retire", |db, _| {
         let key: Option<(String, String)> = db
             .query_row(
-                "SELECT source,event_key FROM agent_memories WHERE agent_id=?1 AND id=?2",
+                "SELECT source,event_key FROM agent_memories WHERE agent_id=?1 AND id=?2
+                 AND NOT EXISTS (SELECT 1 FROM sync_memory_private WHERE local_id=?2)",
                 params![agent_id, id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -533,6 +542,14 @@ pub(super) fn set_role(
     };
     let tx = db.begin(true)?;
     let current = identity(&tx)?;
+    // Turning off a mapping must never reset its cursor or cause a subsequent
+    // legacy backfill to upload private data from this database.
+    if hybrid::is_bound(&tx)? {
+        return match role {
+            SyncRole::Off => Ok(current),
+            _ => Err(PersistError::Conflict("scoped_memory_already_bound")),
+        };
+    }
     if current.role != role || current.hub_origin.as_deref() != hub_origin {
         tx.execute("DELETE FROM sync_log", params![])?;
         tx.execute("DELETE FROM sync_subscription_map", params![])?;
@@ -815,7 +832,9 @@ fn backfill_stage(
         "memory" => {
             type MemoryRow = (i64, String, String, String, Option<String>, i32, String);
             let rows: Vec<MemoryRow> = db
-                .prepare("SELECT id, agent_id, source, event_key, content, priority, created_at FROM agent_memories WHERE id>?1 ORDER BY id LIMIT ?2")?
+                .prepare("SELECT id, agent_id, source, event_key, content, priority, created_at FROM agent_memories
+                          WHERE id>?1 AND NOT EXISTS (SELECT 1 FROM sync_memory_private WHERE local_id=agent_memories.id)
+                          ORDER BY id LIMIT ?2")?
                 .query_map(params![numeric(), budget], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                 })?
@@ -1111,7 +1130,22 @@ fn parse_memory(payload: &Value, add: bool) -> Option<MemoryRecord> {
     (record.created_at.len() <= 64).then_some(record)
 }
 
+/// A private selection may predate legacy sync. Never return its value as
+/// conflict data or allow a remote retirement to modify the private row.
+fn private_memory(db: &Connection, m: &MemoryRecord) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_memories m
+         JOIN sync_memory_private p ON p.local_id=m.id
+         WHERE m.agent_id=?1 AND m.source=?2 AND m.event_key=?3)",
+        params![m.agent_id, m.source, m.event_key],
+        |row| row.get(0),
+    )?)
+}
+
 fn apply_memory_add(db: &Connection, m: &MemoryRecord) -> Result<Applied> {
+    if private_memory(db, m)? {
+        return Ok(Applied::Duplicate(None));
+    }
     let content = m.content.as_deref().unwrap_or_default();
     let existing: Option<(Option<String>, i32)> = db
         .query_row(
@@ -1152,6 +1186,9 @@ fn apply_memory_add(db: &Connection, m: &MemoryRecord) -> Result<Applied> {
 
 /// Retire always wins: a missing key becomes a retired tombstone.
 fn apply_memory_retire(db: &Connection, m: &MemoryRecord) -> Result<Applied> {
+    if private_memory(db, m)? {
+        return Ok(Applied::Duplicate(None));
+    }
     let existing: Option<Option<String>> = db
         .query_row(
             "SELECT content FROM agent_memories WHERE agent_id=?1 AND source=?2 AND event_key=?3",

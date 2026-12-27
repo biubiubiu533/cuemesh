@@ -613,10 +613,14 @@ pub(super) struct Decision {
 }
 
 pub(super) async fn approve(
-    accounts::ScopedState(state): accounts::ScopedState,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(session_id): Path<String>,
     Json(request): Json<Decision>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    if state.store.tenants().is_some() {
+        crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
+    }
     state.require_dcc(Some(&request.instance_id), Operation::Change)?;
     let session = ensure_session(&state, &session_id).await?;
     let gateway = gateway_required(&state, &session.agent_id).await?;

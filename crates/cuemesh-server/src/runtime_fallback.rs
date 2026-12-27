@@ -406,6 +406,7 @@ pub(crate) fn classify_failure(
     match error {
         ServerError::DccTargetChanged
         | ServerError::AccessDenied(_)
+        | ServerError::Quota { .. }
         | ServerError::Persist(_)
         | ServerError::Conflict(_)
         | ServerError::PreconditionRequired => None,

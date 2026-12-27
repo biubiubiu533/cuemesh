@@ -848,14 +848,30 @@ async fn postgres_coding_dispatch_and_delivery_are_durable_across_connections() 
         .with_personal_directory(dir.join("personal"))
         .with_manifest_directory(manifests);
     let session = open_session_for_agent(&state, "buddy").await.unwrap();
-    let scope = live_turn(&state, &session).await;
+    let actor = cuemesh_core::platform::Principal::local_owner();
+    let scope = cuemesh_persist::quota::Subject::authenticated(&actor)
+        .unwrap()
+        .scope(live_turn(&state, &session))
+        .await;
     let (a, b) = tokio::join!(start(&scope, f.request()), start(&scope, f.request()));
     let a = a.unwrap();
     let b = b.unwrap();
     assert_eq!(a["runId"], b["runId"]);
     assert_eq!(a["sessionId"], b["sessionId"]);
     assert_ne!(a["deduplicated"], b["deduplicated"]);
-    let mut task = claim(&state).await;
+    let (mut task, charged) = state
+        .store
+        .claim_scheduled(
+            &now(),
+            &timestamp_after_seconds(1200),
+            "local-worker",
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(charged.as_str(), actor.subject_id);
     task.status = "completed".into();
     task.updated_at = now();
     task.completed_at = Some(task.updated_at.clone());

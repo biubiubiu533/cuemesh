@@ -124,6 +124,18 @@ pub(super) enum Row<'row, 'statement> {
 }
 
 impl Row<'_, '_> {
+    pub(super) fn named<T: FromSql>(&self, name: &str) -> RowResult<T> {
+        let index = match self {
+            Self::Sqlite(row) => row.as_ref().column_index(name)?,
+            Self::Postgres(row) => row
+                .columns()
+                .iter()
+                .position(|column| column.name() == name)
+                .ok_or_else(|| rusqlite::Error::InvalidColumnName(name.into()))?,
+        };
+        self.get(index)
+    }
+
     pub(super) fn get<T: FromSql>(&self, index: usize) -> RowResult<T> {
         let Self::Postgres(row) = self else {
             let Self::Sqlite(row) = self else {

@@ -97,7 +97,7 @@ pub(crate) async fn decide_durable(
     decision: &str,
     key: Option<&str>,
 ) -> Result<ApprovalRecord, ServerError> {
-    let actor = caller.actor(true)?;
+    let actor = caller.approver(state)?;
     let new_status = status(decision)?;
     let mut approval = state
         .store

@@ -120,13 +120,18 @@ pub(super) fn detail(db: &Connection, id: &str, bounded: bool) -> Result<TaskDet
         .prepare(sql)?
         .query_map(params![id, limit], |r| {
             let reconciled_at: Option<String> = r.get(4)?;
+            let status: String = r.get(2)?;
+            // A held rewind needs its own owner decision even if the
+            // previous provider attempt has already been reconciled.
+            let needs_reconciliation = status == task_checkpoints::HELD
+                || (reconciled_at.is_none()
+                    && r.get::<Option<String>>(3)?.as_deref()
+                        == Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR));
             Ok(RunReceipt {
                 run_id: r.get(0)?,
                 call_id: r.get(1)?,
-                status: r.get(2)?,
-                needs_reconciliation: reconciled_at.is_none()
-                    && r.get::<Option<String>>(3)?.as_deref()
-                        == Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR),
+                status,
+                needs_reconciliation,
                 reconciled_at,
                 created_at: r.get(5)?,
                 updated_at: r.get(6)?,

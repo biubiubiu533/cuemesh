@@ -1,5 +1,9 @@
 # ADR 0005: Local node, central hub synchronization
 
+The [scoped memory extension](../scoped-memory-sync.md) adds opt-in,
+account-bound replication with a separate grant and change feed. The
+original single-owner configuration and protocol remain as described here.
+
 - **Status:** Accepted for implementation.
 - **Date:** 2026-12-08
 - **Scope:** A Desktop/workstation CueMesh (the **node**, SQLite) keeps working offline and exchanges data with a central CueMesh service (the **hub**, PostgreSQL or SQLite) over HTTPS. Builds on [ADR 0004](0004-recovery.md) and the [subscription API](../subscriptions.md).

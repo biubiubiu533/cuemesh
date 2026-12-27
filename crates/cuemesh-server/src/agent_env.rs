@@ -109,7 +109,7 @@ impl Launch {
     }
 }
 
-const SERVICE_VARIABLES: [&str; 17] = [
+const SERVICE_VARIABLES: &[&str] = &[
     "CUEMESH_DCC_BUDDY_AUTOMATION_ADDR",
     "CUEMESH_ACCOUNTS_DIR",
     "CUEMESH_EXECUTION_NODES_FILE",
@@ -119,6 +119,8 @@ const SERVICE_VARIABLES: [&str; 17] = [
     "CUEMESH_TOKEN",
     super::accounts::ACCOUNTS_KEY_ENV,
     "CUEMESH_DATABASE_URL",
+    "CUEMESH_MEMBERS_FILE",
+    "CUEMESH_IDENTITY_FILE",
     "CUEMESH_OWNER_PID",
     "CUEMESH_SUPERVISOR_PID",
     "CUEMESH_FEISHU_APP_SECRET",
@@ -371,6 +373,9 @@ mod tests {
             "CUEMESH_MEM0_TOKEN",
             "CUEMESH_TENCENTDB_TOKEN",
             "cuemesh_database_url",
+            "CUEMESH_MEMBERS_FILE",
+            "CUEMESH_IDENTITY_FILE",
+            "CUEMESH_ACCOUNTS_KEY",
             "CUEMESH_OWNER_PID",
             "CUEMESH_OPENMAUSBOT_KEY",
             "cuemesh_account_team_cuemesh_openmausbot_key",

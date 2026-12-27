@@ -54,6 +54,7 @@ mod personal;
 mod pi_rpc;
 mod plugin_capability;
 mod plugins;
+mod quotas;
 mod rate_limit_hold;
 pub mod relay;
 mod resource_access;
@@ -199,6 +200,7 @@ pub struct AppState {
     pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
     pub(crate) accounts: Arc<accounts::AccountRegistry>,
     identity: Option<Arc<identity::ExternalIdentity>>,
+    pub(crate) quotas: Option<quotas::Policy>,
     // ---- Account-private resources (resolved through `Deref` to `AccountScope`) ----
     /// The active account's isolated resources. Swapping this single `Arc` is
     /// the only thing `for_account_id` does, so a newly scoped resource cannot
@@ -426,10 +428,7 @@ impl AppState {
     /// Configure the directory used to store isolated local accounts.
     pub fn with_accounts_directory(mut self, directory: std::path::PathBuf) -> Self {
         // Never import credentials or cached account scopes from another home.
-        self.accounts = Arc::new(accounts::AccountRegistry::new(
-            Some(directory),
-            self.web_session_key,
-        ));
+        self.accounts = Arc::new(self.accounts.in_directory(directory));
         self
     }
 
@@ -461,7 +460,12 @@ impl AppState {
     /// `"default"` returns the root view unchanged (zero-migration single-user
     /// mode). Any other id must name an existing, non-revoked account.
     pub(crate) async fn for_account_id(&self, account_id: &str) -> Result<Self, ServerError> {
-        if account_id.is_empty() || account_id == accounts::DEFAULT_ACCOUNT_ID {
+        if account_id.is_empty()
+            || (self.account_id != accounts::DEFAULT_ACCOUNT_ID && self.account_id != account_id)
+        {
+            return Err(ServerError::Forbidden);
+        }
+        if account_id == accounts::DEFAULT_ACCOUNT_ID {
             return Ok(self.clone());
         }
         let env = self.accounts.get_or_open_env(account_id).await?;
@@ -474,7 +478,7 @@ impl AppState {
         &self,
         principal: &cuemesh_core::platform::Principal,
     ) -> Result<Self, ServerError> {
-        let id = identity::account_id(principal).ok_or(ServerError::Unauthorized)?;
+        let id = identity::storage_account(principal).ok_or(ServerError::Unauthorized)?;
         self.for_account_id(id).await
     }
 
@@ -553,6 +557,14 @@ impl AppState {
         ));
         let audit: Arc<dyn cuemesh_core::platform::AuditSink> =
             Arc::new(harness.audit_sink.clone());
+        let members = quotas::Members::load().map_err(AdapterError::Failed)?;
+        let identity = identity::ExternalIdentity::from_env()?;
+        let quotas = quotas::Policy::load(
+            store.tenants().is_some() || members.configured() || identity.is_some(),
+        )
+        .map_err(AdapterError::Failed)?;
+        let accounts = accounts::AccountRegistry::new(None, web_session_key)
+            .with_backend(store.clone(), members);
         let scope =
             accounts::AccountScope::new_root(store, web_session_key, accounts::DEFAULT_ACCOUNT_ID);
         Ok(Self {
@@ -616,8 +628,9 @@ impl AppState {
             companion: None,
             harness,
             audit,
-            accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
-            identity: identity::ExternalIdentity::from_env()?,
+            accounts: Arc::new(accounts),
+            quotas,
+            identity,
             scope,
         })
     }
@@ -654,11 +667,14 @@ impl AppState {
         if let Some(existing) = self.artifact_store_cache.get() {
             return Ok(existing.clone());
         }
-        let store = if let Some(dir) = &self.artifact_dir_override {
-            artifacts::store::ArtifactStore::open(dir.clone())?
-        } else {
-            artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?
-        };
+        let root = self.configured_artifact_root().unwrap_or_else(|| {
+            artifacts::store::ArtifactStore::fallback_dir(self.manifest_dir.as_deref())
+        });
+        let store = artifacts::store::ArtifactStore::open_scoped(
+            root,
+            self.store
+                .artifact_catalog(cuemesh_persist::artifact_catalog::Space::Workspace),
+        )?;
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
     }
@@ -672,7 +688,11 @@ impl AppState {
         &self,
     ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
         let base = self.artifact_store()?;
-        artifacts::store::ArtifactStore::open(base.root().join("tool-outputs"))
+        artifacts::store::ArtifactStore::open_scoped(
+            base.root().join("tool-outputs"),
+            self.store
+                .artifact_catalog(cuemesh_persist::artifact_catalog::Space::ToolOutputs),
+        )
     }
 
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
@@ -722,6 +742,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
         .merge(user_tasks::routes())
+        .merge(sync::account_routes(&state))
+        .merge(collaboration::memory_routes(&state))
         .merge(
             collaboration::routes()
                 .merge(integrations::routes())
@@ -1257,6 +1279,10 @@ where
     // Dispatched database work may outlive its future. Finish the transaction
     // before honoring shutdown, without advertising a service or starting jobs.
     state
+        .accounts
+        .prepare_tenants()
+        .map_err(std::io::Error::other)?;
+    state
         .store
         .migrate()
         .await
@@ -1388,9 +1414,11 @@ async fn authenticate(
         Err(error) => return error.into_response(),
     }
     match identity::scope_request(&state, &mut request).await {
-        Ok(true) => return next.run(request).await,
+        Ok(Some((scoped, principal))) => {
+            return quotas::authenticated(scoped, principal, request, next).await
+        }
         Err(error) => return error.into_response(),
-        Ok(false) => {}
+        Ok(None) => {}
     }
     if let Some(presented) = extract_presented_account_token(&headers, &request) {
         let Some(principal) = state.accounts.authenticate_token(&presented) else {
@@ -1404,11 +1432,7 @@ async fn authenticate(
             Ok(scoped) => scoped,
             Err(err) => return err.into_response(),
         };
-        request.extensions_mut().insert(principal);
-        request
-            .extensions_mut()
-            .insert(accounts::ScopedAppState(scoped));
-        return next.run(request).await;
+        return quotas::authenticated(scoped, principal, request, next).await;
     }
 
     let owner_auth_method = if has_api_token(&state, &headers)
@@ -1434,11 +1458,7 @@ async fn authenticate(
     if let Some(method) = owner_auth_method {
         let mut principal = cuemesh_core::platform::Principal::local_owner();
         principal.auth_method = method;
-        request.extensions_mut().insert(principal);
-        request
-            .extensions_mut()
-            .insert(accounts::ScopedAppState(state.clone()));
-        next.run(request).await
+        quotas::authenticated(state, principal, request, next).await
     } else {
         (
             StatusCode::UNAUTHORIZED,
@@ -1536,6 +1556,12 @@ pub enum ServerError {
     Forbidden,
     #[error("resource access denied: {0}")]
     AccessDenied(String),
+    #[error("429 {scope} {resource} rate limit exceeded, retry in {retry_after}s")]
+    Quota {
+        scope: &'static str,
+        resource: &'static str,
+        retry_after: u32,
+    },
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("The selected DCC process changed. Please choose it again.")]
@@ -1577,6 +1603,23 @@ impl IntoResponse for ServerError {
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::AccessDenied(_) => StatusCode::FORBIDDEN,
+            Self::Quota {
+                scope,
+                resource,
+                retry_after,
+            } => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, retry_after.to_string())],
+                    Json(json!({
+                        "error": self.to_string(),
+                        "code": format!("{scope}_rate_limited"),
+                        "scope": scope, "resource": resource,
+                        "retry_after_seconds": retry_after,
+                    })),
+                )
+                    .into_response();
+            }
             Self::Persist(PersistError::StaleRevision) => StatusCode::PRECONDITION_FAILED,
             Self::Adapter(AdapterError::NotImplemented(_))
             | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
@@ -2437,7 +2480,7 @@ fn mcp_result_failed(result: &Value) -> bool {
 }
 
 async fn list_computers(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -2448,7 +2491,7 @@ async fn list_computers(
 }
 
 async fn list_routines(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
@@ -3669,15 +3712,20 @@ struct DecideApprovalRequest {
     account_id: Option<String>,
 }
 
-/// Owner-only approvals may opt into an isolated account's scope explicitly.
-/// Isolated account credentials lack `owner`, so the owner must resolve the
-/// target scope after authentication; an absent `account_id` stays on the
-/// caller's already-scoped store.
+/// Shared PostgreSQL treats an explicit account as an assertion, never as
+/// authorization to select a different database. Local SQLite retains the
+/// legacy instance-owner workflow for managing isolated accounts.
 async fn owner_approval_scope(
     state: &AppState,
     account_id: Option<&str>,
 ) -> Result<AppState, ServerError> {
     if let Some(id) = account_id.filter(|id| !id.trim().is_empty()) {
+        if id == state.account_id {
+            return Ok(state.clone());
+        }
+        if state.store.tenants().is_some() {
+            return Err(ServerError::Forbidden);
+        }
         if state.account_id != accounts::DEFAULT_ACCOUNT_ID {
             return Err(ServerError::Forbidden);
         }
@@ -3699,7 +3747,7 @@ async fn decide_approval(
     headers: HeaderMap,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
-    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let target = owner_approval_scope(&state, request.account_id.as_deref()).await?;
     Ok(Json(
         run_control::decide_durable(
@@ -8624,6 +8672,7 @@ mod tests {
         assert!(store.list_tasks().await.unwrap().is_empty());
 
         let supported = version();
+        assert_eq!(supported as usize, SqliteStore::SCHEMA_VERSION);
         raw.execute_batch("PRAGMA user_version=2147483647").unwrap();
         let error = serve_until_ready(
             async { panic!("bound before migration") },

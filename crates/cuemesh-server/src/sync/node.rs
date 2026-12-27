@@ -23,14 +23,14 @@ pub(super) enum Fault {
 }
 
 impl Fault {
-    fn code(self) -> &'static str {
+    pub(super) fn code(self) -> &'static str {
         match self {
             Self::Retry(code) | Self::Stop(code) => code,
         }
     }
 }
 
-fn store_fault(error: PersistError) -> Fault {
+pub(super) fn store_fault(error: PersistError) -> Fault {
     match error {
         PersistError::Conflict("hub_lineage_changed") => Fault::Stop("hub_lineage_changed"),
         _ => Fault::Retry("store_failed"),
@@ -57,7 +57,7 @@ pub(super) fn spawn(
     tokio::spawn(run(state, hub, token))
 }
 
-async fn run(state: AppState, hub: HubTarget, token: NodeToken) {
+pub(super) async fn run(state: AppState, hub: HubTarget, token: NodeToken) {
     // Never fall back to a default client: it would follow redirects.
     let Ok(client) = client(&hub) else {
         let _ = state.store.set_sync_error("client_failed").await;
@@ -104,7 +104,7 @@ async fn run(state: AppState, hub: HubTarget, token: NodeToken) {
     }
 }
 
-fn classify(status: reqwest::StatusCode) -> Fault {
+pub(super) fn classify(status: reqwest::StatusCode) -> Fault {
     match status.as_u16() {
         401 | 403 => Fault::Retry("unauthorized"),
         500..=599 => Fault::Retry("hub_error"),
@@ -112,7 +112,9 @@ fn classify(status: reqwest::StatusCode) -> Fault {
     }
 }
 
-async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, Fault> {
+pub(super) async fn read_json<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, Fault> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE as u64)
@@ -133,7 +135,7 @@ async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Resu
     serde_json::from_slice(&body).map_err(|_| Fault::Retry("invalid_response"))
 }
 
-async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Fault> {
+pub(super) async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Fault> {
     request
         .send()
         .await

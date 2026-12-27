@@ -128,13 +128,16 @@ pub(super) fn admit(db: &Connection, req: &Admission) -> Result<TaskRecord, Pers
             value: json!({"run_id":task.id,"fingerprint":req.fingerprint}),
         },
     )?;
+    // This dispatch may arrive through a later MCP request. Attribute the
+    // child to the verified origin lease, never to its caller's metadata.
+    let origin_subject = quota::Subject::for_run(&tx, &origin.id)?;
     let admission = super::Admission {
         goal: None,
         // A voice interruption may cancel the originating turn. Explicit
         // cancellation of this independent run is still available by ID.
         parent: Some((origin.id, ABANDON.into())),
     };
-    turns::admit_new(&tx, task, Some(&admission))?;
+    origin_subject.sync_scope(|| turns::admit_new(&tx, task, Some(&admission)))?;
     provenance::bind_in(&tx, task, &req.binding)?;
     // An origin client can recover the references from its normal event
     // cursor even when it disconnected before the MCP response arrived.

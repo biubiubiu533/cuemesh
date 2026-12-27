@@ -220,7 +220,7 @@ fn replacement(mut source: TaskRecord, request: &RewindRequest, status: &str) ->
     source.waiting_reason = (status == HELD).then(|| HELD.into());
     source.created_at.clone_from(&request.at);
     source.updated_at.clone_from(&request.at);
-    source.completed_at = (status == "completed").then(|| request.at.clone());
+    source.completed_at = None;
     source.context = continuation_context(source.context);
     source
 }
@@ -247,6 +247,76 @@ fn event(
         )?;
     }
     Ok(())
+}
+
+/// Both immediate and owner-released replacements commit their projections
+/// here. A restored final result is a receipt, never a second provider call,
+/// handoff delivery, usage charge or copy of the assistant's message.
+fn publish(
+    tx: &Connection,
+    mut next: TaskRecord,
+    cp: &TaskCheckpoint,
+    at: &str,
+    released: bool,
+) -> Result<RewindReceipt, PersistError> {
+    if released || (cp.complete && next.status != HELD) {
+        let previous = if released { HELD } else { "queued" };
+        next.status = if cp.complete { "completed" } else { "queued" }.into();
+        next.waiting_reason = None;
+        next.updated_at = at.into();
+        next.run_after = at.into();
+        next.completed_at = cp.complete.then(|| at.into());
+        // Team notifications inspect restored step results. A prompt's
+        // result match was already evaluated against its original output.
+        let notify = if cp.complete && next.kind == "prompt" {
+            tx.query_row(
+                "SELECT notify_outcome FROM tasks WHERE id=?1",
+                [&cp.attempt_id],
+                |row| row.get::<Option<i64>>(0),
+            )?
+        } else {
+            notification::outcome(tx, &next, None)?.map(i64::from)
+        };
+        if tx.execute(
+            "UPDATE tasks SET status=?2,waiting_reason=NULL,updated_at=?3,run_after=?3,
+             completed_at=?4,notify_outcome=?5 WHERE id=?1 AND status=?6",
+            params![
+                next.id,
+                next.status,
+                at,
+                next.completed_at,
+                notify,
+                previous
+            ],
+        )? != 1
+        {
+            return Err(PersistError::Conflict("rewind is no longer pending"));
+        }
+    }
+    let saved = receipt(tx, &next.id)?;
+    user_tasks::on_rewind(tx, &saved, at)?;
+    event(
+        tx,
+        &saved,
+        next.session_id.as_deref(),
+        if released {
+            "task.rewind_reconciled"
+        } else {
+            "task.rewound"
+        },
+        at,
+    )?;
+    if !saved.needs_reconciliation {
+        let kind = if cp.complete {
+            feed::project_terminal(tx, &next)?;
+            sync::capture_run(tx, &next.id)?;
+            "prompt.completed"
+        } else {
+            "prompt.queued"
+        };
+        turns::task_event(tx, &next, kind, at)?;
+    }
+    Ok(saved)
 }
 
 pub(super) fn create(
@@ -306,19 +376,18 @@ pub(super) fn create(
         stop_team_child(&tx, &previous, &request.at)?;
     }
     let reason = risk(&tx, &cp, &previous)?;
-    let status = if reason.is_some() {
-        HELD
-    } else if cp.complete {
-        "completed"
-    } else {
-        "queued"
-    };
-    let next = replacement(source, &request, status);
-    if status == HELD {
-        turns::insert_task_row(&tx, &next)?;
-    } else {
-        turns::insert_task(&tx, &next)?;
-    }
+    let status = if reason.is_some() { HELD } else { "queued" };
+    let mut next = replacement(source, &request, status);
+    // Task rows do not contain deployment snapshots. A rewind selects a
+    // specific source attempt, which may predate the most recent replacement.
+    next.deployment_admission = deployment::inherit(&tx, &cp.attempt_id)?;
+    quota::Subject::for_run(&tx, &cp.attempt_id)?.sync_scope(|| {
+        if status == HELD {
+            turns::insert_task_row(&tx, &next)
+        } else {
+            turns::insert_task(&tx, &next)
+        }
+    })?;
     // Keep accounting on the original tree. A later cancel of the historical
     // attempt must not reach this independently authorized replacement.
     lineage::link_in(&tx, &next.id, &old_id, ABANDON, &request.at)?;
@@ -333,22 +402,7 @@ pub(super) fn create(
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![task_id,generation,request.key_digest,old_id,next.id,cp.checkpoint_id,request.at,reason],
     )?;
-    let saved = receipt(&tx, &next.id)?;
-    event(
-        &tx,
-        &saved,
-        next.session_id.as_deref(),
-        "task.rewound",
-        &request.at,
-    )?;
-    if status != HELD {
-        let kind = if cp.complete {
-            "prompt.completed"
-        } else {
-            "prompt.queued"
-        };
-        turns::task_event(&tx, &next, kind, &request.at)?;
-    }
+    let saved = publish(&tx, next, &cp, &request.at, false)?;
     tx.commit()?;
     Ok(saved)
 }
@@ -415,34 +469,12 @@ pub(super) fn reconcile(
             ));
         }
     }
-    let status = if cp.complete { "completed" } else { "queued" };
     tx.execute(
         "UPDATE task_rewinds SET decided_at=?2 WHERE run_id=?1 AND decided_at IS NULL",
         params![attempt, at],
     )?;
-    if tx.execute(
-        "UPDATE tasks SET status=?2,waiting_reason=NULL,updated_at=?3,run_after=?3,completed_at=?4
-         WHERE id=?1 AND status=?5",
-        params![attempt, status, at, cp.complete.then_some(at), HELD],
-    )? != 1
-    {
-        return Err(PersistError::Conflict("rewind is no longer pending"));
-    }
-    let result = receipt(&tx, attempt)?;
     let next = task(&tx, attempt)?;
-    event(
-        &tx,
-        &result,
-        next.session_id.as_deref(),
-        "task.rewind_reconciled",
-        at,
-    )?;
-    let kind = if cp.complete {
-        "prompt.completed"
-    } else {
-        "prompt.queued"
-    };
-    turns::task_event(&tx, &next, kind, at)?;
+    let result = publish(&tx, next, &cp, at, true)?;
     tx.commit()?;
     Ok(result)
 }

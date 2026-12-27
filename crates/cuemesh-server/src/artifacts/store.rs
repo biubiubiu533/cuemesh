@@ -1,10 +1,10 @@
-//! SQLite metadata store and SHA-256 content-addressable blob storage for
+//! Tenant-scoped metadata and SHA-256 content-addressable blob storage for
 //! versioned interactive Magpie-compatible artifacts, `db` collections, and comments.
 
 use super::types::*;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use cuemesh_persist::artifact_catalog::{Catalog, Entry};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -25,13 +25,18 @@ pub enum ArtifactStoreError {
     Storage(String),
 }
 
+impl From<cuemesh_persist::PersistError> for ArtifactStoreError {
+    fn from(error: cuemesh_persist::PersistError) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub struct ArtifactStore {
     root: PathBuf,
-    db_path: PathBuf,
+    catalog: Catalog,
     blobs_dir: PathBuf,
 }
-
 impl ArtifactStore {
     pub fn resolve_default(manifest_dir: Option<&Path>) -> Result<Self, ArtifactStoreError> {
         let root = if let Ok(custom) = std::env::var("CUEMESH_ARTIFACTS_DIR") {
@@ -47,7 +52,7 @@ impl ArtifactStore {
         Self::open(root)
     }
 
-    fn fallback_dir(manifest_dir: Option<&Path>) -> PathBuf {
+    pub(crate) fn fallback_dir(manifest_dir: Option<&Path>) -> PathBuf {
         if let Ok(home) = std::env::var("CUEMESH_HOME") {
             if !home.trim().is_empty() {
                 return PathBuf::from(home).join("artifacts");
@@ -66,83 +71,29 @@ impl ArtifactStore {
     }
 
     pub fn open(root: PathBuf) -> Result<Self, ArtifactStoreError> {
+        Self::open_scoped(root, None)
+    }
+
+    pub(crate) fn open_scoped(
+        root: PathBuf,
+        shared: Option<Catalog>,
+    ) -> Result<Self, ArtifactStoreError> {
         let blobs_dir = root.join("blobs");
         fs::create_dir_all(&blobs_dir)
             .map_err(|err| ArtifactStoreError::Storage(format!("create blobs dir: {err}")))?;
-        let db_path = root.join("artifacts.sqlite3");
-        let store = Self {
-            root,
-            db_path,
-            blobs_dir,
+        let catalog = match shared {
+            Some(catalog) => catalog,
+            None => Catalog::local(root.join("artifacts.sqlite3"))?,
         };
-        store.migrate()?;
-        Ok(store)
+        Ok(Self {
+            root,
+            catalog,
+            blobs_dir,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    fn connect(&self) -> Result<Connection, ArtifactStoreError> {
-        let conn = Connection::open(&self.db_path)
-            .map_err(|err| ArtifactStoreError::Storage(format!("open sqlite: {err}")))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|err| ArtifactStoreError::Storage(format!("busy timeout: {err}")))?;
-        Ok(conn)
-    }
-
-    fn migrate(&self) -> Result<(), ArtifactStoreError> {
-        let conn = self.connect()?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS artifacts (
-                 id TEXT PRIMARY KEY,
-                 head_version INTEGER NOT NULL,
-                 title TEXT NOT NULL,
-                 description TEXT,
-                 author_agent TEXT,
-                 project_id TEXT,
-                 job_id TEXT,
-                 gateway_review_id TEXT,
-                 deleted INTEGER NOT NULL DEFAULT 0,
-                 created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS artifact_versions (
-                 id TEXT NOT NULL,
-                 version INTEGER NOT NULL,
-                 title TEXT NOT NULL,
-                 label TEXT,
-                 capabilities_json TEXT NOT NULL,
-                 files_json TEXT NOT NULL,
-                 created_at TEXT NOT NULL,
-                 PRIMARY KEY (id, version)
-             );
-             CREATE TABLE IF NOT EXISTS artifact_kv (
-                 artifact_id TEXT NOT NULL,
-                 collection TEXT NOT NULL,
-                 doc_id TEXT NOT NULL,
-                 value_json TEXT NOT NULL,
-                 updated_at TEXT NOT NULL,
-                 PRIMARY KEY (artifact_id, collection, doc_id)
-             );
-             CREATE TABLE IF NOT EXISTS artifact_comments (
-                 id TEXT PRIMARY KEY,
-                 target_kind TEXT NOT NULL,
-                 target_id TEXT NOT NULL,
-                 version INTEGER,
-                 author TEXT NOT NULL,
-                 surface TEXT NOT NULL,
-                 anchor_json TEXT,
-                 body TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 created_at TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_comments_target
-                 ON artifact_comments(target_kind, target_id, created_at);",
-        )
-        .map_err(|err| ArtifactStoreError::Storage(format!("migrate artifacts db: {err}")))?;
-        Ok(())
     }
 
     pub fn write_blob(&self, bytes: &[u8]) -> Result<String, ArtifactStoreError> {
@@ -188,23 +139,9 @@ impl ArtifactStore {
     /// Whether an exact job's current head artifact contains the given blob.
     /// Used to prove that a designated report is durable outside a task checkout.
     pub fn job_owns_blob(&self, job_id: &str, sha256: &str) -> Result<bool, ArtifactStoreError> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT v.files_json
-                 FROM artifact_versions v
-                 JOIN artifacts a ON a.id = v.id AND a.head_version = v.version
-                 WHERE a.job_id = ?1 AND a.deleted = 0",
-            )
-            .map_err(|err| ArtifactStoreError::Storage(format!("query artifact job: {err}")))?;
-        let rows = stmt
-            .query_map([job_id], |row| row.get::<_, String>(0))
-            .map_err(|err| ArtifactStoreError::Storage(format!("query artifact job: {err}")))?;
-        for row in rows {
-            let files: BTreeMap<String, StoredArtifactFile> = serde_json::from_str(
-                &row.map_err(|err| ArtifactStoreError::Storage(format!("read artifact files: {err}")))?,
-            )
-            .unwrap_or_default();
+        for raw in self.catalog.job_files(job_id)? {
+            let files: BTreeMap<String, StoredArtifactFile> =
+                serde_json::from_str(&raw).unwrap_or_default();
             if files.values().any(|file| file.sha256 == sha256) {
                 return Ok(true);
             }
@@ -253,106 +190,23 @@ impl ArtifactStore {
             }
         }
 
-        let mut conn = self.connect()?;
-        let tx = conn
-            .transaction()
-            .map_err(|err| ArtifactStoreError::Storage(format!("begin tx: {err}")))?;
-
-        let existing: Option<(
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-        )> = tx
-            .query_row(
-                "SELECT head_version, title, description, author_agent, project_id, job_id, gateway_review_id, created_at
-                 FROM artifacts WHERE id = ?1 AND deleted = 0",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|err| ArtifactStoreError::Storage(format!("query head: {err}")))?;
-
-        let (
-            next_version,
-            prev_title,
-            prev_desc,
-            prev_agent,
-            prev_project,
-            prev_job,
-            prev_review,
-            created_at,
-            mut files,
-            prev_caps,
-        ) = if let Some((head, title, desc, agent, project, job, review, created)) = existing {
-            if let Some(expected) = req.version {
-                if expected != head {
-                    return Err(ArtifactStoreError::VersionConflict {
-                        expected,
-                        actual: head,
-                    });
-                }
+        let existing = self.catalog.get(&id, None)?;
+        let head = existing.as_ref().map_or(0, |entry| entry.head);
+        if let Some(expected) = req.version {
+            if expected != head {
+                return Err(ArtifactStoreError::VersionConflict {
+                    expected,
+                    actual: head,
+                });
             }
-            let (caps_raw, files_raw): (String, String) = tx
-                .query_row(
-                    "SELECT capabilities_json, files_json FROM artifact_versions WHERE id = ?1 AND version = ?2",
-                    params![id, head],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|err| ArtifactStoreError::Storage(format!("load previous version: {err}")))?;
-            let files_map: BTreeMap<String, StoredArtifactFile> =
-                serde_json::from_str(&files_raw).unwrap_or_default();
-            let caps_map: ArtifactCapabilities =
-                serde_json::from_str(&caps_raw).unwrap_or_default();
-            (
-                head + 1,
-                Some(title),
-                desc,
-                agent,
-                project,
-                job,
-                review,
-                created,
-                files_map,
-                caps_map,
-            )
-        } else {
-            if let Some(expected) = req.version {
-                if expected != 0 {
-                    return Err(ArtifactStoreError::VersionConflict {
-                        expected,
-                        actual: 0,
-                    });
-                }
-            }
-            (
-                1,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Utc::now().to_rfc3339(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-            )
-        };
+        }
+        let next_version = head
+            .checked_add(1)
+            .ok_or_else(|| ArtifactStoreError::Storage("artifact version exhausted".into()))?;
+        let mut files: BTreeMap<String, StoredArtifactFile> = existing
+            .as_ref()
+            .and_then(|entry| serde_json::from_str(&entry.files).ok())
+            .unwrap_or_default();
 
         if let Some(bytes) = page_bytes {
             let sha256 = self.write_blob(&bytes)?;
@@ -416,15 +270,19 @@ impl ArtifactStore {
             .title
             .filter(|s| !s.trim().is_empty())
             .or_else(|| extract_html_title(&index_html))
-            .or(prev_title)
+            .or_else(|| existing.as_ref().map(|entry| entry.title.clone()))
             .unwrap_or_else(|| "Interactive Artifact".to_string());
 
-        let capabilities = req.capabilities.unwrap_or(prev_caps);
-        let description = req.description.or(prev_desc);
-        let author_agent = req.author_agent.or(prev_agent);
-        let project_id = req.project_id.or(prev_project);
-        let job_id = req.job_id.or(prev_job);
-        let gateway_review_id = req.gateway_review_id.or(prev_review);
+        let capabilities = req.capabilities.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|entry| serde_json::from_str(&entry.capabilities).ok())
+                .unwrap_or_default()
+        });
+        let previous = existing.as_ref();
+        let created_at = previous
+            .map(|entry| entry.created.clone())
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
         let now_str = Utc::now().to_rfc3339();
 
         let caps_json = serde_json::to_string(&capabilities)
@@ -432,80 +290,40 @@ impl ArtifactStore {
         let files_json = serde_json::to_string(&files)
             .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
 
-        tx.execute(
-            "INSERT INTO artifacts (id, head_version, title, description, author_agent, project_id, job_id, gateway_review_id, deleted, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                 head_version = excluded.head_version,
-                 title = excluded.title,
-                 description = excluded.description,
-                 author_agent = excluded.author_agent,
-                 project_id = excluded.project_id,
-                 job_id = excluded.job_id,
-                 gateway_review_id = excluded.gateway_review_id,
-                 deleted = 0,
-                 updated_at = excluded.updated_at",
-            params![
+        let entry = self
+            .catalog
+            .publish(Entry {
                 id,
-                next_version,
-                resolved_title,
-                description,
-                author_agent,
-                project_id,
-                job_id,
-                gateway_review_id,
-                created_at,
-                now_str,
-            ],
-        )
-        .map_err(|err| ArtifactStoreError::Storage(format!("upsert artifact: {err}")))?;
-
-        tx.execute(
-            "INSERT INTO artifact_versions (id, version, title, label, capabilities_json, files_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                id,
-                next_version,
-                resolved_title,
-                req.label,
-                caps_json,
-                files_json,
-                now_str,
-            ],
-        )
-        .map_err(|err| ArtifactStoreError::Storage(format!("insert version: {err}")))?;
-
-        let comment_count: usize = tx
-            .query_row(
-                "SELECT COUNT(*) FROM artifact_comments WHERE target_kind = 'artifact' AND target_id = ?1",
-                params![id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize;
-
-        tx.commit()
-            .map_err(|err| ArtifactStoreError::Storage(format!("commit artifact: {err}")))?;
-
-        let summary = build_summary(
-            base_url,
-            &id,
-            next_version,
-            next_version,
-            resolved_title,
-            req.label,
-            description,
-            capabilities,
-            author_agent,
-            project_id,
-            job_id,
-            gateway_review_id,
-            comment_count,
-            created_at,
-            now_str,
-        );
+                head: next_version,
+                version: next_version,
+                title: resolved_title,
+                label: req.label,
+                description: req
+                    .description
+                    .or_else(|| previous.and_then(|e| e.description.clone())),
+                capabilities: caps_json,
+                files: files_json,
+                agent: req
+                    .author_agent
+                    .or_else(|| previous.and_then(|e| e.agent.clone())),
+                project: req
+                    .project_id
+                    .or_else(|| previous.and_then(|e| e.project.clone())),
+                job: req.job_id.or_else(|| previous.and_then(|e| e.job.clone())),
+                review: req
+                    .gateway_review_id
+                    .or_else(|| previous.and_then(|e| e.review.clone())),
+                created: created_at,
+                updated: now_str,
+                comments: 0,
+            })?
+            .map_err(|actual| ArtifactStoreError::VersionConflict {
+                expected: head,
+                actual,
+            })?;
 
         Ok(ArtifactManifest {
-            summary,
+            summary: build_summary(base_url, entry),
             files,
             html: Some(index_html),
         })
@@ -519,75 +337,13 @@ impl ArtifactStore {
         base_url: &str,
     ) -> Result<ArtifactManifest, ArtifactStoreError> {
         let id = extract_id_from_address(id_or_addr);
-        let conn = self.connect()?;
-        let (head_version, desc, agent, project, job, review, created_at, updated_at): (
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            String,
-        ) = conn
-            .query_row(
-                "SELECT head_version, description, author_agent, project_id, job_id, gateway_review_id, created_at, updated_at
-                 FROM artifacts WHERE id = ?1 AND deleted = 0",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ))
-                },
+        let entry = self.catalog.get(&id, version)?.ok_or_else(|| {
+            ArtifactStoreError::NotFound(
+                version.map_or_else(|| id.clone(), |v| format!("{id}@v{v}")),
             )
-            .optional()
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?
-            .ok_or_else(|| ArtifactStoreError::NotFound(id.clone()))?;
-
-        let target_ver = version.unwrap_or(head_version);
-        let (title, label, caps_raw, files_raw, ver_created): (
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-        ) = conn
-            .query_row(
-                "SELECT title, label, capabilities_json, files_json, created_at
-                 FROM artifact_versions WHERE id = ?1 AND version = ?2",
-                params![id, target_ver],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?
-            .ok_or_else(|| ArtifactStoreError::NotFound(format!("{id}@v{target_ver}")))?;
-
-        let capabilities: ArtifactCapabilities =
-            serde_json::from_str(&caps_raw).unwrap_or_default();
+        })?;
         let files: BTreeMap<String, StoredArtifactFile> =
-            serde_json::from_str(&files_raw).unwrap_or_default();
-        let comment_count: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM artifact_comments WHERE target_kind = 'artifact' AND target_id = ?1",
-                params![id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize;
+            serde_json::from_str(&entry.files).unwrap_or_default();
 
         let html = if include_html {
             files
@@ -598,27 +354,7 @@ impl ArtifactStore {
             None
         };
 
-        let summary = build_summary(
-            base_url,
-            &id,
-            target_ver,
-            head_version,
-            title,
-            label,
-            desc,
-            capabilities,
-            agent,
-            project,
-            job,
-            review,
-            comment_count,
-            created_at,
-            if target_ver == head_version {
-                updated_at
-            } else {
-                ver_created
-            },
-        );
+        let summary = build_summary(base_url, entry);
 
         Ok(ArtifactManifest {
             summary,
@@ -633,86 +369,14 @@ impl ArtifactStore {
         base_url: &str,
     ) -> Result<Vec<ArtifactSummary>, ArtifactStoreError> {
         let id = extract_id_from_address(id_or_addr);
-        let conn = self.connect()?;
-        let (head_version, desc, agent, project, job, review, created_at): (
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-        ) = conn
-            .query_row(
-                "SELECT head_version, description, author_agent, project_id, job_id, gateway_review_id, created_at
-                 FROM artifacts WHERE id = ?1 AND deleted = 0",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?
-            .ok_or_else(|| ArtifactStoreError::NotFound(id.clone()))?;
-
-        let comment_count: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM artifact_comments WHERE target_kind = 'artifact' AND target_id = ?1",
-                params![id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize;
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT version, title, label, capabilities_json, created_at
-                 FROM artifact_versions WHERE id = ?1 ORDER BY version DESC",
-            )
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-        let rows = stmt
-            .query_map(params![id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-
-        let mut out = Vec::new();
-        for item in rows {
-            let (ver, title, label, caps_raw, ver_created) =
-                item.map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-            let caps: ArtifactCapabilities = serde_json::from_str(&caps_raw).unwrap_or_default();
-            out.push(build_summary(
-                base_url,
-                &id,
-                ver,
-                head_version,
-                title,
-                label,
-                desc.clone(),
-                caps,
-                agent.clone(),
-                project.clone(),
-                job.clone(),
-                review.clone(),
-                comment_count,
-                created_at.clone(),
-                ver_created,
-            ));
+        let entries = self.catalog.versions(&id)?;
+        if entries.is_empty() {
+            return Err(ArtifactStoreError::NotFound(id));
         }
-        Ok(out)
+        Ok(entries
+            .into_iter()
+            .map(|entry| build_summary(base_url, entry))
+            .collect())
     }
 
     pub fn list(
@@ -721,91 +385,17 @@ impl ArtifactStore {
         limit: usize,
         base_url: &str,
     ) -> Result<Vec<ArtifactSummary>, ArtifactStoreError> {
-        let conn = self.connect()?;
-        let capped = limit.clamp(1, 200) as i64;
-        let mut stmt = conn
-            .prepare(
-                "SELECT a.id, a.head_version, v.title, v.label, a.description, v.capabilities_json,
-                        a.author_agent, a.project_id, a.job_id, a.gateway_review_id,
-                        a.created_at, a.updated_at,
-                        (SELECT COUNT(*) FROM artifact_comments c WHERE c.target_kind = 'artifact' AND c.target_id = a.id)
-                 FROM artifacts a
-                 JOIN artifact_versions v ON v.id = a.id AND v.version = a.head_version
-                 WHERE a.deleted = 0 AND (?1 IS NULL OR a.project_id = ?1)
-                 ORDER BY a.updated_at DESC
-                 LIMIT ?2",
-            )
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-
-        let rows = stmt
-            .query_map(params![project_id, capped], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, i64>(12)?,
-                ))
-            })
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-
-        let mut list = Vec::new();
-        for item in rows {
-            let (
-                id,
-                ver,
-                title,
-                label,
-                desc,
-                caps_raw,
-                agent,
-                project,
-                job,
-                review,
-                created,
-                updated,
-                comments,
-            ) = item.map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-            let caps: ArtifactCapabilities = serde_json::from_str(&caps_raw).unwrap_or_default();
-            list.push(build_summary(
-                base_url,
-                &id,
-                ver,
-                ver,
-                title,
-                label,
-                desc,
-                caps,
-                agent,
-                project,
-                job,
-                review,
-                comments.max(0) as usize,
-                created,
-                updated,
-            ));
-        }
-        Ok(list)
+        Ok(self
+            .catalog
+            .list(project_id, limit)?
+            .into_iter()
+            .map(|entry| build_summary(base_url, entry))
+            .collect())
     }
 
     pub fn delete(&self, id_or_addr: &str) -> Result<bool, ArtifactStoreError> {
         let id = extract_id_from_address(id_or_addr);
-        let conn = self.connect()?;
-        let changed = conn
-            .execute(
-                "UPDATE artifacts SET deleted = 1, updated_at = ?2 WHERE id = ?1 AND deleted = 0",
-                params![id, Utc::now().to_rfc3339()],
-            )
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-        Ok(changed > 0)
+        Ok(self.catalog.delete(id, Utc::now().to_rfc3339())?)
     }
 
     pub fn mutate_data(
@@ -814,7 +404,6 @@ impl ArtifactStore {
         req: ArtifactDataRequest,
     ) -> Result<Value, ArtifactStoreError> {
         let id = extract_id_from_address(artifact_id);
-        let conn = self.connect()?;
         let now_str = Utc::now().to_rfc3339();
         let collection = if req.collection.trim().is_empty() {
             "default"
@@ -825,101 +414,41 @@ impl ArtifactStore {
         match req.op.as_str() {
             "get" => {
                 let doc_id = req.doc_id.as_deref().unwrap_or("root");
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT value_json FROM artifact_kv WHERE artifact_id = ?1 AND collection = ?2 AND doc_id = ?3",
-                        params![id, collection, doc_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                let val = raw
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .unwrap_or(Value::Null);
+                let val = self
+                    .catalog
+                    .documents(&id, collection, Some(doc_id))?
+                    .into_iter()
+                    .next()
+                    .map_or(Value::Null, |d| d.data);
                 Ok(json!({ "collection": collection, "doc_id": doc_id, "data": val }))
             }
             "list" => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT doc_id, value_json, updated_at FROM artifact_kv
-                         WHERE artifact_id = ?1 AND collection = ?2 ORDER BY updated_at ASC",
-                    )
-                    .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                let rows = stmt
-                    .query_map(params![id, collection], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })
-                    .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                let mut items = Vec::new();
-                for r in rows {
-                    let (doc_id, raw, updated_at) =
-                        r.map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                    let data = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
-                    items.push(json!({ "id": doc_id, "data": data, "updated_at": updated_at }));
-                }
+                let items: Vec<_> = self
+                    .catalog
+                    .documents(&id, collection, None)?
+                    .into_iter()
+                    .map(|doc| json!({"id":doc.id,"data":doc.data,"updated_at":doc.updated_at}))
+                    .collect();
                 Ok(json!({ "collection": collection, "documents": items }))
             }
-            "set" => {
+            "set" | "update" => {
+                let merge = req.op == "update";
                 let doc_id = req.doc_id.unwrap_or_else(|| {
-                    format!("doc_{}", &Uuid::new_v4().simple().to_string()[..12])
+                    if merge {
+                        "root".to_owned()
+                    } else {
+                        format!("doc_{}", &Uuid::new_v4().simple().to_string()[..12])
+                    }
                 });
-                let data = req.data.unwrap_or_else(|| json!({}));
-                let serialized = serde_json::to_string(&data)
-                    .map_err(|err| ArtifactStoreError::InvalidRequest(err.to_string()))?;
-                conn.execute(
-                    "INSERT INTO artifact_kv (artifact_id, collection, doc_id, value_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(artifact_id, collection, doc_id)
-                     DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-                    params![id, collection, doc_id, serialized, now_str],
-                )
-                .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
+                let data = self.catalog.save_documents(
+                    id,
+                    collection.into(),
+                    vec![(doc_id.clone(), req.data)],
+                    merge,
+                    now_str.clone(),
+                )?;
                 Ok(
-                    json!({ "collection": collection, "doc_id": doc_id, "data": data, "updated_at": now_str }),
-                )
-            }
-            "update" => {
-                let doc_id = req.doc_id.unwrap_or_else(|| "root".to_string());
-                let existing_raw: Option<String> = conn
-                    .query_row(
-                        "SELECT value_json FROM artifact_kv WHERE artifact_id = ?1 AND collection = ?2 AND doc_id = ?3",
-                        params![id, collection, doc_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                let mut base = existing_raw
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .unwrap_or_else(|| json!({}));
-                match req.data {
-                    Some(Value::Object(patch)) if base.is_object() => {
-                        if let Some(base_obj) = base.as_object_mut() {
-                            for (k, v) in patch {
-                                base_obj.insert(k, v);
-                            }
-                        }
-                    }
-                    Some(replacement) => {
-                        base = replacement;
-                    }
-                    None => {}
-                }
-                let serialized = serde_json::to_string(&base)
-                    .map_err(|err| ArtifactStoreError::InvalidRequest(err.to_string()))?;
-                conn.execute(
-                    "INSERT INTO artifact_kv (artifact_id, collection, doc_id, value_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(artifact_id, collection, doc_id)
-                     DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-                    params![id, collection, doc_id, serialized, now_str],
-                )
-                .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                Ok(
-                    json!({ "collection": collection, "doc_id": doc_id, "data": base, "updated_at": now_str }),
+                    json!({ "collection": collection, "doc_id":doc_id, "data":data, "updated_at":now_str }),
                 )
             }
             "seed" => {
@@ -928,31 +457,25 @@ impl ArtifactStore {
                         "seed requires data to be a JSON object mapping doc_id -> value".into(),
                     ));
                 };
-                let mut count = 0usize;
-                for (doc_id, val) in entries {
-                    let serialized = serde_json::to_string(&val)
-                        .map_err(|err| ArtifactStoreError::InvalidRequest(err.to_string()))?;
-                    conn.execute(
-                        "INSERT INTO artifact_kv (artifact_id, collection, doc_id, value_json, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(artifact_id, collection, doc_id)
-                         DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-                        params![id, collection, doc_id, serialized, now_str],
-                    )
-                    .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                    count += 1;
-                }
+                let count = entries.len();
+                self.catalog.save_documents(
+                    id,
+                    collection.into(),
+                    entries
+                        .into_iter()
+                        .map(|(key, data)| (key, Some(data)))
+                        .collect(),
+                    false,
+                    now_str,
+                )?;
                 Ok(json!({ "collection": collection, "seeded": count }))
             }
             "delete" => {
                 let doc_id = req.doc_id.as_deref().unwrap_or("root");
-                let removed = conn
-                    .execute(
-                        "DELETE FROM artifact_kv WHERE artifact_id = ?1 AND collection = ?2 AND doc_id = ?3",
-                        params![id, collection, doc_id],
-                    )
-                    .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                Ok(json!({ "collection": collection, "doc_id": doc_id, "deleted": removed > 0 }))
+                let removed = self
+                    .catalog
+                    .delete_document(id, collection.into(), doc_id.into())?;
+                Ok(json!({ "collection": collection, "doc_id": doc_id, "deleted": removed }))
             }
             other => Err(ArtifactStoreError::InvalidRequest(format!(
                 "unsupported artifact_data op: {other}"
@@ -993,29 +516,7 @@ impl ArtifactStore {
                 .unwrap_or_else(|| "open".to_string()),
             created_at: Utc::now().to_rfc3339(),
         };
-        let anchor_json = comment
-            .anchor
-            .as_ref()
-            .and_then(|val| serde_json::to_string(val).ok());
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO artifact_comments (id, target_kind, target_id, version, author, surface, anchor_json, body, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                comment.id,
-                comment.target_kind,
-                comment.target_id,
-                comment.version,
-                comment.author,
-                comment.surface,
-                anchor_json,
-                comment.body,
-                comment.status,
-                comment.created_at,
-            ],
-        )
-        .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-        Ok(comment)
+        Ok(self.catalog.add_comment(comment)?)
     }
 
     pub fn list_comments(
@@ -1023,52 +524,15 @@ impl ArtifactStore {
         target_kind: &str,
         target_id: &str,
     ) -> Result<Vec<ArtifactComment>, ArtifactStoreError> {
-        let clean_id = extract_id_from_address(target_id);
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, target_kind, target_id, version, author, surface, anchor_json, body, status, created_at
-                 FROM artifact_comments
-                 WHERE target_kind = ?1 AND target_id = ?2
-                 ORDER BY created_at ASC",
-            )
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-        let rows = stmt
-            .query_map(params![target_kind, clean_id], |row| {
-                let anchor_raw: Option<String> = row.get(6)?;
-                Ok(ArtifactComment {
-                    id: row.get(0)?,
-                    target_kind: row.get(1)?,
-                    target_id: row.get(2)?,
-                    version: row.get(3)?,
-                    author: row.get(4)?,
-                    surface: row.get(5)?,
-                    anchor: anchor_raw.and_then(|s| serde_json::from_str(&s).ok()),
-                    body: row.get(7)?,
-                    status: row.get(8)?,
-                    created_at: row.get(9)?,
-                })
-            })
-            .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-
-        let mut list = Vec::new();
-        for item in rows {
-            list.push(item.map_err(|err| ArtifactStoreError::Storage(err.to_string()))?);
-        }
-        Ok(list)
+        Ok(self
+            .catalog
+            .comments(target_kind.to_owned(), extract_id_from_address(target_id))?)
     }
 
     pub fn count_comments(&self, target_kind: &str, target_id: &str) -> usize {
-        let Ok(conn) = self.connect() else {
-            return 0;
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM artifact_comments WHERE target_kind = ?1 AND target_id = ?2",
-            params![target_kind, target_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as usize
+        self.catalog
+            .count(target_kind.to_owned(), target_id.to_owned())
+            .unwrap_or(0)
     }
 }
 
@@ -1101,42 +565,25 @@ fn extract_html_title(html: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.chars().take(120).collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_summary(
-    base_url: &str,
-    id: &str,
-    version: i64,
-    head_version: i64,
-    title: String,
-    label: Option<String>,
-    description: Option<String>,
-    capabilities: ArtifactCapabilities,
-    author_agent: Option<String>,
-    project_id: Option<String>,
-    job_id: Option<String>,
-    gateway_review_id: Option<String>,
-    comment_count: usize,
-    created_at: String,
-    updated_at: String,
-) -> ArtifactSummary {
+fn build_summary(base_url: &str, entry: Entry) -> ArtifactSummary {
     let clean_base = base_url.trim_end_matches('/');
-    let path = format!("/a/{id}/");
-    let version_path = format!("/a/{id}/v/{version}/");
+    let path = format!("/a/{}/", entry.id);
+    let version_path = format!("/a/{}/v/{}/", entry.id, entry.version);
     ArtifactSummary {
-        id: id.to_string(),
-        version,
-        head_version,
-        title,
-        label,
-        description,
-        capabilities,
-        author_agent,
-        project_id,
-        job_id,
-        gateway_review_id,
-        comment_count,
-        created_at,
-        updated_at,
+        id: entry.id,
+        version: entry.version,
+        head_version: entry.head,
+        title: entry.title,
+        label: entry.label,
+        description: entry.description,
+        capabilities: serde_json::from_str(&entry.capabilities).unwrap_or_default(),
+        author_agent: entry.agent,
+        project_id: entry.project,
+        job_id: entry.job,
+        gateway_review_id: entry.review,
+        comment_count: entry.comments,
+        created_at: entry.created,
+        updated_at: entry.updated,
         url: format!("{clean_base}{path}"),
         version_url: format!("{clean_base}{version_path}"),
         path,

@@ -142,7 +142,7 @@ impl<'a> Recall<'a> {
                 && has_api_token(state, headers)
         } else {
             p.has_role("account-user")
-                && identity::account_id(&p) == Some(state.account_id.as_str())
+                && identity::storage_account(&p) == Some(state.account_id.as_str())
         };
         if !allowed
             || (p.auth_method == AuthMethod::StaticToken
