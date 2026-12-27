@@ -1069,6 +1069,14 @@ pub fn router(state: AppState) -> Router {
             post(surface_bridge::post_client_action),
         )
         .route(
+            "/api/v1/client/actions/result",
+            post(surface_bridge::post_client_action_result),
+        )
+        .route(
+            "/api/v1/client/actions/{action_id}/result",
+            get(surface_bridge::get_client_action_result),
+        )
+        .route(
             "/api/v1/client/actions/stream",
             get(surface_bridge::stream_client_actions),
         )

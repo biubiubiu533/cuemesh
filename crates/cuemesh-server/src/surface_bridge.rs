@@ -6,9 +6,12 @@
 //!   the exact runtime environment without brittle host scraping.
 //! - Agents dispatch validated, allowlisted UI commands (`open_url`, `open_file`,
 //!   `open_report`, `open_artifact`, `navigate_view`, `toggle_right_pane`,
-//!   `toggle_sidebar`, `switch_workspace_mode`, `refresh_feed`) through
+//!   `toggle_sidebar`, `collapse_side_panels`, `get_appearance`, `set_appearance`,
+//!   `switch_workspace_mode`, `refresh_feed`) through
 //!   `cuemesh_automation` MCP tools; CueMesh fans them out in real time over
 //!   `GET /api/v1/client/actions/stream` (SSE with sequence replay).
+//! - Clients report execution receipts via `POST /api/v1/client/actions/result`,
+//!   and callers query them via `GET /api/v1/client/actions/{action_id}/result`.
 
 use super::*;
 use axum::extract::Query;
@@ -23,6 +26,8 @@ const MAX_DCCS: usize = 24;
 const MAX_HOTSPOTS: usize = 60;
 const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_ACTION_HISTORY: usize = 128;
+const MAX_ACTION_CATALOG: usize = 64;
+const MAX_ACTION_RESULT_BYTES: usize = 64 * 1024;
 const MAX_REPORT_MARKDOWN_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -90,6 +95,10 @@ pub struct SurfaceSnapshot {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub right_pane_collapsed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_preference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_theme: Option<String>,
     #[serde(default)]
     pub open_tabs: Vec<SurfaceTabInfo>,
     #[serde(default)]
@@ -100,8 +109,27 @@ pub struct SurfaceSnapshot {
     pub subscriptions: Vec<String>,
     #[serde(default)]
     pub supported_actions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_catalog_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_catalog: Vec<Value>,
     #[serde(default)]
     pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceActionResult {
+    pub action_id: String,
+    pub seq: u64,
+    pub action: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub received_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,17 +153,22 @@ pub struct SurfaceBridgeRegistry {
     store: Option<Arc<dyn Store>>,
     snapshot: Arc<Mutex<Option<SurfaceSnapshot>>>,
     history: Arc<Mutex<(u64, Vec<SurfaceActionEvent>)>>,
+    results: Arc<Mutex<Vec<SurfaceActionResult>>>,
     tx: broadcast::Sender<SurfaceActionEvent>,
+    result_tx: broadcast::Sender<SurfaceActionResult>,
 }
 
 impl Default for SurfaceBridgeRegistry {
     fn default() -> Self {
         let (tx, _) = broadcast::channel(128);
+        let (result_tx, _) = broadcast::channel(128);
         Self {
             store: None,
             snapshot: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new((0, Vec::new()))),
+            results: Arc::new(Mutex::new(Vec::new())),
             tx,
+            result_tx,
         }
     }
 }
@@ -207,6 +240,16 @@ impl SurfaceBridgeRegistry {
         incoming.active_view = sanitize_optional(incoming.active_view, 32);
         incoming.active_session_id = sanitize_optional(incoming.active_session_id, 128);
         incoming.active_agent_id = sanitize_optional(incoming.active_agent_id, 128);
+        incoming.theme_preference = incoming
+            .theme_preference
+            .take()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "light" | "dark" | "system"));
+        incoming.effective_theme = incoming
+            .effective_theme
+            .take()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "light" | "dark"));
         incoming.open_tabs.truncate(MAX_TABS);
         for tab in &mut incoming.open_tabs {
             tab.id = clamp_text(&tab.id, 96);
@@ -254,6 +297,8 @@ impl SurfaceBridgeRegistry {
         for act in &mut incoming.supported_actions {
             *act = clamp_text(act, 48);
         }
+        incoming.action_catalog_version = sanitize_optional(incoming.action_catalog_version, 32);
+        incoming.action_catalog.truncate(MAX_ACTION_CATALOG);
         incoming.updated_at = now();
         *self.snapshot.lock().await = Some(incoming.clone());
         incoming
@@ -295,6 +340,101 @@ impl SurfaceBridgeRegistry {
     #[cfg(test)]
     pub(crate) async fn history_snapshot(&self) -> Vec<SurfaceActionEvent> {
         self.history.lock().await.1.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_results(&self) -> broadcast::Receiver<SurfaceActionResult> {
+        self.result_tx.subscribe()
+    }
+
+    pub async fn record_result(
+        &self,
+        mut incoming: SurfaceActionResult,
+    ) -> Result<SurfaceActionResult, ServerError> {
+        incoming.action_id = incoming.action_id.trim().to_owned();
+        if incoming.action_id.is_empty()
+            || incoming.action_id.len() > 128
+            || incoming.action_id.chars().any(char::is_control)
+        {
+            return Err(ServerError::InvalidRequest(
+                "actionId must be a non-empty string up to 128 bytes without control characters"
+                    .into(),
+            ));
+        }
+        if incoming.seq == 0 {
+            return Err(ServerError::InvalidRequest(
+                "seq must be a positive integer".into(),
+            ));
+        }
+        incoming.action = incoming.action.trim().to_owned();
+        if incoming.action.is_empty()
+            || incoming.action.len() > 64
+            || incoming.action.chars().any(char::is_control)
+        {
+            return Err(ServerError::InvalidRequest(
+                "action must be a non-empty string up to 64 bytes without control characters"
+                    .into(),
+            ));
+        }
+        if let Some(ref res) = incoming.result {
+            if !res.is_object() {
+                return Err(ServerError::InvalidRequest(
+                    "result must be a JSON object when provided".into(),
+                ));
+            }
+            let encoded_len = serde_json::to_vec(res)
+                .map_err(|e| ServerError::InvalidRequest(format!("invalid result JSON: {e}")))?
+                .len();
+            if encoded_len > MAX_ACTION_RESULT_BYTES {
+                return Err(ServerError::InvalidRequest(format!(
+                    "result must be at most {MAX_ACTION_RESULT_BYTES} bytes"
+                )));
+            }
+        }
+        incoming.error = sanitize_optional(incoming.error.take(), 1024);
+
+        // If the action event is still in history, ensure seq and action match.
+        {
+            let history = self.history.lock().await;
+            if let Some(ev) = history.1.iter().find(|ev| ev.id == incoming.action_id) {
+                if ev.seq != incoming.seq || ev.action != incoming.action {
+                    return Err(ServerError::InvalidRequest(
+                        "action result seq or action does not match dispatched event".into(),
+                    ));
+                }
+            }
+        }
+
+        incoming.received_at = now();
+        let mut results = self.results.lock().await;
+        if let Some(existing) = results
+            .iter_mut()
+            .find(|r| r.action_id == incoming.action_id)
+        {
+            *existing = incoming.clone();
+        } else {
+            results.push(incoming.clone());
+            if results.len() > MAX_ACTION_HISTORY {
+                let drain = results.len() - MAX_ACTION_HISTORY;
+                results.drain(0..drain);
+            }
+        }
+        drop(results);
+        let _ = self.result_tx.send(incoming.clone());
+        Ok(incoming)
+    }
+
+    pub async fn action_result(&self, action_id: &str) -> Option<SurfaceActionResult> {
+        let target = action_id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.results
+            .lock()
+            .await
+            .iter()
+            .find(|r| r.action_id == target)
+            .cloned()
     }
 
     async fn mark_read(&self, id: &str, read: bool) -> Result<(), ServerError> {
@@ -577,6 +717,41 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
         "toggle_right_pane" | "toggle_sidebar" => {
             let open = obj.get("open").and_then(Value::as_bool);
             Ok(json!({ "open": open }))
+        }
+        "collapse_side_panels" => {
+            let left = match obj.get("left") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err(ServerError::InvalidRequest(
+                        "collapse_side_panels `left` must be a boolean".into(),
+                    ));
+                }
+            };
+            let right = match obj.get("right") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err(ServerError::InvalidRequest(
+                        "collapse_side_panels `right` must be a boolean".into(),
+                    ));
+                }
+            };
+            Ok(json!({ "left": left, "right": right }))
+        }
+        "get_appearance" => Ok(json!({})),
+        "set_appearance" => {
+            let theme = obj
+                .get("theme")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !matches!(theme, "light" | "dark" | "system") {
+                return Err(ServerError::InvalidRequest(
+                    "set_appearance requires `theme` in: light, dark, system".into(),
+                ));
+            }
+            Ok(json!({ "theme": theme }))
         }
         "switch_workspace_mode" => {
             let mode = obj
@@ -989,6 +1164,32 @@ pub(super) async fn post_client_action(
         "dispatched": true,
         "deliveredSubscribers": delivered,
         "event": ev,
+    })))
+}
+
+pub(super) async fn post_client_action_result(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Json(incoming): Json<SurfaceActionResult>,
+) -> Result<Json<Value>, ServerError> {
+    let saved = state.surface_bridge.record_result(incoming).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "result": saved,
+    })))
+}
+
+pub(super) async fn get_client_action_result(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(action_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let Some(saved) = state.surface_bridge.action_result(&action_id).await else {
+        return Err(ServerError::NotFound(format!(
+            "No action result recorded for '{action_id}'"
+        )));
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "result": saved,
     })))
 }
 
@@ -1847,5 +2048,138 @@ agents:
                 .unwrap()["unreadCount"],
             0
         );
+    }
+
+    #[tokio::test]
+    async fn surface_bridge_validates_appearance_panel_actions_and_action_results() {
+        let bridge = SurfaceBridgeRegistry::default();
+
+        // Snapshot accepts appearance and action catalog fields and normalizes invalid themes.
+        let saved: SurfaceSnapshot = bridge
+            .update_snapshot(
+                serde_json::from_value(json!({
+                    "clientId": "dcc-mcp-desktop",
+                    "appName": "DCC Buddy",
+                    "themePreference": "SYSTEM",
+                    "effectiveTheme": "dark",
+                    "actionCatalogVersion": "1.0.0",
+                    "actionCatalog": [
+                        { "id": "get_appearance", "surface": "settings", "callable": true },
+                        { "id": "collapse_side_panels", "surface": "workspace", "callable": true }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(saved.theme_preference.as_deref(), Some("system"));
+        assert_eq!(saved.effective_theme.as_deref(), Some("dark"));
+        assert_eq!(saved.action_catalog_version.as_deref(), Some("1.0.0"));
+        assert_eq!(saved.action_catalog.len(), 2);
+
+        let invalid_theme = bridge
+            .update_snapshot(
+                serde_json::from_value(json!({
+                    "themePreference": "neon",
+                    "effectiveTheme": "purple"
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(invalid_theme.theme_preference, None);
+        assert_eq!(invalid_theme.effective_theme, None);
+
+        // Allowlisted panel and appearance actions validate strictly.
+        assert_eq!(
+            validate_surface_action("collapse_side_panels", json!({})).unwrap(),
+            json!({ "left": true, "right": true })
+        );
+        assert_eq!(
+            validate_surface_action("collapse_side_panels", json!({ "left": false })).unwrap(),
+            json!({ "left": false, "right": true })
+        );
+        assert!(
+            validate_surface_action("collapse_side_panels", json!({ "left": "yes" })).is_err()
+        );
+        assert!(
+            validate_surface_action("collapse_side_panels", json!({ "right": 1 })).is_err()
+        );
+        assert_eq!(
+            validate_surface_action("get_appearance", json!({})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            validate_surface_action("set_appearance", json!({ "theme": "system" })).unwrap(),
+            json!({ "theme": "system" })
+        );
+        assert_eq!(
+            validate_surface_action("set_appearance", json!({ "theme": "light" })).unwrap(),
+            json!({ "theme": "light" })
+        );
+        assert!(validate_surface_action("set_appearance", json!({})).is_err());
+        assert!(
+            validate_surface_action("set_appearance", json!({ "theme": "rainbow" })).is_err()
+        );
+
+        // Dispatch action and verify correlated receipt recording & broadcast subscription.
+        let mut res_rx = bridge.subscribe_results();
+        let (ev, _) = bridge
+            .dispatch("set_appearance", json!({ "theme": "dark" }), None, None, None)
+            .await
+            .unwrap();
+
+        // Reject invalid result payloads and mismatched event metadata.
+        for bad in [
+            json!({ "actionId": "", "seq": 1, "action": "set_appearance", "ok": true }),
+            json!({ "actionId": "act_x", "seq": 0, "action": "set_appearance", "ok": true }),
+            json!({ "actionId": "act_x", "seq": 1, "action": "", "ok": true }),
+            json!({ "actionId": "act_x", "seq": 1, "action": "set_appearance", "ok": true, "result": "not-an-object" }),
+            json!({ "actionId": ev.id, "seq": ev.seq + 1, "action": ev.action, "ok": true }),
+            json!({ "actionId": ev.id, "seq": ev.seq, "action": "get_appearance", "ok": true }),
+        ] {
+            let parsed: SurfaceActionResult = serde_json::from_value(bad).unwrap();
+            assert!(bridge.record_result(parsed).await.is_err());
+        }
+
+        let stored = bridge
+            .record_result(
+                serde_json::from_value(json!({
+                    "actionId": ev.id,
+                    "seq": ev.seq,
+                    "action": ev.action,
+                    "ok": true,
+                    "result": { "preference": "dark", "effectiveTheme": "dark" }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.action_id, ev.id);
+        assert!(!stored.received_at.is_empty());
+
+        let received = res_rx.recv().await.unwrap();
+        assert_eq!(received.action_id, ev.id);
+        assert_eq!(received.result.unwrap()["effectiveTheme"], "dark");
+
+        // Retrying the same actionId updates in place idempotently.
+        let updated = bridge
+            .record_result(
+                serde_json::from_value(json!({
+                    "actionId": ev.id,
+                    "seq": ev.seq,
+                    "action": ev.action,
+                    "ok": false,
+                    "error": "failed with token=sk-secret123456"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!updated.ok);
+        let fetched = bridge.action_result(&ev.id).await.unwrap();
+        assert!(!fetched.ok);
+        assert!(fetched
+            .error
+            .as_deref()
+            .is_some_and(|e| !e.contains("sk-secret123456")));
     }
 }

@@ -1435,6 +1435,161 @@ agents:
     }
 
     #[tokio::test]
+    async fn client_action_results_validate_correlate_and_enforce_auth_and_scope() {
+        let (_dir, state, app) = build_multi_account_app().await;
+        let (_, account) = req_json(
+            &app,
+            "POST",
+            "/api/v1/accounts",
+            None,
+            Some(json!({"id":"alpha"})),
+        )
+        .await;
+        let token = Some(account["token"].as_str().unwrap());
+
+        // Snapshot stores appearance and action catalog fields.
+        let (status, _) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/state",
+            token,
+            Some(json!({
+                "appName": "DCC Buddy",
+                "themePreference": "system",
+                "effectiveTheme": "dark",
+                "actionCatalogVersion": "1.0.0",
+                "actionCatalog": [{ "id": "get_appearance", "callable": true }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, snap) = req_json(&app, "GET", "/api/v1/client/state", token, None).await;
+        assert_eq!(snap["state"]["themePreference"], "system");
+        assert_eq!(snap["state"]["effectiveTheme"], "dark");
+        assert_eq!(snap["state"]["actionCatalogVersion"], "1.0.0");
+        assert_eq!(snap["state"]["actionCatalog"].as_array().unwrap().len(), 1);
+
+        // Dispatch newly allowlisted actions.
+        let (status, dispatched) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions",
+            token,
+            Some(json!({ "action": "set_appearance", "params": { "theme": "light" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let action_id = dispatched["event"]["id"].as_str().unwrap();
+        let seq = dispatched["event"]["seq"].as_u64().unwrap();
+
+        let (status, _) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions",
+            token,
+            Some(json!({ "action": "collapse_side_panels", "params": { "left": true } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions",
+            token,
+            Some(json!({ "action": "get_appearance", "params": {} })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions",
+            token,
+            Some(json!({ "action": "set_appearance", "params": { "theme": "invalid" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Reject invalid and mismatched receipt payloads.
+        let (status, _) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions/result",
+            token,
+            Some(json!({
+                "actionId": action_id,
+                "seq": seq + 1,
+                "action": "set_appearance",
+                "ok": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Valid receipt is readable only by the owning account.
+        let (status, posted) = req_json(
+            &app,
+            "POST",
+            "/api/v1/client/actions/result",
+            token,
+            Some(json!({
+                "actionId": action_id,
+                "seq": seq,
+                "action": "set_appearance",
+                "ok": true,
+                "result": { "preference": "light", "effectiveTheme": "light" }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(posted["ok"], true);
+
+        let result_path = format!("/api/v1/client/actions/{action_id}/result");
+        let (status, own_res) = req_json(&app, "GET", &result_path, token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(own_res["result"]["actionId"], action_id);
+        assert_eq!(own_res["result"]["result"]["effectiveTheme"], "light");
+
+        let (status, _) = req_json(&app, "GET", &result_path, None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Token-protected router rejects unauthenticated receipt reads/writes.
+        let protected_set = ManifestSet::load(&_dir.path().join("manifests")).unwrap();
+        let protected_state = AppState::new(
+            Directory::new(protected_set),
+            state.store.clone(),
+            "local",
+            "127.0.0.1:0",
+            Some("secret-token".into()),
+        )
+        .unwrap();
+        let protected_app = router(protected_state);
+        let (status, _) = req_json(
+            &protected_app,
+            "POST",
+            "/api/v1/client/actions/result",
+            None,
+            Some(json!({
+                "actionId": "act_unauth",
+                "seq": 1,
+                "action": "get_appearance",
+                "ok": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = req_json(
+            &protected_app,
+            "GET",
+            "/api/v1/client/actions/act_unauth/result",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn harness_replaces_profile_skill_roots_and_preserves_cli_roots() {
         let (_dir, state, app) = build_multi_account_app().await;
         state.harness.add_skill_dirs(vec!["cli".into()]);
