@@ -447,7 +447,12 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
 }
 
 fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
-    if let Some(url) = item.link_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(url) = item
+        .link_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return format!("url:{}", url.to_ascii_lowercase());
     }
     if !item.id.trim().is_empty() {
@@ -455,7 +460,11 @@ fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
     }
     format!(
         "title:{}|{}",
-        item.source.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        item.source
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
         item.title.trim().to_ascii_lowercase()
     )
 }
@@ -602,8 +611,8 @@ pub(crate) async fn query_hotspots_core(
         for entry in feed_items {
             let inner = &entry.entry;
             if !topic_low.is_empty() {
-                let tag_hay = format!("{} {} {}", inner.kind, inner.source, inner.title)
-                    .to_lowercase();
+                let tag_hay =
+                    format!("{} {} {}", inner.kind, inner.source, inner.title).to_lowercase();
                 if !tag_hay.contains(&topic_low) {
                     continue;
                 }

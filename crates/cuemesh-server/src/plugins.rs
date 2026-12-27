@@ -1346,12 +1346,8 @@ pub(super) async fn query_plugin_availability(
                     .map(String::from)
             });
 
-        let binding = agent.and_then(|a| {
-            a.mcp_servers
-                .items
-                .iter()
-                .find(|b| b.reference == entry.id)
-        });
+        let binding =
+            agent.and_then(|a| a.mcp_servers.items.iter().find(|b| b.reference == entry.id));
         let is_bound = binding.is_some();
 
         let transport_supported =
@@ -1379,7 +1375,8 @@ pub(super) async fn query_plugin_availability(
 
         if cap == crate::plugin_capability::EffectiveCapability::Disabled && !is_bound {
             reason = Some("disabled: plugin is installed or declared but not bound to this agent");
-            remediation = Some("Bind this plugin to the agent in its configuration before enabling it.");
+            remediation =
+                Some("Bind this plugin to the agent in its configuration before enabling it.");
         } else if host_snapshot_stale
             && matches!(
                 cap,
