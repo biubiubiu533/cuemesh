@@ -422,6 +422,15 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 .map(str::trim)
                 .filter(|p| matches!(*p, "right" | "main"))
                 .unwrap_or("right");
+            let activate = obj
+                .get("activate")
+                .and_then(Value::as_bool)
+                .unwrap_or(pane == "main");
+            let preserve_call = obj
+                .get("preserve_call")
+                .or_else(|| obj.get("preserveCall"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             Ok(json!({
                 "sessionId": session_id,
                 "label": label,
@@ -431,6 +440,8 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 "role": role,
                 "parentSessionId": parent_session_id,
                 "pane": pane,
+                "activate": activate,
+                "preserveCall": preserve_call,
             }))
         }
         "navigate_view" => {

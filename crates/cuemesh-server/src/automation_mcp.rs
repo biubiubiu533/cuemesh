@@ -380,6 +380,18 @@ struct ReadExternalSessionArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CreateThreadArgs {
+    title: String,
+    #[serde(default)]
+    project_dir: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    git_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ControlDesktopUiArgs {
     action: String,
     #[serde(default)]
@@ -392,6 +404,14 @@ struct ControlDesktopUiArgs {
     markdown: Option<String>,
     #[serde(default)]
     artifact_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    pane: Option<String>,
+    #[serde(default)]
+    activate: Option<bool>,
+    #[serde(default)]
+    preserve_call: Option<bool>,
     #[serde(default)]
     view: Option<String>,
     #[serde(default)]
@@ -802,6 +822,7 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
             "open_file",
             "open_report",
             "open_artifact",
+            "open_session_tab",
             "navigate_view",
             "toggle_right_pane",
             "toggle_sidebar",
@@ -828,6 +849,93 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     .await)
 }
 
+async fn create_thread_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: CreateThreadArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid create_thread arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let title = request.title.trim();
+    if title.is_empty() || title.chars().any(char::is_control) {
+        return Err(invalid("create_thread requires a non-empty `title`"));
+    }
+    let agent_id = request
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&scope.agent)
+        .to_string();
+    let project_dir = request
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let git_branch = request
+        .git_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Deduplicate repeated voice requests for an identical active empty thread.
+    let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
+    for (existing_id, meta) in &meta_map {
+        if meta.get("deleted").and_then(Value::as_bool).unwrap_or(false)
+            || meta.get("archived").and_then(Value::as_bool).unwrap_or(false)
+        {
+            continue;
+        }
+        let meta_title = meta.get("title").and_then(Value::as_str).map(str::trim);
+        let meta_project = meta
+            .get("projectDir")
+            .or_else(|| meta.get("project_dir"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if meta_title == Some(title) && meta_project == project_dir.as_deref() {
+            if let Ok(Some(existing)) = scope.state.store.get_session(existing_id).await {
+                if existing.agent_id == agent_id && existing.message_count == 0 {
+                    return Ok(json!({
+                        "ok": true,
+                        "sessionId": existing.id,
+                        "agentId": existing.agent_id,
+                        "title": title,
+                        "projectDir": project_dir,
+                        "gitBranch": git_branch,
+                        "dispatched": false,
+                        "deduplicated": true,
+                    }));
+                }
+            }
+        }
+    }
+
+    let session = crate::open_session_for_agent(&scope.state, &agent_id).await?;
+    let updated = crate::apply_session_meta_patch(
+        &scope.state,
+        &session,
+        crate::UpdateSessionRequest {
+            title: Some(title.to_string()),
+            archived: Some(false),
+            project_dir: project_dir.clone(),
+            git_branch: git_branch.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "sessionId": updated.get("id").and_then(Value::as_str).unwrap_or(&session.id),
+        "agentId": agent_id,
+        "title": title,
+        "projectDir": project_dir,
+        "gitBranch": git_branch,
+        "dispatched": false,
+        "deduplicated": false,
+    }))
+}
+
 async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: ControlDesktopUiArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid control_desktop_ui arguments: {error}")))?;
@@ -838,12 +946,43 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
     if action == "schedules_updated" {
         return Err(invalid("schedules_updated is an internal system event"));
     }
+    if action == "open_session_tab" {
+        let target_id = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("open_session_tab requires `session_id`"))?;
+        let exists = scope.state.store.get_session(target_id).await?.is_some();
+        if !exists {
+            return Err(ServerError::NotFound(format!(
+                "Session '{target_id}' was not found"
+            )));
+        }
+        let (_, meta_map) = crate::load_session_threads_meta(&scope.state).await?;
+        if let Some(meta) = meta_map.get(target_id) {
+            if meta.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(ServerError::NotFound(format!(
+                    "Session '{target_id}' has been deleted"
+                )));
+            }
+            if meta.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(invalid(format!(
+                    "Session '{target_id}' is archived; unarchive it before opening a tab"
+                )));
+            }
+        }
+    }
     let params = json!({
         "url": request.url,
         "file_path": request.file_path,
         "title": request.title,
         "markdown": request.markdown,
         "artifact_id": request.artifact_id,
+        "session_id": request.session_id,
+        "pane": request.pane,
+        "activate": request.activate,
+        "preserve_call": request.preserve_call,
         "view": request.view,
         "mode": request.mode,
         "open": request.open,
@@ -1036,20 +1175,39 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "annotations": {"readOnlyHint": true}
         },
         {
+            "name": "create_thread",
+            "description": "Create an empty titled CueMesh conversation thread scoped to an explicit project and agent without dispatching a message. Deduplicates identical active empty threads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Non-empty title for the new conversation thread"},
+                    "project_dir": {"type": "string", "description": "Optional project directory to bind the thread to"},
+                    "agent_id": {"type": "string", "description": "Optional target agent id (defaults to the current automation agent)"},
+                    "git_branch": {"type": "string", "description": "Optional git branch metadata for the thread"}
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "control_desktop_ui",
-            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); or explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`).",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), interactive Space artifact (`open_artifact`), or existing conversation tab (`open_session_tab`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); refresh hotspots (`refresh_feed`); or explicitly set a hotspot's like state by stable ID (`set_hotspot_like` with `id` and boolean `liked`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"]
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed", "set_hotspot_like"]
                     },
                     "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
                     "file_path": {"type": "string", "description": "Local file path for `open_file`"},
-                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, or `open_artifact`"},
+                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, `open_artifact`, or `open_session_tab`"},
                     "markdown": {"type": "string", "description": "Markdown body for `open_report`"},
                     "artifact_id": {"type": "string", "description": "Optional artifact id for `open_artifact`"},
+                    "session_id": {"type": "string", "description": "Target CueMesh session id for `open_session_tab`"},
+                    "pane": {"type": "string", "enum": ["right", "main"], "description": "Target pane for `open_session_tab` ('right' opens a tab alongside without switching the active thread; 'main' switches active thread)"},
+                    "activate": {"type": "boolean", "description": "Whether `open_session_tab` switches the active thread (defaults to false for 'right' pane)"},
+                    "preserve_call": {"type": "boolean", "description": "Keep the current voice call active unless explicitly transferred (defaults to true)"},
                     "view": {"type": "string", "enum": ["home", "feed", "memory", "automations", "files", "plugins", "settings"]},
                     "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
                     "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
@@ -1555,6 +1713,7 @@ async fn rpc(
                 "list_external_providers" => list_external_providers_tool(&scope, args).await,
                 "list_external_sessions" => list_external_sessions_tool(&scope, args).await,
                 "read_external_session" => read_external_session_tool(&scope, args).await,
+                "create_thread" => create_thread_tool(&scope, args).await,
                 "control_desktop_ui" => control_desktop_ui_tool(&scope, args).await,
                 "list_command_receipts" => list_command_receipts_tool(&scope, args).await,
                 "read_command_output" => read_command_output_tool(&scope, args).await,
@@ -1956,6 +2115,7 @@ mod tests {
                 "read_conversation",
                 "get_workspace_environment",
                 "list_hotspots",
+                "create_thread",
                 "control_desktop_ui",
                 "list_external_providers",
                 "list_external_sessions",
