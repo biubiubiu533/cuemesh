@@ -448,8 +448,12 @@ pub(super) fn codex_config_args(
         // An ID such as `...` sanitizes to an empty string. Fall back to a
         // deterministic, nonempty key derived from the full ID so an enabled
         // server is never silently dropped from the Codex configuration.
-        let base_key = sanitize_codex_toml_key(&entry.id)
-            .unwrap_or_else(|| format!("server_{}", &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]));
+        let base_key = sanitize_codex_toml_key(&entry.id).unwrap_or_else(|| {
+            format!(
+                "server_{}",
+                &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]
+            )
+        });
         // Distinct catalog IDs can sanitize to the same TOML key (e.g. `a.b`
         // and `ab`). Append a short digest of the full ID on collision so both
         // bindings remain distinct and stable across restarts; IDs with no
@@ -951,17 +955,23 @@ pub(super) async fn query_plugin_availability(
     include_disabled: bool,
 ) -> Result<Value, ServerError> {
     let installed = installed_map(state).await?;
-    let directory = state.directory.read().await.clone();
-    let overrides = state.store.plugin_overrides(agent_id).await.unwrap_or_default();
+    let directory = state.directory.clone();
+    let overrides = state
+        .store
+        .plugin_overrides(agent_id)
+        .await
+        .unwrap_or_default();
     let agent = directory.agent(agent_id).ok();
     let snap = state.surface_bridge.snapshot().await;
 
     let host_filter = host.map(str::trim).filter(|s| !s.is_empty());
-    let host_offline = host_filter.is_some_and(|target| {
-        match &snap {
-            Some(s) => !s.online_dccs.iter().any(|d| d.eq_ignore_ascii_case(target)),
-            None => true,
-        }
+    let host_offline = host_filter.is_some_and(|target| match &snap {
+        Some(s) => !s.online_dccs.iter().any(|d| {
+            d.dcc_app.eq_ignore_ascii_case(target)
+                || d.id.eq_ignore_ascii_case(target)
+                || d.name.eq_ignore_ascii_case(target)
+        }),
+        None => true,
     });
 
     let mut entries = Vec::new();
@@ -978,19 +988,28 @@ pub(super) async fn query_plugin_availability(
         let version = installed
             .get(&entry.id)
             .map(|p| p.version.clone())
-            .or_else(|| entry.extra.get("version").and_then(Value::as_str).map(String::from));
+            .or_else(|| {
+                entry
+                    .extra
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            });
 
-        let binding_enabled = agent.and_then(|a| {
-            a.mcp_servers
-                .items
-                .iter()
-                .find(|b| b.reference == entry.id)
-                .map(|b| b.enabled)
-        }).unwrap_or(None);
+        let binding_enabled = agent
+            .and_then(|a| {
+                a.mcp_servers
+                    .items
+                    .iter()
+                    .find(|b| b.reference == entry.id)
+                    .map(|b| b.enabled)
+            })
+            .unwrap_or(None);
 
         let transport_supported =
             crate::plugin_capability::transport_supported(&directory, agent_id, entry);
-        let enabled = crate::plugin_capability::effective_enabled(&overrides, binding_enabled, &entry.id);
+        let enabled =
+            crate::plugin_capability::effective_enabled(&overrides, binding_enabled, &entry.id);
         let connectable = crate::plugin_capability::connectable(entry);
         let observed_callable =
             crate::plugin_capability::observed_callable(&state.mcp_apps, agent_id, &entry.id).await;
