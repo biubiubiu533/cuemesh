@@ -194,6 +194,7 @@ async fn dispatch_rpc_item(
             let mut capabilities = json!({
                 "tools": { "listChanged": list_changed },
                 "resources": {},
+                "completions": {},
             });
             if skills_enabled {
                 capabilities["extensions"] = json!({
@@ -229,6 +230,17 @@ async fn dispatch_rpc_item(
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/list" => match mcp_skills::handle_resources_list(state).await {
+            Ok(res) => json_rpc_ok_value(id, res),
+            Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+        },
+        "resources/templates/list" => {
+            match mcp_skills::handle_resources_templates_list(state).await {
+                Ok(res) => json_rpc_ok_value(id, res),
+                Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+            }
+        }
+        "completion/complete" => match mcp_skills::handle_completion_complete(state, &params).await
+        {
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
