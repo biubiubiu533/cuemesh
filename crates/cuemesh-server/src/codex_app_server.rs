@@ -1271,6 +1271,7 @@ pub(super) async fn prompt<'a>(
             let mut pending: Option<(u32, String)> = None;
             let mut rejected = None;
             let mut tool_calls = steering::Calls::default();
+            let mut active_mcp_calls = ActiveMcpCalls::default();
             let continuation = steering::Continuation {
                 account: account_id,
                 policy_revision: effective_policy_rev,
@@ -1319,6 +1320,7 @@ pub(super) async fn prompt<'a>(
                     request_matches.then_some(sink),
                     Some(&open_tools),
                     Some(&progress),
+                    request_matches.then_some(&active_mcp_calls),
                 )
                 .await?;
                 // Form defaults and examples can contain credentials. Only the
@@ -1375,8 +1377,9 @@ pub(super) async fn prompt<'a>(
                         Some("item/started" | "item/completed")
                     )
                 {
-                    let count =
-                        tool_calls.observe(&event["item"], value["method"] == "item/started");
+                    let started = value["method"] == "item/started";
+                    let count = tool_calls.observe(&event["item"], started);
+                    active_mcp_calls.observe(&event["item"], started);
                     open_tools.store(count, std::sync::atomic::Ordering::SeqCst);
                 }
                 match value["method"].as_str() {
@@ -1446,6 +1449,16 @@ pub(super) async fn prompt<'a>(
                                 .unwrap_or(item_type);
                             let srv = item["server"].as_str();
                             let label = match srv {
+                                Some(s)
+                                    if item_type == "mcpToolCall"
+                                        && is_gateway_wrapper(s, raw_name) =>
+                                {
+                                    parse_gateway_call(s, raw_name, item.get("arguments"))
+                                        .map(|gw| gw.display_label())
+                                        .unwrap_or_else(|| {
+                                            format!("{s} · {raw_name} (unidentified)")
+                                        })
+                                }
                                 Some(s) => format!("{s} · {raw_name}"),
                                 None => format_tool_label(raw_name, None),
                             };
@@ -1853,7 +1866,424 @@ async fn send(process: &mut AcpProcess, value: Value) -> Result<(), ServerError>
     process.stdin.flush().await.map_err(|_| invalid_response())
 }
 
+const GATEWAY_SERVER: &str = "dcc-mcp-gateway";
+const MAX_GATEWAY_ARG_KEYS: usize = 8;
+const MAX_GATEWAY_ARRAY_ITEMS: usize = 6;
+const MAX_GATEWAY_ARG_DEPTH: usize = 2;
+const MAX_GATEWAY_STRING_CHARS: usize = 80;
+const MAX_GATEWAY_ARGS_SUMMARY_CHARS: usize = 240;
+const MAX_GATEWAY_OPS_PREVIEW: usize = 4;
+
+fn is_gateway_wrapper(server: &str, tool: &str) -> bool {
+    server == GATEWAY_SERVER && matches!(tool, "call" | "call_tool" | "call_tools")
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn parse_gateway_slug(slug: &str) -> Option<(String, String)> {
+    let mut parts = slug.split('.');
+    let (Some(app), Some(instance), Some(operation), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if app.is_empty()
+        || instance.is_empty()
+        || operation.is_empty()
+        || !slug.bytes().all(is_identifier_byte)
+    {
+        return None;
+    }
+    Some((format!("{app}.{instance}"), operation.to_owned()))
+}
+
+fn is_sensitive_arg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "env"
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("authorization")
+        || lower.contains("password")
+        || lower.contains("cookie")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_gateway_value(value: &Value, depth: usize) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let clean = redact_secrets(s);
+            truncate_chars(&clean, MAX_GATEWAY_STRING_CHARS)
+        }
+        Value::Array(items) => {
+            if depth >= MAX_GATEWAY_ARG_DEPTH {
+                return format!("[{} items]", items.len());
+            }
+            let shown: Vec<String> = items
+                .iter()
+                .take(MAX_GATEWAY_ARRAY_ITEMS)
+                .map(|item| format_gateway_value(item, depth + 1))
+                .collect();
+            let suffix = if items.len() > MAX_GATEWAY_ARRAY_ITEMS {
+                format!(", … +{} more", items.len() - MAX_GATEWAY_ARRAY_ITEMS)
+            } else {
+                String::new()
+            };
+            format!("[{}{suffix}]", shown.join(", "))
+        }
+        Value::Object(map) => {
+            if depth >= MAX_GATEWAY_ARG_DEPTH {
+                return format!("{{{} keys}}", map.len());
+            }
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| k.as_str());
+            let shown: Vec<String> = entries
+                .iter()
+                .take(MAX_GATEWAY_ARG_KEYS)
+                .map(|(k, v)| {
+                    if is_sensitive_arg_key(k) {
+                        format!("{k}=[REDACTED]")
+                    } else {
+                        format!("{k}={}", format_gateway_value(v, depth + 1))
+                    }
+                })
+                .collect();
+            let suffix = if entries.len() > MAX_GATEWAY_ARG_KEYS {
+                format!(", … +{} more", entries.len() - MAX_GATEWAY_ARG_KEYS)
+            } else {
+                String::new()
+            };
+            format!("{{{}{suffix}}}", shown.join(", "))
+        }
+    }
+}
+
+fn summarize_gateway_args(args: Option<&Value>) -> Option<String> {
+    let val = args?;
+    if val.is_null() {
+        return None;
+    }
+    let summary = match val {
+        Value::Object(map) if map.is_empty() => return None,
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| k.as_str());
+            let shown: Vec<String> = entries
+                .iter()
+                .take(MAX_GATEWAY_ARG_KEYS)
+                .map(|(k, v)| {
+                    if is_sensitive_arg_key(k) {
+                        format!("{k}=[REDACTED]")
+                    } else {
+                        format!("{k}={}", format_gateway_value(v, 1))
+                    }
+                })
+                .collect();
+            let suffix = if entries.len() > MAX_GATEWAY_ARG_KEYS {
+                format!(", … +{} more", entries.len() - MAX_GATEWAY_ARG_KEYS)
+            } else {
+                String::new()
+            };
+            format!("{}{suffix}", shown.join(", "))
+        }
+        other => format_gateway_value(other, 0),
+    };
+    Some(truncate_chars(&summary, MAX_GATEWAY_ARGS_SUMMARY_CHARS))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedGatewayOp {
+    target: String,
+    operation: String,
+    args_summary: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GatewayCall {
+    server: String,
+    wrapper: String,
+    operations: Vec<ParsedGatewayOp>,
+}
+
+impl GatewayCall {
+    fn display_label(&self) -> String {
+        let mut targets = Vec::new();
+        for op in &self.operations {
+            if !targets.contains(&op.target) {
+                targets.push(op.target.clone());
+            }
+        }
+        let target_text = targets
+            .iter()
+            .take(MAX_GATEWAY_OPS_PREVIEW)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ops_text = self
+            .operations
+            .iter()
+            .take(MAX_GATEWAY_OPS_PREVIEW)
+            .map(|op| op.operation.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = self
+            .operations
+            .len()
+            .saturating_sub(MAX_GATEWAY_OPS_PREVIEW);
+        let ops_suffix = if extra > 0 {
+            format!(", +{extra} more")
+        } else {
+            String::new()
+        };
+        format!("{target_text} · {ops_text}{ops_suffix}")
+    }
+
+    fn approval_title_and_detail(&self) -> (String, String) {
+        if let [op] = self.operations.as_slice() {
+            let title = format!("Approve DCC action: {} ({})", op.operation, op.target);
+            let mut details = vec![format!("target: {}", op.target)];
+            if let Some(args) = &op.args_summary {
+                details.push(format!("args: {args}"));
+            }
+            details.push(format!("via: {}.{}", self.server, self.wrapper));
+            return (title, details.join(" · "));
+        }
+        let mut targets = Vec::new();
+        let mut ops = Vec::new();
+        let mut arg_parts = Vec::new();
+        for op in &self.operations {
+            if !targets.contains(&op.target) {
+                targets.push(op.target.clone());
+            }
+            ops.push(op.operation.as_str());
+            if let Some(args) = &op.args_summary {
+                arg_parts.push(format!("{}: {args}", op.operation));
+            }
+        }
+        let ops_preview = ops
+            .iter()
+            .take(MAX_GATEWAY_OPS_PREVIEW)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = ops.len().saturating_sub(MAX_GATEWAY_OPS_PREVIEW);
+        let ops_suffix = if extra > 0 {
+            format!(", +{extra} more")
+        } else {
+            String::new()
+        };
+        let title = format!(
+            "Approve DCC batch ({} calls): {ops_preview}{ops_suffix}",
+            self.operations.len()
+        );
+        let mut details = vec![format!("targets: {}", targets.join(", "))];
+        if !arg_parts.is_empty() {
+            details.push(format!(
+                "args: {}",
+                truncate_chars(&arg_parts.join("; "), MAX_GATEWAY_ARGS_SUMMARY_CHARS)
+            ));
+        }
+        details.push(format!("via: {}.{}", self.server, self.wrapper));
+        (title, details.join(" · "))
+    }
+}
+
+fn parse_single_gateway_op(call: &Value) -> Option<ParsedGatewayOp> {
+    let slug = call.get("tool_slug").and_then(Value::as_str)?;
+    let (target, operation) = parse_gateway_slug(slug)?;
+    let args_summary = summarize_gateway_args(call.get("arguments").or_else(|| call.get("args")));
+    Some(ParsedGatewayOp {
+        target,
+        operation,
+        args_summary,
+    })
+}
+
+fn parse_gateway_call(server: &str, wrapper: &str, args: Option<&Value>) -> Option<GatewayCall> {
+    if !is_gateway_wrapper(server, wrapper) {
+        return None;
+    }
+    let args = args?;
+    let operations = match (args.get("tool_slug"), args.get("calls")) {
+        (Some(_), None) if wrapper != "call_tools" => vec![parse_single_gateway_op(args)?],
+        (None, Some(Value::Array(calls))) if wrapper != "call_tool" && !calls.is_empty() => calls
+            .iter()
+            .map(parse_single_gateway_op)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    Some(GatewayCall {
+        server: server.to_owned(),
+        wrapper: wrapper.to_owned(),
+        operations,
+    })
+}
+
+fn explicit_call_id(params: &Value) -> Option<&str> {
+    params
+        .get("itemId")
+        .or_else(|| params.get("toolCallId"))
+        .or_else(|| params.get("callId"))
+        .or_else(|| params.pointer("/_meta/itemId"))
+        .or_else(|| params.pointer("/_meta/toolCallId"))
+        .or_else(|| params.pointer("/_meta/callId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_gateway_message_non_wrapper(params: &Value) -> bool {
+    if let Some(tool) = params
+        .get("tool")
+        .or_else(|| params.get("toolName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return !is_gateway_wrapper(GATEWAY_SERVER, tool);
+    }
+    let msg = params
+        .get("title")
+        .or_else(|| params.get("message"))
+        .or_else(|| params.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(rest) = msg.split("to run tool \"").nth(1) {
+        if let Some(tool) = rest.split('"').next().filter(|s| !s.is_empty()) {
+            return !is_gateway_wrapper(GATEWAY_SERVER, tool);
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+struct ActiveMcpCall {
+    server: String,
+    tool: String,
+    gateway: Option<GatewayCall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GatewayCorrelation {
+    Matched(GatewayCall),
+    Unidentified,
+    NotGateway,
+}
+
+#[derive(Default)]
+struct ActiveMcpCalls {
+    calls: std::collections::HashMap<String, ActiveMcpCall>,
+}
+
+impl ActiveMcpCalls {
+    fn observe(&mut self, item: &Value, started: bool) {
+        if item["type"].as_str() != Some("mcpToolCall") {
+            return;
+        }
+        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if started {
+            let server = item["server"].as_str().unwrap_or_default();
+            let tool = item["tool"].as_str().unwrap_or_default();
+            let gateway = if is_gateway_wrapper(server, tool) {
+                parse_gateway_call(server, tool, item.get("arguments"))
+            } else {
+                None
+            };
+            self.calls.insert(
+                id.to_owned(),
+                ActiveMcpCall {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                    gateway,
+                },
+            );
+        } else {
+            self.calls.remove(id);
+        }
+    }
+
+    fn correlate(&self, server: &str, params: &Value) -> GatewayCorrelation {
+        if server != GATEWAY_SERVER {
+            return GatewayCorrelation::NotGateway;
+        }
+        if let Some(id) = explicit_call_id(params) {
+            return match self.calls.get(id) {
+                Some(entry) if entry.server == server => {
+                    if is_gateway_wrapper(&entry.server, &entry.tool) {
+                        entry.gateway.clone().map_or(
+                            GatewayCorrelation::Unidentified,
+                            GatewayCorrelation::Matched,
+                        )
+                    } else {
+                        GatewayCorrelation::NotGateway
+                    }
+                }
+                _ => GatewayCorrelation::Unidentified,
+            };
+        }
+        if let Some(args) = params.get("arguments") {
+            let wrapper = params
+                .get("tool")
+                .or_else(|| params.get("toolName"))
+                .and_then(Value::as_str)
+                .unwrap_or("call");
+            if is_gateway_wrapper(server, wrapper) {
+                return parse_gateway_call(server, wrapper, Some(args)).map_or(
+                    GatewayCorrelation::Unidentified,
+                    GatewayCorrelation::Matched,
+                );
+            }
+        }
+        let matches: Vec<&ActiveMcpCall> = self
+            .calls
+            .values()
+            .filter(|entry| entry.server == server)
+            .collect();
+        match matches.as_slice() {
+            [entry] => {
+                if is_gateway_wrapper(&entry.server, &entry.tool) {
+                    entry.gateway.clone().map_or(
+                        GatewayCorrelation::Unidentified,
+                        GatewayCorrelation::Matched,
+                    )
+                } else {
+                    GatewayCorrelation::NotGateway
+                }
+            }
+            [] if is_gateway_message_non_wrapper(params) => GatewayCorrelation::NotGateway,
+            _ => GatewayCorrelation::Unidentified,
+        }
+    }
+}
+
 fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
+    build_codex_approval_request_with_calls(method, params, None)
+}
+
+fn build_codex_approval_request_with_calls(
+    method: &str,
+    params: &Value,
+    active_calls: Option<&ActiveMcpCalls>,
+) -> Option<Value> {
     match method {
         "item/commandExecution/requestApproval" => {
             let cmd = params
@@ -1987,9 +2417,46 @@ fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
             if mode != "form" || run_control::form_request(params) {
                 return None;
             }
+            let correlation = match active_calls {
+                Some(calls) => calls.correlate(server, params),
+                None if server == GATEWAY_SERVER => {
+                    if let Some(args) = params.get("arguments") {
+                        let wrapper = params
+                            .get("tool")
+                            .or_else(|| params.get("toolName"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call");
+                        if is_gateway_wrapper(server, wrapper) {
+                            parse_gateway_call(server, wrapper, Some(args)).map_or(
+                                GatewayCorrelation::Unidentified,
+                                GatewayCorrelation::Matched,
+                            )
+                        } else {
+                            GatewayCorrelation::NotGateway
+                        }
+                    } else if is_gateway_message_non_wrapper(params) {
+                        GatewayCorrelation::NotGateway
+                    } else {
+                        GatewayCorrelation::Unidentified
+                    }
+                }
+                None => GatewayCorrelation::NotGateway,
+            };
+            let (title, detail) = match correlation {
+                GatewayCorrelation::Matched(gw) => gw.approval_title_and_detail(),
+                GatewayCorrelation::Unidentified => (
+                    format!("Approve unidentified MCP action ({server})"),
+                    format!(
+                        "Unidentified inner operation: correlated gateway call details are unavailable or ambiguous · {msg}"
+                    ),
+                ),
+                GatewayCorrelation::NotGateway => {
+                    (format!("Approve MCP action ({server})"), msg.to_owned())
+                }
+            };
             Some(json!({
-                "title": format!("Approve MCP action ({server})"),
-                "detail": msg,
+                "title": title,
+                "detail": detail,
                 "options": [
                     { "optionId": "accept", "name": "Allow", "kind": "allow_once" },
                     { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
@@ -2070,7 +2537,7 @@ async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
         return Err(invalid_response());
     }
     let value: Value = serde_json::from_str(&line)?;
-    handle_approval(process, &value, None, None, None).await?;
+    handle_approval(process, &value, None, None, None, None).await?;
     Ok(value)
 }
 
@@ -2080,11 +2547,12 @@ async fn handle_approval(
     sink: Option<DeltaSink<'_>>,
     open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
     progress: Option<&Arc<tokio::sync::Notify>>,
+    active_calls: Option<&ActiveMcpCalls>,
 ) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
         let form = method == "mcpServer/elicitation/request" && run_control::form_request(params);
-        let approval = build_codex_approval_request(method, params);
+        let approval = build_codex_approval_request_with_calls(method, params, active_calls);
         let reply = if let Some(delta_sink) = sink.filter(|_| form || approval.is_some()) {
             if let Some(open) = open_tools {
                 open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2879,6 +3347,263 @@ mod image_tests {
         assert!(
             form_with_fields.is_none(),
             "a structured question must never be offered as a binary approval"
+        );
+    }
+
+    #[test]
+    fn gateway_approval_correlates_dcc_op_redacts_args_and_fails_closed_when_unverified() {
+        let mut active = ActiveMcpCalls::default();
+        let read_item = json!({
+            "type": "mcpToolCall",
+            "id": "call-read-1",
+            "server": "dcc-mcp-gateway",
+            "tool": "call",
+            "arguments": {
+                "tool_slug": "maya.inst-a.maya_scene__list_objects",
+                "arguments": { "object_type": "mesh", "api_key": "super-secret" }
+            }
+        });
+        active.observe(&read_item, true);
+
+        let elicitation = json!({
+            "mode": "form",
+            "serverName": "dcc-mcp-gateway",
+            "message": "Allow the dcc-mcp-gateway MCP server to run tool \"call\"?"
+        });
+        let req = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &elicitation,
+            Some(&active),
+        )
+        .expect("gateway approval request");
+        let title = req["title"].as_str().unwrap();
+        let detail = req["detail"].as_str().unwrap();
+        assert!(title.contains("maya_scene__list_objects"), "title={title}");
+        assert!(title.contains("maya.inst-a"), "title={title}");
+        assert!(detail.contains("object_type=mesh"), "detail={detail}");
+        assert!(detail.contains("api_key=[REDACTED]"), "detail={detail}");
+        assert!(!detail.contains("super-secret"), "detail={detail}");
+        assert_eq!(req["options"][0]["optionId"], "accept");
+        assert_eq!(req["options"][0]["kind"], "allow_once");
+        assert_eq!(req["options"][1]["optionId"], "decline");
+        assert_eq!(req["options"][1]["kind"], "reject_once");
+
+        // Display label replaces outer wrapper with target and operation.
+        let parsed = parse_gateway_call("dcc-mcp-gateway", "call", read_item.get("arguments"))
+            .expect("parsed gateway call");
+        assert_eq!(
+            parsed.display_label(),
+            "maya.inst-a · maya_scene__list_objects"
+        );
+
+        // One-time approval, decline and cancellation replies remain intact.
+        let accept = format_codex_approval_reply(
+            &json!(1),
+            "mcpServer/elicitation/request",
+            &elicitation,
+            Some("accept"),
+        );
+        let decline = format_codex_approval_reply(
+            &json!(2),
+            "mcpServer/elicitation/request",
+            &elicitation,
+            Some("decline"),
+        );
+        let cancel = format_codex_approval_reply(
+            &json!(3),
+            "mcpServer/elicitation/request",
+            &elicitation,
+            None,
+        );
+        assert_eq!(accept["result"]["action"], "accept");
+        assert_eq!(decline["result"]["action"], "decline");
+        assert_eq!(cancel["result"]["action"], "decline");
+
+        // Completing the read removes it; subsequent wrapper request must NOT reuse it.
+        active.observe(&read_item, false);
+        let stale_prompt = json!({
+            "mode": "form",
+            "serverName": "dcc-mcp-gateway",
+            "message": "Allow the dcc-mcp-gateway MCP server to run tool \"call\"? (maya_scene__list_objects)"
+        });
+        let unidentified = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &stale_prompt,
+            Some(&active),
+        )
+        .expect("unidentified approval request");
+        assert!(unidentified["title"]
+            .as_str()
+            .unwrap()
+            .contains("unidentified"));
+        assert!(!unidentified["title"]
+            .as_str()
+            .unwrap()
+            .contains("maya_scene__list_objects"));
+        assert!(unidentified["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Unidentified inner operation"));
+
+        // Interleaved sequential write through the same wrapper correlates cleanly.
+        let write_item = json!({
+            "type": "mcpToolCall",
+            "id": "call-write-2",
+            "server": "dcc-mcp-gateway",
+            "tool": "call",
+            "arguments": {
+                "tool_slug": "maya.inst-b.maya_scene__delete_objects",
+                "arguments": { "names": ["pCube1"] }
+            }
+        });
+        active.observe(&write_item, true);
+        let write_req = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &elicitation,
+            Some(&active),
+        )
+        .expect("write approval request");
+        assert!(write_req["title"]
+            .as_str()
+            .unwrap()
+            .contains("maya_scene__delete_objects"));
+        assert!(write_req["title"].as_str().unwrap().contains("maya.inst-b"));
+        assert!(write_req["detail"]
+            .as_str()
+            .unwrap()
+            .contains("names=[pCube1]"));
+
+        // Concurrent interleaved read + write without explicit ID must be marked unidentified.
+        active.observe(&read_item, true);
+        let ambiguous = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &elicitation,
+            Some(&active),
+        )
+        .expect("ambiguous approval request");
+        assert!(ambiguous["title"]
+            .as_str()
+            .unwrap()
+            .contains("unidentified"));
+
+        // Explicit itemId disambiguates target and operation cleanly.
+        let targeted = json!({
+            "mode": "form",
+            "serverName": "dcc-mcp-gateway",
+            "itemId": "call-write-2",
+            "message": "Allow the dcc-mcp-gateway MCP server to run tool \"call\"?"
+        });
+        let targeted_req = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &targeted,
+            Some(&active),
+        )
+        .expect("targeted write approval");
+        assert!(targeted_req["title"]
+            .as_str()
+            .unwrap()
+            .contains("maya_scene__delete_objects"));
+        assert!(targeted_req["title"]
+            .as_str()
+            .unwrap()
+            .contains("maya.inst-b"));
+
+        // Unknown explicit itemId must NOT fall back to another active call.
+        let unknown_id = json!({
+            "mode": "form",
+            "serverName": "dcc-mcp-gateway",
+            "itemId": "call-missing-99",
+            "message": "Allow the dcc-mcp-gateway MCP server to run tool \"call\"?"
+        });
+        let unknown_req = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &unknown_id,
+            Some(&active),
+        )
+        .expect("unknown id approval");
+        assert!(unknown_req["title"]
+            .as_str()
+            .unwrap()
+            .contains("unidentified"));
+
+        // Non-wrapper gateway tool (e.g. search) keeps standard approval text.
+        let search_req = build_codex_approval_request_with_calls(
+            "mcpServer/elicitation/request",
+            &json!({
+                "mode": "form",
+                "serverName": "dcc-mcp-gateway",
+                "message": "Allow the dcc-mcp-gateway MCP server to run tool \"search\"?"
+            }),
+            None,
+        )
+        .expect("search approval");
+        assert_eq!(search_req["title"], "Approve MCP action (dcc-mcp-gateway)");
+    }
+
+    #[test]
+    fn gateway_batch_and_argument_bounding_fail_closed() {
+        let batch_args = json!({
+            "calls": [
+                {
+                    "tool_slug": "maya.inst-a.maya_scene__list_objects",
+                    "arguments": { "object_type": "mesh" }
+                },
+                {
+                    "tool_slug": "maya.inst-b.maya_scene__rename_object",
+                    "arguments": {
+                        "old": "pCube1",
+                        "new": "hero_mesh",
+                        "token": "tok_secret_value"
+                    }
+                }
+            ]
+        });
+        let batch = parse_gateway_call("dcc-mcp-gateway", "call_tools", Some(&batch_args))
+            .expect("batch call");
+        let (title, detail) = batch.approval_title_and_detail();
+        assert!(title.contains("2 calls"), "title={title}");
+        assert!(title.contains("maya_scene__list_objects"), "title={title}");
+        assert!(title.contains("maya_scene__rename_object"), "title={title}");
+        assert!(
+            detail.contains("maya.inst-a, maya.inst-b"),
+            "detail={detail}"
+        );
+        assert!(detail.contains("token=[REDACTED]"), "detail={detail}");
+        assert!(!detail.contains("tok_secret_value"), "detail={detail}");
+
+        // Any malformed batch entry fails closed to None (unidentified).
+        let mixed_invalid = json!({
+            "calls": [
+                { "tool_slug": "maya.inst-a.maya_scene__list_objects" },
+                { "tool_slug": "not-a-valid-slug" }
+            ]
+        });
+        assert!(
+            parse_gateway_call("dcc-mcp-gateway", "call_tools", Some(&mixed_invalid)).is_none()
+        );
+
+        // Long strings and many keys are bounded.
+        let huge_args = json!({
+            "a": "x".repeat(200),
+            "b": 1, "c": 2, "d": 3, "e": 4, "f": 5, "g": 6, "h": 7, "i": 8, "j": 9,
+            "password": "pw"
+        });
+        let summary = summarize_gateway_args(Some(&huge_args)).expect("summary");
+        assert!(summary.chars().count() <= MAX_GATEWAY_ARGS_SUMMARY_CHARS + 1);
+        assert!(summary.contains("…"));
+
+        // Inline key=value secrets inside string values are redacted too.
+        let inline_secret = json!({
+            "note": "hello token=inline-secret world"
+        });
+        let inline_summary = summarize_gateway_args(Some(&inline_secret)).expect("inline summary");
+        assert!(
+            inline_summary.contains("token=[REDACTED]"),
+            "inline_summary={inline_summary}"
+        );
+        assert!(
+            !inline_summary.contains("inline-secret"),
+            "inline_summary={inline_summary}"
         );
     }
 
