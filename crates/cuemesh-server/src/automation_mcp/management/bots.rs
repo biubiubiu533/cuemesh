@@ -69,6 +69,8 @@ pub(in crate::automation_mcp) fn capabilities(
 struct Create {
     template_id: String,
     name: String,
+    #[serde(default)]
+    profession_id: Option<String>,
 }
 
 async fn authorize(scope: &Scope, tool: &str) -> Result<(), ServerError> {
@@ -110,19 +112,20 @@ pub(in crate::automation_mcp) async fn extend(scope: &Scope, tools: &mut Vec<Val
     }
     tools.push(json!({
         "name":LIST,
-        "description":"List permitted configured Bot runtime template IDs without launching or authenticating them.",
+        "description":"List permitted configured Bot runtime template IDs and built-in profession recipes without launching, authenticating or granting tools.",
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}
     }));
     if authorize(scope, CREATE).await.is_ok() {
         tools.push(json!({
             "name":CREATE,
-            "description":"Only when explicitly requested, save a new Bot profile with the exact runtime selected from list_bot_runtimes. Ask if the choice is unclear. Does not start a run, deploy a Bot or connect a channel.",
+            "description":"Only when explicitly requested, save a new Bot profile with the exact runtime selected from list_bot_runtimes. Optional profession_id copies built-in role instructions, not resource grants. Ask if the choice is unclear. Does not start a run, deploy a Bot or connect a channel.",
             "inputSchema":{
                 "type":"object","additionalProperties":false,"required":["name","template_id"],
                 "properties":{
                     "name":{"type":"string","minLength":1,"maxLength":240},
-                    "template_id":{"type":"string","minLength":1,"maxLength":128}
+                    "template_id":{"type":"string","minLength":1,"maxLength":128},
+                    "profession_id":{"type":"string","minLength":1,"maxLength":128}
                 }
             },
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}
@@ -220,11 +223,14 @@ pub(in crate::automation_mcp) async fn call(
                 .into_iter()
                 .map(|id| json!({"template_id":id}))
                 .collect::<Vec<_>>();
-            Ok(json!({"runtimes":runtimes, "truncated":truncated}))
+            Ok(
+                json!({"runtimes":runtimes, "truncated":truncated, "profession_catalog":custom_agents::profession_catalog()}),
+            )
         }
         CREATE => {
-            let input: Create = serde_json::from_value(args)
-                .map_err(|_| invalid("Provide only name and template_id"))?;
+            let input: Create = serde_json::from_value(args).map_err(|_| {
+                invalid("Provide only name, template_id and an optional built-in profession_id")
+            })?;
             let template_id = input.template_id.as_str();
             let name = input.name.trim();
             let check = || async {
@@ -237,8 +243,20 @@ pub(in crate::automation_mcp) async fn call(
                 Ok(())
             };
             check().await?;
-            let id = custom_agents::create_bot(&scope.state, template_id, name, check).await?;
-            Ok(json!({"id":id,"name":name,"template_id":template_id}))
+            let id = custom_agents::create_bot(
+                &scope.state,
+                template_id,
+                name,
+                input.profession_id.as_deref(),
+                check,
+            )
+            .await?;
+            let mut receipt = json!({"id":id,"name":name,"template_id":template_id});
+            if let Some(profession_id) = input.profession_id {
+                receipt["profession_id"] = json!(profession_id);
+                receipt["skill_binding_status"] = json!("not_granted_by_template");
+            }
+            Ok(receipt)
         }
         _ => Err(ServerError::Forbidden),
     }
