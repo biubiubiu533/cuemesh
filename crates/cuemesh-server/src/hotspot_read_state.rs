@@ -57,8 +57,9 @@ pub(crate) async fn mark(store: &dyn Store, id: &str, read: bool) -> Result<(), 
 pub(crate) async fn reconcile(
     store: &dyn Store,
     items: &mut [SurfaceHotspotItem],
+    raw_observations: &[(String, bool)],
 ) -> Result<(), ServerError> {
-    if items.is_empty() {
+    if items.is_empty() && raw_observations.is_empty() {
         return Ok(());
     }
     let (revision, mut entries) = load(store).await?;
@@ -66,7 +67,41 @@ pub(crate) async fn reconcile(
     // Preserve client-supplied values before hydration so omitted reads do not
     // masquerade as explicit acknowledgements for pending entries.
     let incoming_reads: Vec<Option<bool>> = items.iter().map(|item| item.read).collect();
-    // Hydrate all omitted values from the original map before processing any
+
+    // Pass 1: Process matching acknowledgements from raw observations (covering
+    // surviving, alias-discarded, and truncated items) and incoming items before
+    // admitting any new settled entries so capacity eviction is order-independent.
+    let mut acknowledged = BTreeMap::<String, bool>::new();
+    for (id, read) in raw_observations {
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(saved) = entries.get_mut(id) {
+            if saved.pending && saved.read == *read {
+                saved.pending = false;
+                saved.updated_at = now();
+                acknowledged.insert(id.clone(), *read);
+                dirty = true;
+            }
+        }
+    }
+    for (item, incoming_read) in items.iter().zip(&incoming_reads) {
+        if item.id.is_empty() {
+            continue;
+        }
+        if let Some(read) = incoming_read {
+            if let Some(saved) = entries.get_mut(&item.id) {
+                if saved.pending && saved.read == *read {
+                    saved.pending = false;
+                    saved.updated_at = now();
+                    acknowledged.insert(item.id.clone(), *read);
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Hydrate all omitted values from the map before processing any
     // new settled entries. A later insertion may evict an old settled entry,
     // but that must not make an earlier snapshot item become unknown.
     for item in items.iter_mut() {
@@ -76,8 +111,17 @@ pub(crate) async fn reconcile(
             }
         }
     }
+
+    // Pass 3: Reconcile canonical items against the updated entries map.
     for (item, incoming_read) in items.iter_mut().zip(incoming_reads) {
         if item.id.is_empty() {
+            continue;
+        }
+        // Items acknowledged in pass 1 are already settled with that value. Keep
+        // conflicting duplicates in the same snapshot from overwriting it, and
+        // avoid re-inserting an entry evicted to admit a new settled item.
+        if let Some(&ack_read) = acknowledged.get(&item.id) {
+            item.read = Some(ack_read);
             continue;
         }
         let previous = entries.get(&item.id);
@@ -125,35 +169,6 @@ pub(crate) async fn reconcile(
     }
     if dirty {
         trim_to_cap(&mut entries, None);
-        store
-            .replace_settings(KEY, revision, serde_json::to_value(entries)?)
-            .await?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn acknowledge_pending_aliases(
-    store: &dyn Store,
-    items: &[SurfaceHotspotItem],
-) -> Result<(), ServerError> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let (revision, mut entries) = load(store).await?;
-    let mut dirty = false;
-    for item in items {
-        let Some(read) = item.read else {
-            continue;
-        };
-        if let Some(saved) = entries.get_mut(&item.id) {
-            if saved.pending && saved.read == read {
-                saved.pending = false;
-                saved.updated_at = now();
-                dirty = true;
-            }
-        }
-    }
-    if dirty {
         store
             .replace_settings(KEY, revision, serde_json::to_value(entries)?)
             .await?;
