@@ -317,6 +317,10 @@ async fn stop(state_file: &Path) -> Result<(), Failure> {
         // No supervisor holds the lock, so any recorded PID may belong to an
         // unrelated process by now. Only clean up the records.
         match state {
+            Some(state) if confirmed_worker_exited(&state, &home.endpoint()) => {
+                remove_stale_state(state_file, &state)?;
+                println!("CueMesh daemon state was stale: pid {}", state.pid);
+            }
             Some(state) => {
                 finish_stop(
                     state_file,
@@ -379,6 +383,33 @@ async fn released(lock: &Path, timeout: Duration) -> Result<bool, Failure> {
     Ok(!is_held(lock)?)
 }
 
+// Confirmed worker-exited state (e.g. a daemon worker that failed to acquire
+// the service lock because a direct `serve` held it) must not wait on that
+// unrelated service lock when removing the stale supervisor record.
+fn confirmed_worker_exited(state: &SupervisorState, publication: &Path) -> bool {
+    state.worker_pid.is_none()
+        && state.last_exit.is_some()
+        && endpoint::read(publication)
+            .filter(|entry| entry.supervisor_pid == Some(state.pid))
+            .is_none()
+}
+
+fn remove_stale_state(state_file: &Path, state: &SupervisorState) -> Result<(), Failure> {
+    let lock = lock_path(state_file);
+    let _supervisor = InstanceLock::acquire(&lock)
+        .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
+    let remove_state = match SupervisorState::load(state_file) {
+        Ok(current) if same_supervisor(&current, state) => true,
+        Ok(_) => return Err(Failure::runtime("CueMesh supervisor changed during stop")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if remove_state {
+        std::fs::remove_file(state_file)?;
+    }
+    Ok(())
+}
+
 // The supervisor can release its lock before Windows has finished closing the
 // worker's job. Never signal the worker by PID or erase evidence on timeout.
 async fn finish_stop(
@@ -388,18 +419,18 @@ async fn finish_stop(
     state: &SupervisorState,
     timeout: Duration,
 ) -> Result<(), Failure> {
-    let previous =
+    let initial_published =
         endpoint::read(publication).filter(|entry| entry.supervisor_pid == Some(state.pid));
-    let published_pid = previous.as_ref().map(|entry| entry.pid);
     let deadline = Instant::now() + timeout;
     loop {
         // A worker may still be starting, or may already have withdrawn its endpoint.
-        if ![state.worker_pid, published_pid]
-            .into_iter()
-            .flatten()
-            .any(cuemesh_lifecycle::is_alive)
-            && !is_held(service_lock)?
-        {
+        let worker_alive = state.worker_pid.is_some_and(|pid| {
+            cuemesh_lifecycle::is_same_process_alive(pid, state.worker_started_at)
+        });
+        let published_alive = initial_published
+            .as_ref()
+            .is_some_and(|entry| entry.is_live());
+        if !worker_alive && !published_alive && !is_held(service_lock)? {
             break;
         }
         if Instant::now() >= deadline {
@@ -410,6 +441,12 @@ async fn finish_stop(
         }
         tokio::time::sleep(POLL).await;
     }
+
+    // Refresh the listener baseline after the worker wait so an endpoint
+    // published by a surviving worker during the wait is accepted while still
+    // fencing any subsequent change under the cleanup locks.
+    let previous =
+        endpoint::read(publication).filter(|entry| entry.supervisor_pid == Some(state.pid));
 
     // A direct supervise/serve invocation does not take the daemon startup
     // lock. Fence both publishers while checking and retiring this generation.
@@ -538,5 +575,118 @@ mod tests {
         .await
         .unwrap();
         assert!(!state_file.exists());
+    }
+
+    #[tokio::test]
+    async fn finish_stop_ignores_reused_worker_pid_with_different_start_time() {
+        let Some(actual_start) = cuemesh_lifecycle::process_start_time(std::process::id()) else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first",
+            "worker_pid": std::process::id(),
+            "worker_started_at": actual_start.wrapping_add(1)
+        }))
+        .unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let record = json!({
+            "product":"CueMesh", "pid":std::process::id(), "supervisor_pid":state.pid,
+            "owner_pid":state.pid, "instance_id":"old", "mode":"local",
+            "bind":"127.0.0.1:1", "token_required":true,
+            "process_start_time": actual_start.wrapping_add(1)
+        })
+        .to_string();
+        std::fs::write(&publication, &record).unwrap();
+
+        finish_stop(
+            &state_file,
+            &service_lock,
+            &publication,
+            &state,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(!state_file.exists());
+        assert!(!publication.exists());
+    }
+
+    #[test]
+    fn confirmed_worker_exited_stale_state_cleans_up_without_service_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first",
+            "last_exit": {"code": 75, "at": "2026-12-28T00:00:00Z", "restart_delay_ms": 0}
+        }))
+        .unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let direct_record = json!({
+            "product":"CueMesh", "pid":std::process::id(), "instance_id":"direct",
+            "mode":"local", "bind":"127.0.0.1:1", "token_required":true
+        })
+        .to_string();
+        std::fs::write(&publication, &direct_record).unwrap();
+
+        let _held = InstanceLock::acquire(&service_lock).unwrap();
+        assert!(confirmed_worker_exited(&state, &publication));
+        remove_stale_state(&state_file, &state).unwrap();
+        assert!(!state_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&publication).unwrap(),
+            direct_record
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_stop_accepts_endpoint_published_during_worker_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first"
+        }))
+        .unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        // Hold service_lock briefly, publish an endpoint owned by the stopping
+        // supervisor, then release the lock as the surviving worker exits.
+        let held = InstanceLock::acquire(&service_lock).unwrap();
+        let pub_clone = publication.clone();
+        let publisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let record = json!({
+                "product":"CueMesh", "pid":999_999u32, "supervisor_pid":42u32,
+                "owner_pid":42u32, "instance_id":"late", "mode":"local",
+                "bind":"127.0.0.1:1", "token_required":true,
+                "started_at":"2026-12-28T00:00:01Z"
+            })
+            .to_string();
+            std::fs::write(&pub_clone, &record).unwrap();
+            drop(held);
+        });
+
+        finish_stop(
+            &state_file,
+            &service_lock,
+            &publication,
+            &state,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        publisher.await.unwrap();
+        assert!(!state_file.exists());
+        assert!(!publication.exists());
     }
 }

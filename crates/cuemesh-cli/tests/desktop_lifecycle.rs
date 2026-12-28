@@ -449,7 +449,7 @@ struct DaemonCleanup<'a>(Option<&'a Home>);
 
 impl DaemonCleanup<'_> {
     fn stop(mut self) {
-        let home = self.0.take().unwrap();
+        let home = self.0.expect("daemon cleanup already disarmed");
         let result = home.output(&["daemon", "stop"]);
         assert!(
             result.status.success(),
@@ -466,6 +466,7 @@ impl DaemonCleanup<'_> {
             !home.endpoint_file().exists(),
             "stopped daemon left a published endpoint"
         );
+        self.0 = None;
     }
 }
 
