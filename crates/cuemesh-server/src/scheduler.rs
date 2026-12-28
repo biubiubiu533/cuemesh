@@ -1249,4 +1249,127 @@ mod tests {
             ])
         );
     }
+
+    #[tokio::test]
+    async fn fake_runtime_and_channel_verify_claim_lease_capacity_and_dispatch() {
+        #[derive(Default)]
+        struct FakeRuntime {
+            dispatched: Vec<String>,
+        }
+
+        impl FakeRuntime {
+            fn execute(&mut self, task: &TaskRecord) -> String {
+                self.dispatched.push(task.id.clone());
+                format!("fake-ok:{}", task.id)
+            }
+        }
+
+        #[derive(Default)]
+        struct FakeChannel {
+            delivered: Vec<(String, String)>,
+        }
+
+        impl FakeChannel {
+            fn send(&mut self, task_id: &str, body: String) {
+                self.delivered.push((task_id.to_owned(), body));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_dir = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: fake-core\nagents:\n  - id: fake-rt-a\n    type: claude\n    max_concurrent_runs: 1\n  - id: fake-rt-b\n    type: claude\n    max_concurrent_runs: 1\n",
+        )
+        .unwrap();
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(
+            Directory::new(cuemesh_manifest::ManifestSet::load(&manifest_dir).unwrap()),
+            store.clone(),
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap()
+        .with_manifest_directory(manifest_dir);
+        Health::configure(&state).await;
+
+        let at = "2026-01-01T00:00:00Z";
+        for (id, agent_id) in [
+            ("task-a1", "fake-rt-a"),
+            ("task-a2", "fake-rt-a"),
+            ("task-b1", "fake-rt-b"),
+        ] {
+            let task: TaskRecord = serde_json::from_value(json!({
+                "id": id,
+                "agent_id": agent_id,
+                "kind": "prompt",
+                "source": "api",
+                "prompt": "synthetic work",
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": at,
+                "created_at": at,
+                "updated_at": at
+            }))
+            .unwrap();
+            store.enqueue_task(&task, None).await.unwrap();
+        }
+
+        let mut runtime = FakeRuntime::default();
+        let mut channel = FakeChannel::default();
+        let lease_until = timestamp_after_seconds(LEASE_SECONDS);
+
+        // First claim acquires `fake-rt-a` with an active lease.
+        let (task_a1, permit_a1) = claim_with_capacity(&state, &now(), &lease_until)
+            .await
+            .unwrap()
+            .expect("task-a1 should be claimed");
+        assert_eq!(task_a1.id, "task-a1");
+        assert_eq!(task_a1.lease_until.as_deref(), Some(lease_until.as_str()));
+
+        // Independent runtime `fake-rt-b` is still claimable while `fake-rt-a` is saturated.
+        let (task_b1, permit_b1) = claim_with_capacity(&state, &now(), &lease_until)
+            .await
+            .unwrap()
+            .expect("task-b1 should be claimed on independent lane");
+        assert_eq!(task_b1.id, "task-b1");
+
+        // `task-a2` must wait while `fake-rt-a` holds its single permit.
+        assert!(claim_with_capacity(&state, &now(), &lease_until)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Dispatch claimed tasks through the fake runtime and fake channel.
+        for task in [&task_a1, &task_b1] {
+            let reply = runtime.execute(task);
+            channel.send(&task.id, reply);
+        }
+
+        // Releasing `permit_a1` frees capacity so `task-a2` can be claimed and dispatched.
+        drop(permit_a1);
+        let (task_a2, permit_a2) = claim_with_capacity(&state, &now(), &lease_until)
+            .await
+            .unwrap()
+            .expect("task-a2 should be claimed once fake-rt-a capacity is released");
+        assert_eq!(task_a2.id, "task-a2");
+        let reply_a2 = runtime.execute(&task_a2);
+        channel.send(&task_a2.id, reply_a2);
+        drop(permit_a2);
+        drop(permit_b1);
+
+        assert_eq!(runtime.dispatched, vec!["task-a1", "task-b1", "task-a2"]);
+        assert_eq!(
+            channel.delivered,
+            vec![
+                ("task-a1".to_owned(), "fake-ok:task-a1".to_owned()),
+                ("task-b1".to_owned(), "fake-ok:task-b1".to_owned()),
+                ("task-a2".to_owned(), "fake-ok:task-a2".to_owned()),
+            ]
+        );
+    }
 }

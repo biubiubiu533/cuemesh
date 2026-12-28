@@ -54,11 +54,12 @@ jobs:
           version: '0.9.38'
           github-token: ''
           cache: 'false'
-      - name: Verify the locked toolchain, gate planner and crate boundaries
+      - name: Verify the locked toolchain, gate planner and layer boundaries
         run: |
           vx lock --check
           vx just check-ci-plan
           vx just check-crate-boundaries
+          vx just check-server-layers
           rustup component add rustfmt
       - name: Check formatting of changed Rust files
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
