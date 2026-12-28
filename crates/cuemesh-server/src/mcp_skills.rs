@@ -17,9 +17,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const SKILLS_EXTENSION_ID: &str = "io.modelcontextprotocol/skills";
+pub(crate) const ARTIFACT_URI_TEMPLATE: &str = "artifact://{artifact_id}";
+pub(crate) const SKILL_URI_TEMPLATE: &str = "skill://{skill_id}/{path}";
 const MAX_SKILL_FILES: usize = 200;
 const MAX_SKILL_DEPTH: usize = 6;
 const DEFAULT_PAGE_SIZE: usize = 50;
+const MAX_COMPLETION_VALUES: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SkillResourceEntry {
@@ -393,6 +396,149 @@ pub(crate) async fn handle_resources_list(state: &AppState) -> Result<Value, (i6
     }
 
     Ok(json!({ "resources": resources }))
+}
+
+pub(crate) async fn handle_resources_templates_list(
+    state: &AppState,
+) -> Result<Value, (i64, String)> {
+    let mut resource_templates = vec![json!({
+        "uriTemplate": ARTIFACT_URI_TEMPLATE,
+        "name": "CueMesh Artifact",
+        "description": "Read a CueMesh artifact manifest by its artifact ID, including artifacts older than the latest 20 listed by resources/list.",
+        "mimeType": "application/json",
+    })];
+    if state.harness.kernel.is_enabled("skills-provider") {
+        resource_templates.push(json!({
+            "uriTemplate": SKILL_URI_TEMPLATE,
+            "name": "CueMesh Skill Resource",
+            "description": "Read SKILL.md or a bundled reference/script file inside a discovered skill.",
+            "mimeType": "text/markdown",
+        }));
+    }
+    Ok(json!({ "resourceTemplates": resource_templates }))
+}
+
+pub(crate) async fn handle_completion_complete(
+    state: &AppState,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let reference = params
+        .get("ref")
+        .and_then(Value::as_object)
+        .ok_or((-32602, "completion/complete requires params.ref".into()))?;
+    let ref_type = reference
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "completion/complete requires params.ref.type".into()))?;
+    if ref_type != "ref/resource" {
+        return Err((
+            -32602,
+            format!("Unsupported completion ref type: {ref_type}"),
+        ));
+    }
+    let uri = reference
+        .get("uri")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or((-32602, "completion/complete requires params.ref.uri".into()))?;
+
+    let argument = params
+        .get("argument")
+        .and_then(Value::as_object)
+        .ok_or((-32602, "completion/complete requires params.argument".into()))?;
+    let arg_name = argument.get("name").and_then(Value::as_str).ok_or((
+        -32602,
+        "completion/complete requires params.argument.name".into(),
+    ))?;
+    let arg_value = argument.get("value").and_then(Value::as_str).ok_or((
+        -32602,
+        "completion/complete requires params.argument.value".into(),
+    ))?;
+
+    match uri {
+        ARTIFACT_URI_TEMPLATE => {
+            if arg_name != "artifact_id" {
+                return Err((
+                    -32602,
+                    format!("Unknown argument '{arg_name}' for template {ARTIFACT_URI_TEMPLATE}"),
+                ));
+            }
+            let store = state
+                .artifact_store()
+                .map_err(|e| (-32000, e.to_string()))?;
+            let base_url = format!("http://{}", state.bind);
+            let items = store
+                .list(None, 200, &base_url)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let candidates: Vec<String> = items.into_iter().map(|art| art.id).collect();
+            Ok(build_completion_response(candidates, arg_value))
+        }
+        SKILL_URI_TEMPLATE => {
+            if !state.harness.kernel.is_enabled("skills-provider") {
+                return Err((-32601, "skills-provider plugin is disabled".into()));
+            }
+            let all = discover_all_skills(state).await;
+            match arg_name {
+                "skill_id" => {
+                    let candidates: Vec<String> = all.into_iter().map(|s| s.id).collect();
+                    Ok(build_completion_response(candidates, arg_value))
+                }
+                "path" => {
+                    let selected_skill = params
+                        .pointer("/context/arguments/skill_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let mut candidates = Vec::new();
+                    if let Some(skill_id) = selected_skill {
+                        if let Some(skill) = all.into_iter().find(|s| s.id == skill_id) {
+                            collect_skill_completion_paths(&skill, &mut candidates);
+                        }
+                    } else {
+                        for skill in &all {
+                            collect_skill_completion_paths(skill, &mut candidates);
+                        }
+                    }
+                    Ok(build_completion_response(candidates, arg_value))
+                }
+                _ => Err((
+                    -32602,
+                    format!("Unknown argument '{arg_name}' for template {SKILL_URI_TEMPLATE}"),
+                )),
+            }
+        }
+        _ => Err((-32602, format!("Unknown resource template URI: {uri}"))),
+    }
+}
+
+fn collect_skill_completion_paths(skill: &DiscoveredSkill, out: &mut Vec<String>) {
+    match &skill.resources {
+        None => out.push("SKILL.md".into()),
+        Some(items) => {
+            let prefix = format!("skill://{}/", skill.id);
+            for item in items {
+                if let Some(rel) = item.uri.strip_prefix(&prefix) {
+                    out.push(rel.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn build_completion_response(mut candidates: Vec<String>, prefix: &str) -> Value {
+    candidates.retain(|v| v.starts_with(prefix));
+    candidates.sort();
+    candidates.dedup();
+    let total = candidates.len();
+    let has_more = total > MAX_COMPLETION_VALUES;
+    candidates.truncate(MAX_COMPLETION_VALUES);
+    json!({
+        "completion": {
+            "values": candidates,
+            "total": total,
+            "hasMore": has_more,
+        }
+    })
 }
 
 pub(crate) async fn handle_resources_read(

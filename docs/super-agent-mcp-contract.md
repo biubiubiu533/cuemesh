@@ -56,6 +56,7 @@ On `initialize`, the server MUST return:
 - `serverInfo.name`: `"super-agent"`
 - `capabilities.tools.listChanged`: boolean from `mcp-server` plugin config
 - `capabilities.resources`: `{}`
+- `capabilities.completions`: `{}`
 - `capabilities.extensions["io.modelcontextprotocol/skills"]`: `{ "directoryRead": <bool> }` (when `skills-provider` is enabled)
 - `instructions`: Concise routing rules directing the host LLM to use progressive disclosure (`sa_discover` + `skills/list`), Issue-driven execution (`sa_issue` / `auto_create_issue`), Deliverable Library registration (`sa_library`), and `dry_run` + `PolicyGuard` discipline (`sa_run`).
 
@@ -91,8 +92,10 @@ External agents MUST NOT rely on giant static prompt dumps. Instead, load playbo
 | `skills/list` | List compact skill summaries (local `SKILL.md` directories with SHA-256 digests + dynamic Harness, Evolution, Workflow, and live DCC-MCP skills). |
 | `skills/get` | Fetch full `SKILL.md` body and referenced file URIs for one chosen skill. |
 | `resources/list` | List addressable skill/feed resource URIs. |
+| `resources/templates/list` | List RFC 6570 URI templates (`artifact://{artifact_id}` and `skill://{skill_id}/{path}`). |
 | `resources/read` | Read a specific skill reference or feed resource on demand. |
 | `resources/directory/read` | List files inside a skill bundle directory when `directoryRead: true`. |
+| `completion/complete` | Return prefix-filtered suggestions (capped at 100 values with `total` and `hasMore`) for `ref/resource` template arguments (`artifact_id`, `skill_id`, and `path`), strictly scoped to the caller's account. |
 
 ---
 
