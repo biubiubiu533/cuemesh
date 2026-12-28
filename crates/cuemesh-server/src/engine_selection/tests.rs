@@ -1362,8 +1362,7 @@ async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
     assert_eq!(control.selected.as_deref(), Some(project_id.as_str()));
     assert_eq!(control.cwd.as_deref(), Some(project_path.as_str()));
 
-    let before = f.get("unbound").await;
-    let expected_revision = before["revision"].clone();
+    let (before_revision, _) = crate::load_session_threads_meta(&f.state).await.unwrap();
     let body = f
         .body("unbound", "claude-code", "none", "no workspace pin")
         .await;
@@ -1378,8 +1377,8 @@ async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
         .unwrap()
         .unwrap();
     assert_eq!(task.execution_dir, None);
-    let (_, meta) = crate::load_session_threads_meta(&f.state).await.unwrap();
+    let (after_revision, meta) = crate::load_session_threads_meta(&f.state).await.unwrap();
     assert!(meta["unbound"]["project_id"].is_null());
     assert!(meta["unbound"]["project_dir"].is_null());
-    assert_eq!(f.get("unbound").await["revision"], expected_revision);
+    assert_eq!(after_revision, before_revision);
 }
