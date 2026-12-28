@@ -23,12 +23,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_read_guidance(false).await
+    }
+
+    async fn with_read_guidance(read_guidance: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path();
         let executable = std::env::current_exe().unwrap();
         let manifest_dir = home.join("manifests");
         fs::create_dir(&manifest_dir).unwrap();
-        let agents = json!([
+        let mut agents = json!([
             {"id":"buddy","type":"generic","name":"Main Agent","role":"lead",
                 "entrypoints":{"acp":{"protocol":"codex-app-server","command":[executable]}},
                 "capabilities":{"sessions":"supported","acp":"supported","mcp":"unsupported"}},
@@ -45,8 +49,21 @@ impl Fixture {
                 "capabilities":{"acp":"supported"}},
             {"id":"no-chat","type":"generic"}
         ]);
+        let mut catalogs = cuemesh_manifest::Catalogs::default();
+        if read_guidance {
+            agents[0]["skills"] = json!({"items":[{"ref":"fixture-read-guidance","enabled":true}]});
+            agents[0]["capabilities"]["skills"] = json!("supported");
+            catalogs.skills.push(cuemesh_manifest::SkillCatalogEntry {
+                id: "fixture-read-guidance".into(),
+                prompt_guidance: Some(
+                    "Inspect only the authorized fixture; do not modify it.".into(),
+                ),
+                ..Default::default()
+            });
+        }
         let set = ManifestSet {
             team: cuemesh_manifest::TeamManifest {
+                catalogs,
                 agents: serde_json::from_value(agents).unwrap(),
                 ..Default::default()
             },
