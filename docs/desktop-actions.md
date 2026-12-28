@@ -1,5 +1,27 @@
 # DCC Buddy Desktop actions
 
+## Harness availability
+
+The account-local harness selects the transport for the `surface-bridge` seam.
+Use the existing profile patch to disable it independently of the MCP server:
+
+```yaml
+- id: surface-bridge
+  disabled: true
+```
+
+The default, local, desktop and superagent profiles enable the seam; headless
+and cloud disable it. Disabling does not grant or revoke an existing OS-level
+permission, disconnect clients or undo actions already dispatched. The
+automation tool and the surface MCP group are not available while disabled.
+A targeted receipt is accepted only if its selected harness binding is still
+current, including after a disable/re-enable or configuration change.
+Clients must still satisfy the existing account, project, agent, session and
+action checks. The built-in transport is currently the only executable
+surface provider; declaring another entry alone does not install its runtime.
+This is lifecycle wiring, not the new surface action schema or a Desktop plugin
+package.
+
 Call the automation MCP tool `control_desktop_ui` with flat arguments. For example, use
 `{"action":"query_library","threadId":"thread-1","kind":"image","limit":10}`.
 The following names are **action values**. The independent provider tool named

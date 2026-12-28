@@ -22,6 +22,7 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub const HARNESS_TOPOLOGY_SCHEMA_V1: &str = "cuemesh.harness.topology.v1";
+pub const SURFACE_BRIDGE_SEAM: &str = "surface-bridge";
 
 #[derive(Debug, Error)]
 pub enum HarnessError {
@@ -31,6 +32,10 @@ pub enum HarnessError {
     InvalidPluginId(String),
     #[error("plugin name cannot be empty")]
     EmptyPluginName,
+    #[error("no enabled provider for seam: {0}")]
+    SeamUnavailable(String),
+    #[error("seam binding is no longer current: {0}")]
+    StaleSeamBinding(String),
     #[error("harness lock poisoned")]
     LockPoisoned,
 }
@@ -88,6 +93,32 @@ pub struct SeamBinding {
     pub provider_name: Option<String>,
     pub active: bool,
     pub consumers: Vec<String>,
+}
+
+/// A point-in-time selection from the existing harness registry. This is not
+/// an authorization token: callers must independently check the request's grant
+/// and keep the binding within the account-local kernel that issued it.
+/// Configuration changes invalidate previously captured bindings; callers
+/// must discover again rather than silently select a different provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderBinding {
+    seam: String,
+    provider_id: String,
+    revision: u64,
+}
+
+impl ProviderBinding {
+    pub fn seam(&self) -> &str {
+        &self.seam
+    }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 /// Full inspectable harness topology (served at `GET /api/v1/harness/topology`
@@ -258,6 +289,33 @@ impl HarnessKernel {
         Ok(removed)
     }
 
+    /// Capture the enabled provider selected by the same ordering as topology.
+    /// The caller still owns authorization and transport readiness.
+    pub fn bind_provider(&self, seam: &str) -> Result<ProviderBinding, HarnessError> {
+        let guard = self.inner.read().map_err(|_| HarnessError::LockPoisoned)?;
+        let provider = selected_provider(&guard.plugins, seam)
+            .ok_or_else(|| HarnessError::SeamUnavailable(seam.into()))?;
+        Ok(ProviderBinding {
+            seam: seam.into(),
+            provider_id: provider.id.clone(),
+            revision: guard.revision,
+        })
+    }
+
+    /// Recheck the captured binding at dispatch or receipt admission. A
+    /// disable, replacement or configuration revision never revives an old
+    /// binding, even when the same provider is mounted again.
+    pub fn verify_provider_binding(&self, binding: &ProviderBinding) -> Result<(), HarnessError> {
+        let guard = self.inner.read().map_err(|_| HarnessError::LockPoisoned)?;
+        let current = selected_provider(&guard.plugins, &binding.seam);
+        if guard.revision != binding.revision
+            || current.is_none_or(|provider| provider.id != binding.provider_id)
+        {
+            return Err(HarnessError::StaleSeamBinding(binding.seam.clone()));
+        }
+        Ok(())
+    }
+
     /// Full Behavior-Guided Progressive Disclosure topology.
     pub fn topology(&self) -> HarnessTopology {
         let Ok(guard) = self.inner.read() else {
@@ -290,10 +348,7 @@ impl HarnessKernel {
         let mut seams = Vec::new();
         let mut active_seams = BTreeSet::new();
         for seam in seam_names {
-            let provider = plugins
-                .iter()
-                .rev()
-                .find(|p| p.enabled && p.provides.iter().any(|s| s == &seam));
+            let provider = selected_provider(&guard.plugins, &seam);
             let consumers: Vec<String> = plugins
                 .iter()
                 .filter(|p| {
@@ -380,6 +435,16 @@ impl HarnessKernel {
             "plugins": plugins,
         })
     }
+}
+
+fn selected_provider<'a>(
+    plugins: &'a BTreeMap<String, HarnessPluginSpec>,
+    seam: &str,
+) -> Option<&'a HarnessPluginSpec> {
+    plugins
+        .values()
+        .filter(|plugin| plugin.enabled && plugin.provides.iter().any(|id| id == seam))
+        .max_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)))
 }
 
 fn sorted_plugins(map: &BTreeMap<String, HarnessPluginSpec>) -> Vec<HarnessPluginSpec> {
@@ -604,6 +669,18 @@ fn builtin_metadata(
                 ],
             }],
         ),
+        "surface-bridge" => (
+            PluginRole::Transport,
+            vec![SURFACE_BRIDGE_SEAM.into()],
+            vec![],
+            vec!["policy-engine".into()],
+            vec![BehaviorSpec {
+                id: "surface.session_actions".into(),
+                summary: "Route session-bound actions to connected surfaces and return their receipts".into(),
+                surfaces: vec!["GET /api/v1/client/actions/stream".into(), "POST /api/v1/client/actions/result".into()],
+                config_keys: vec![],
+            }],
+        ),
         "a2a-gateway" => (
             PluginRole::Transport,
             vec!["a2a-gateway".into()],
@@ -719,6 +796,95 @@ mod tests {
         assert!(kernel.is_enabled("houdini-worker"));
         assert!(kernel.unmount_plugin("houdini-worker").unwrap());
         assert!(!kernel.is_enabled("houdini-worker"));
+    }
+
+    #[test]
+    fn custom_provider_binding_tracks_topology_and_refuses_stale_dispatch() {
+        let kernel = HarnessKernel::default_local();
+        let plugin = PluginEntry {
+            id: "studio.surface-provider".into(),
+            name: "Studio surface provider".into(),
+            disabled: false,
+            order: 80,
+            config: json!({"protocol": "surface-action-v2"}),
+        };
+        let seam = plugin.id.clone();
+        assert!(matches!(
+            kernel.bind_provider(&seam),
+            Err(HarnessError::SeamUnavailable(_))
+        ));
+        kernel.mount_plugin(plugin.clone()).unwrap();
+        let old = kernel.bind_provider(&seam).unwrap();
+        assert_eq!(old.seam(), seam);
+        assert_eq!(old.provider_id(), seam);
+        assert_eq!(old.revision(), kernel.revision());
+        assert!(kernel.topology().seams.iter().any(|entry| {
+            entry.seam == seam && entry.provider_plugin_id.as_deref() == Some(old.provider_id())
+        }));
+        kernel.verify_provider_binding(&old).unwrap();
+        kernel.toggle_plugin(&seam, false).unwrap();
+        assert!(matches!(
+            kernel.bind_provider(&seam),
+            Err(HarnessError::SeamUnavailable(_))
+        ));
+        assert!(matches!(
+            kernel.verify_provider_binding(&old),
+            Err(HarnessError::StaleSeamBinding(_))
+        ));
+        kernel.toggle_plugin(&seam, true).unwrap();
+        assert!(kernel.verify_provider_binding(&old).is_err());
+        let fresh = kernel.bind_provider(&seam).unwrap();
+        kernel.verify_provider_binding(&fresh).unwrap();
+        kernel
+            .replace_plugin_config(&seam, json!({"protocol": "surface-action-v3"}))
+            .unwrap();
+        assert!(kernel.verify_provider_binding(&fresh).is_err());
+        let replaced = kernel.bind_provider(&seam).unwrap();
+        kernel.unmount_plugin(&seam).unwrap();
+        assert!(kernel.verify_provider_binding(&replaced).is_err());
+        kernel.mount_plugin(plugin).unwrap();
+        assert!(kernel.verify_provider_binding(&replaced).is_err());
+        kernel
+            .verify_provider_binding(&kernel.bind_provider(&seam).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn provider_selection_preserves_order_and_does_not_silently_switch() {
+        let kernel = HarnessKernel::default_local();
+        {
+            let mut guard = kernel.inner.write().unwrap();
+            for (id, order) in [("studio.a", 80), ("studio.b", 80), ("studio.c", 50)] {
+                let mut spec = hydrate_plugin(
+                    PluginEntry {
+                        id: id.into(),
+                        name: id.into(),
+                        disabled: false,
+                        order,
+                        config: json!({}),
+                    },
+                    1,
+                );
+                spec.provides = vec!["test.shared".into()];
+                guard.plugins.insert(id.into(), spec);
+            }
+        }
+        let selected = kernel.bind_provider("test.shared").unwrap();
+        assert_eq!(selected.provider_id(), "studio.b");
+        assert!(kernel
+            .topology()
+            .seams
+            .iter()
+            .any(|entry| entry.seam == "test.shared"
+                && entry.provider_plugin_id.as_deref() == Some("studio.b")));
+        kernel.toggle_plugin("studio.b", false).unwrap();
+        assert!(kernel.verify_provider_binding(&selected).is_err());
+        assert_eq!(
+            kernel.bind_provider("test.shared").unwrap().provider_id(),
+            "studio.a"
+        );
+        kernel.toggle_plugin("studio.b", true).unwrap();
+        assert!(kernel.verify_provider_binding(&selected).is_err());
     }
 
     #[test]

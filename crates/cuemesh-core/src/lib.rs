@@ -5,6 +5,7 @@ pub mod mesh;
 pub mod notification;
 pub mod platform;
 pub mod runtime_registry;
+pub mod surface_contract;
 pub mod usage;
 pub mod work_tracker;
 

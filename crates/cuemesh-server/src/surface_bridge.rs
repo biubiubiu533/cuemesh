@@ -136,6 +136,9 @@ pub struct SurfaceSnapshot {
     pub action_catalog_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub action_catalog: Vec<Value>,
+    /// New catalog is accepted only from a bound connection, never shared.
+    #[serde(skip_serializing)]
+    pub(crate) extension_catalog: Option<Value>,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -146,6 +149,8 @@ pub struct SurfaceActionResult {
     pub action_id: String,
     pub seq: u64,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_revision: Option<u64>,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -161,6 +166,8 @@ pub struct SurfaceActionEvent {
     pub seq: u64,
     pub id: String,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_revision: Option<u64>,
     pub params: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_client_id: Option<String>,
@@ -249,6 +256,15 @@ impl SurfaceBridgeRegistry {
         key: Option<Uuid>,
     ) -> Result<SurfaceSnapshot, ServerError> {
         let _guard = self.history.lock().await;
+        let catalog = incoming
+            .extension_catalog
+            .take()
+            .map(cuemesh_core::surface_contract::SurfaceCatalog::parse)
+            .transpose()
+            .map_err(|err| ServerError::InvalidRequest(err.to_string()))?;
+        if catalog.is_some() && key.is_none() {
+            return Err(ServerError::Forbidden);
+        }
         incoming.hotspots.truncate(MAX_HOTSPOTS * 4);
         for item in &incoming.hotspots {
             if contains_credential_assignment(&item.id) {
@@ -263,7 +279,7 @@ impl SurfaceBridgeRegistry {
         }
         let saved = Self::normalize_snapshot(incoming);
         if let Some(key) = key {
-            self.clients.publish(key, &saved)?;
+            self.clients.publish(key, &saved, catalog)?;
         }
         let mut snapshot = self.snapshot.lock().await;
         if key.is_some()
@@ -285,6 +301,7 @@ impl SurfaceBridgeRegistry {
     }
 
     fn normalize_snapshot(mut incoming: SurfaceSnapshot) -> SurfaceSnapshot {
+        incoming.extension_catalog = None;
         incoming.client_id = if incoming.client_id.trim().is_empty() {
             "desktop".into()
         } else {
@@ -569,6 +586,7 @@ impl SurfaceBridgeRegistry {
         }
         guard.0 += 1;
         let ev = SurfaceActionEvent {
+            catalog_revision: None,
             seq: guard.0,
             target_client_id: None,
             id: format!("act_{}", Uuid::new_v4().simple()),

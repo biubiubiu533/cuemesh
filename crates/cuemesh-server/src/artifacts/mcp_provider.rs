@@ -2554,6 +2554,15 @@ fn build_artifact_guide(filter: Option<&[String]>) -> Value {
 }
 
 pub(crate) fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
+    if group == "surface"
+        && state
+            .harness
+            .kernel
+            .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
+            .is_err()
+    {
+        return false;
+    }
     let Some(cfg) = state.harness.kernel.plugin_config("mcp-server") else {
         return false;
     };

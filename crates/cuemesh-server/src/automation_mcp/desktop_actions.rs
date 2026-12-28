@@ -81,7 +81,7 @@ impl Desktop {
     /// offline for this caller. Never consult the last writer's snapshot.
     pub async fn current(scope: &Scope, targeted: bool) -> Self {
         let bridge = &scope.state.surface_bridge;
-        if !scope.active.load(Ordering::SeqCst) || scope.state.isolation.is_some() {
+        if !scope.active.load(Ordering::SeqCst) || scope.require_tool(CONTROL).is_err() {
             return Self::default();
         }
         if !targeted && !bridge.has_targeted_clients() {
@@ -222,6 +222,12 @@ async fn dispatch_targeted(
     let session = scope.session_id.as_deref().ok_or(ServerError::Forbidden)?;
     scope.admit_tool(CONTROL).await?;
     scope.check_project_action(CONTROL).await?;
+    let binding = scope
+        .state
+        .harness
+        .kernel
+        .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
+        .map_err(crate::map_harness_error)?;
     let client = target(scope, action)?;
     let art_request = (action == home_art::ACTION).then(|| params.clone());
     let receipt = scope
@@ -231,6 +237,12 @@ async fn dispatch_targeted(
         .await;
     scope.check_project_action(CONTROL).await?;
     let receipt = receipt?;
+    scope
+        .state
+        .harness
+        .kernel
+        .verify_provider_binding(&binding)
+        .map_err(crate::map_harness_error)?;
     if target(scope, action)? != client || receipt.action != action {
         return Err(ServerError::Forbidden);
     }
@@ -253,6 +265,125 @@ async fn dispatch_targeted(
         receipt.result = Some(sanitize_success_result(result, &privacy));
     }
     Ok(receipt)
+}
+
+/// Versioned generic action client. Every operation initially requires the
+/// existing change grant: an untrusted descriptor cannot downgrade admission
+/// to read-only. Provider enablement is independent of the host advertisement.
+pub(super) fn surface_tool() -> Value {
+    json!({
+        "name":"surface_actions",
+        "description":"Discover or invoke an enabled host extension action in this session. Discover first; invoke with the exact catalogId, action ID and parameters. A receipt confirms delivery only; the host owns its local approval and effect verification.",
+        "inputSchema":{
+            "type":"object",
+            "properties":{
+                "operation":{"enum":["discover","invoke"]},
+                "catalogId":{"type":"string"},
+                "action":{"type":"string"},
+                "params":{"type":"object"}
+            },
+            "required":["operation"],
+            "additionalProperties":false
+        }
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum ExtensionRequest {
+    Discover,
+    Invoke {
+        #[serde(rename = "catalogId")]
+        catalog_id: uuid::Uuid,
+        action: String,
+        params: Value,
+    },
+}
+
+pub(super) async fn extension(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    const TOOL: &str = "surface_actions";
+    let request: ExtensionRequest =
+        serde_json::from_value(args).map_err(|_| invalid("Invalid surface action request"))?;
+    let session = scope.session_id.as_deref().ok_or(ServerError::Forbidden)?;
+    scope.admit_tool(TOOL).await?;
+    scope.check_project_action(TOOL).await?;
+    let registration = scope
+        .state
+        .surface_bridge
+        .targeted_catalog(&scope.agent, session)
+        .ok_or_else(|| ServerError::Unavailable("No negotiated surface catalog".into()))?;
+    let kernel = &scope.state.harness.kernel;
+    let surface = kernel
+        .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
+        .map_err(crate::map_harness_error)?;
+    let provider = kernel
+        .bind_provider(registration.catalog.provider())
+        .map_err(crate::map_harness_error)?;
+    if provider.provider_id() != registration.catalog.provider() {
+        return Err(ServerError::Forbidden);
+    }
+    let (catalog_id, action, params) = match request {
+        ExtensionRequest::Discover => {
+            return Ok(sanitize_success_result(
+                json!({"ok":true,"catalogId":registration.id,"catalog":registration.catalog.into_wire()}),
+                &crate::stream_privacy::Stream::new(&scope.state),
+            ));
+        }
+        ExtensionRequest::Invoke {
+            catalog_id,
+            action,
+            params,
+        } => (catalog_id, action, params),
+    };
+    if catalog_id != registration.id {
+        return Err(ServerError::Conflict(
+            "Surface catalog binding is not current".into(),
+        ));
+    }
+    let receipt = scope
+        .state
+        .surface_bridge
+        .dispatch_registered_action(
+            &scope.agent,
+            &scope.run,
+            session,
+            &action,
+            params,
+            &registration,
+        )
+        .await?;
+    scope.check_project_action(TOOL).await?;
+    kernel
+        .verify_provider_binding(&surface)
+        .map_err(crate::map_harness_error)?;
+    kernel
+        .verify_provider_binding(&provider)
+        .map_err(crate::map_harness_error)?;
+    if !scope
+        .state
+        .surface_bridge
+        .targeted_catalog(&scope.agent, session)
+        .is_some_and(|current| current.id == registration.id)
+    {
+        return Err(ServerError::Conflict(
+            "Surface catalog binding is not current".into(),
+        ));
+    }
+    // Do not infer local approval or effect from a transport ACK, nor pass
+    // arbitrary failure diagnostics through the agent interface.
+    if !receipt.ok || receipt.error.is_some() {
+        return Ok(
+            json!({"ok":false,"verified":false,"error":"surface_action_failed","action":action,"actionId":receipt.action_id}),
+        );
+    }
+    let result = receipt
+        .result
+        .filter(Value::is_object)
+        .ok_or_else(|| ServerError::Unavailable("Surface returned no result".into()))?;
+    let result = sanitize_success_result(result, &crate::stream_privacy::Stream::new(&scope.state));
+    Ok(
+        json!({"ok":true,"receiptVerified":true,"verified":false,"action":action,"actionId":receipt.action_id,"catalogRevision":receipt.catalog_revision,"result":result}),
+    )
 }
 
 fn outcome(receipt: SurfaceActionResult) -> Value {

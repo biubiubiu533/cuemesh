@@ -109,12 +109,49 @@ impl Scope {
         }
         if matches!(
             name,
-            "control_desktop_ui" | "inspect_application" | "control_application" | "install_skill"
+            "control_desktop_ui"
+                | "surface_actions"
+                | "inspect_application"
+                | "control_application"
+                | "install_skill"
         ) && self.state.isolation.is_some()
         {
             return Err(ServerError::AccessDenied(
                 "No desktop is bound to the account workspace".into(),
             ));
+        }
+        if matches!(name, "control_desktop_ui" | "surface_actions") {
+            self.state
+                .harness
+                .kernel
+                .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
+                .map_err(crate::map_harness_error)?;
+        }
+        if name == "surface_actions" {
+            let registration = self
+                .state
+                .surface_bridge
+                .targeted_catalog(
+                    &self.agent,
+                    self.session_id.as_deref().ok_or(ServerError::Forbidden)?,
+                )
+                .ok_or_else(|| ServerError::Unavailable("No negotiated surface catalog".into()))?;
+            let kernel = &self.state.harness.kernel;
+            let provider = registration.catalog.provider();
+            policy.provider(provider).require(op)?;
+            if let Some(contract) = &self.state.deployment {
+                contract.require_tool_provider(provider, op)?;
+            }
+            if !kernel.plugin_config(provider).is_some_and(|config| {
+                config["contract"] == cuemesh_core::surface_contract::SURFACE_CONTRACT_V1
+            }) {
+                return Err(ServerError::Unavailable(
+                    "Surface provider is not enabled for this contract".into(),
+                ));
+            }
+            kernel
+                .bind_provider(provider)
+                .map_err(crate::map_harness_error)?;
         }
         Ok(())
     }
@@ -1358,7 +1395,8 @@ fn tools(access: ToolAccess) -> Value {
                 "additionalProperties": false
             }
         },
-        desktop_actions::tool()
+        desktop_actions::tool(),
+        desktop_actions::surface_tool()
     ]});
     if can_tasks {
         user_tasks::automation::extend(catalog["tools"].as_array_mut().expect("static tool list"));
@@ -2489,6 +2527,7 @@ async fn rpc(
                 "read_external_session" => read_external_session_tool(&scope, args).await,
                 "create_thread" => create_thread_tool(&scope, args).await,
                 "control_desktop_ui" => desktop_actions::control(&scope, args, targeted).await,
+                "surface_actions" => desktop_actions::extension(&scope, args).await,
                 "list_command_receipts" => list_command_receipts_tool(&scope, args).await,
                 "read_command_output" => read_command_output_tool(&scope, args).await,
                 "get_effective_capabilities" => get_effective_capabilities_tool(&scope, args).await,
@@ -2515,7 +2554,10 @@ async fn rpc(
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
-                Ok(value) if name == "control_desktop_ui" && value["ok"] == false => {
+                Ok(value)
+                    if matches!(name, "control_desktop_ui" | "surface_actions")
+                        && value["ok"] == false =>
+                {
                     (value.to_string(), true)
                 }
                 Ok(value) => (value.to_string(), false),

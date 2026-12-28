@@ -94,6 +94,15 @@ impl DeploymentContract {
         self.require(&self.accessible_resources.mcp_servers, id, op, "MCP server")
     }
 
+    pub fn require_tool_provider(&self, id: &str, op: Operation) -> Result<(), Denied> {
+        self.require(
+            &self.accessible_resources.tool_providers,
+            id,
+            op,
+            "tool provider",
+        )
+    }
+
     pub fn require_dcc(&self, id: &str, op: Operation) -> Result<(), Denied> {
         self.require(
             &self.accessible_resources.dcc_instances,

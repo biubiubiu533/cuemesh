@@ -11,11 +11,11 @@
 //! or `run_approvals.rs` (dynamic ACP permissions) — complements them cleanly under `/api/v1/harness/*`.
 
 use crate::accounts::{self, ScopedState};
-use crate::{AppState, ServerError};
+use crate::{map_harness_error, AppState, ServerError};
 use axum::extract::{Path, Query};
 use axum::routing::{get, patch};
 use axum::{Extension, Json, Router};
-use cuemesh_core::harness::{HarnessError, HarnessKernel, HarnessPluginSpec};
+use cuemesh_core::harness::{HarnessKernel, HarnessPluginSpec};
 use cuemesh_core::platform::{
     AuditOutcome, DccCapabilityProfile, DccCapabilityRegistry, DccToolBinding, MemoryAuditSink,
     PolicyConfig, PolicyEngine, Principal,
@@ -103,19 +103,25 @@ impl HarnessRuntime {
     pub fn default_super_mode(&self) -> String {
         self.kernel
             .plugin_config("super-router")
-            .and_then(|cfg| cfg.get("default_mode").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|cfg| {
+                cfg.get("default_mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "auto".into())
     }
 
     pub fn max_parallel_subagents(&self) -> usize {
-        self.kernel.plugin_config("subagent-orchestrator")
+        self.kernel
+            .plugin_config("subagent-orchestrator")
             .and_then(|cfg| cfg.get("max_parallel_subagents").and_then(Value::as_u64))
             .map(|v| v.clamp(1, 12) as usize)
             .unwrap_or(6)
     }
 
     pub fn default_timeout_secs(&self) -> u64 {
-        self.kernel.plugin_config("subagent-orchestrator")
+        self.kernel
+            .plugin_config("subagent-orchestrator")
             .and_then(|cfg| cfg.get("default_timeout_secs").and_then(Value::as_u64))
             .unwrap_or(120)
     }
@@ -155,7 +161,9 @@ impl HarnessRuntime {
 }
 
 fn build_audit_sink(kernel: &HarnessKernel) -> MemoryAuditSink {
-    let cfg = kernel.plugin_config("audit-sink").unwrap_or_else(|| json!({}));
+    let cfg = kernel
+        .plugin_config("audit-sink")
+        .unwrap_or_else(|| json!({}));
     let max_events = cfg
         .get("max_events")
         .and_then(Value::as_u64)
@@ -200,7 +208,9 @@ fn build_dcc_registry(kernel: &HarnessKernel) -> DccCapabilityRegistry {
                 .and_then(|v| serde_json::from_value::<DccToolBinding>(v.clone()).ok());
             let actions = raw
                 .get("actions")
-                .and_then(|v| serde_json::from_value::<BTreeMap<String, DccToolBinding>>(v.clone()).ok())
+                .and_then(|v| {
+                    serde_json::from_value::<BTreeMap<String, DccToolBinding>>(v.clone()).ok()
+                })
                 .unwrap_or_default();
             registry.register(DccCapabilityProfile {
                 app: app.clone(),
@@ -237,17 +247,6 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/api/v1/harness/audit", get(get_audit))
         .route("/api/v1/harness/dcc-profiles", get(list_dcc_profiles))
-}
-
-fn map_harness_error(err: HarnessError) -> ServerError {
-    match err {
-        HarnessError::PluginNotFound(id) => ServerError::NotFound(format!("harness plugin {id}")),
-        HarnessError::InvalidPluginId(msg) => ServerError::InvalidRequest(msg),
-        HarnessError::EmptyPluginName => {
-            ServerError::InvalidRequest("plugin name cannot be empty".into())
-        }
-        HarnessError::LockPoisoned => ServerError::Unavailable("harness lock poisoned".into()),
-    }
 }
 
 async fn get_topology(ScopedState(state): ScopedState) -> Json<Value> {
