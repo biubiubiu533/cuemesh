@@ -13,13 +13,14 @@
 //! - Clients report execution receipts via `POST /api/v1/client/actions/result`,
 //!   and callers query them via `GET /api/v1/client/actions/{action_id}/result`.
 
+pub(crate) mod targeted;
+
 use super::*;
 use axum::extract::Query;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio_stream::Stream;
 
 const MAX_TABS: usize = 20;
 const MAX_DCCS: usize = 24;
@@ -40,6 +41,25 @@ pub struct SurfaceTabInfo {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+}
+
+impl SurfaceTabInfo {
+    // Older clients include local file paths in multiple fields, including IDs.
+    // The shared inventory is visible outside the turn that opened a preview.
+    fn shared_slot(&self, index: usize) -> Self {
+        let kind = match self.kind.as_str() {
+            kind @ ("diff" | "code" | "browser" | "newtab" | "slides" | "report" | "editor"
+            | "media" | "presentation" | "asset" | "dcc-viewport" | "artifact"
+            | "session") => kind,
+            _ => "unknown",
+        };
+        Self {
+            id: format!("slot-{}", index + 1),
+            kind: kind.into(),
+            title: kind.into(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -79,6 +99,9 @@ pub struct SurfaceHotspotItem {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SurfaceSnapshot {
+    /// A disconnected window cannot remain an available fallback snapshot.
+    #[serde(skip)]
+    pub(crate) lifetime: Option<std::sync::Weak<()>>,
     pub client_id: String,
     pub app_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,6 +163,8 @@ pub struct SurfaceActionEvent {
     pub action: String,
     pub params: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -150,6 +175,7 @@ pub struct SurfaceActionEvent {
 
 #[derive(Clone)]
 pub struct SurfaceBridgeRegistry {
+    clients: targeted::Clients,
     store: Option<Arc<dyn Store>>,
     snapshot: Arc<Mutex<Option<SurfaceSnapshot>>>,
     history: Arc<Mutex<(u64, Vec<SurfaceActionEvent>)>>,
@@ -163,6 +189,7 @@ impl Default for SurfaceBridgeRegistry {
         let (tx, _) = broadcast::channel(128);
         let (result_tx, _) = broadcast::channel(128);
         Self {
+            clients: targeted::Clients::default(),
             store: None,
             snapshot: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new((0, Vec::new()))),
@@ -199,6 +226,12 @@ fn sanitize_http_url(raw: &str) -> Result<String, ServerError> {
     Ok(trimmed.to_owned())
 }
 
+pub(crate) fn is_native_feed_id(id: &str) -> bool {
+    id.strip_prefix("feed_")
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|n| n > 0 && format!("feed_{n}") == id)
+}
+
 impl SurfaceBridgeRegistry {
     pub(crate) fn with_store(store: Arc<dyn Store>) -> Self {
         Self {
@@ -207,11 +240,13 @@ impl SurfaceBridgeRegistry {
         }
     }
 
-    // Serialize snapshot acknowledgements with explicit marks. An old snapshot
-    // must not revert an unacknowledged action after a reconnect or restart.
+    // Serialize snapshot acknowledgements and targeted publishes with explicit
+    // marks so concurrent state POSTs cannot leave a targeted snapshot older
+    // than the shared snapshot.
     async fn sync_snapshot(
         &self,
         mut incoming: SurfaceSnapshot,
+        key: Option<Uuid>,
     ) -> Result<SurfaceSnapshot, ServerError> {
         let _guard = self.history.lock().await;
         incoming.hotspots.truncate(MAX_HOTSPOTS * 4);
@@ -221,10 +256,30 @@ impl SurfaceBridgeRegistry {
         if let Some(store) = self.store.as_deref() {
             hotspot_read_state::reconcile(store, &mut incoming.hotspots).await?;
         }
-        Ok(self.update_snapshot(incoming).await)
+        let saved = Self::normalize_snapshot(incoming);
+        if let Some(key) = key {
+            self.clients.publish(key, &saved)?;
+        }
+        let mut snapshot = self.snapshot.lock().await;
+        if key.is_some()
+            && saved
+                .lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime.strong_count() == 0)
+        {
+            return Err(ServerError::Forbidden);
+        }
+        *snapshot = Some(saved.clone());
+        Ok(saved)
     }
 
-    pub async fn update_snapshot(&self, mut incoming: SurfaceSnapshot) -> SurfaceSnapshot {
+    pub async fn update_snapshot(&self, incoming: SurfaceSnapshot) -> SurfaceSnapshot {
+        let saved = Self::normalize_snapshot(incoming);
+        *self.snapshot.lock().await = Some(saved.clone());
+        saved
+    }
+
+    fn normalize_snapshot(mut incoming: SurfaceSnapshot) -> SurfaceSnapshot {
         incoming.client_id = if incoming.client_id.trim().is_empty() {
             "desktop".into()
         } else {
@@ -251,12 +306,8 @@ impl SurfaceBridgeRegistry {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| matches!(s.as_str(), "light" | "dark"));
         incoming.open_tabs.truncate(MAX_TABS);
-        for tab in &mut incoming.open_tabs {
-            tab.id = clamp_text(&tab.id, 96);
-            tab.kind = clamp_text(&tab.kind, 32);
-            tab.title = clamp_text(&tab.title, 160);
-            tab.url = sanitize_optional(tab.url.take(), 512);
-            tab.file_path = sanitize_optional(tab.file_path.take(), 512);
+        for (index, tab) in incoming.open_tabs.iter_mut().enumerate() {
+            *tab = tab.shared_slot(index);
         }
         incoming.online_dccs.truncate(MAX_DCCS);
         for dcc in &mut incoming.online_dccs {
@@ -300,12 +351,19 @@ impl SurfaceBridgeRegistry {
         incoming.action_catalog_version = sanitize_optional(incoming.action_catalog_version, 32);
         incoming.action_catalog.truncate(MAX_ACTION_CATALOG);
         incoming.updated_at = now();
-        *self.snapshot.lock().await = Some(incoming.clone());
         incoming
     }
 
     pub async fn snapshot(&self) -> Option<SurfaceSnapshot> {
-        self.snapshot.lock().await.clone()
+        let mut snapshot = self.snapshot.lock().await;
+        if snapshot
+            .as_ref()
+            .and_then(|state| state.lifetime.as_ref())
+            .is_some_and(|lifetime| lifetime.strong_count() == 0)
+        {
+            *snapshot = None;
+        }
+        snapshot.clone()
     }
 
     pub async fn set_hotspot_liked(&self, id: &str, liked: bool) -> bool {
@@ -347,10 +405,7 @@ impl SurfaceBridgeRegistry {
         self.result_tx.subscribe()
     }
 
-    pub async fn record_result(
-        &self,
-        mut incoming: SurfaceActionResult,
-    ) -> Result<SurfaceActionResult, ServerError> {
+    fn validate_result(incoming: &mut SurfaceActionResult) -> Result<(), ServerError> {
         incoming.action_id = incoming.action_id.trim().to_owned();
         if incoming.action_id.is_empty()
             || incoming.action_id.len() > 128
@@ -392,7 +447,14 @@ impl SurfaceBridgeRegistry {
             }
         }
         incoming.error = sanitize_optional(incoming.error.take(), 1024);
+        Ok(())
+    }
 
+    pub async fn record_result(
+        &self,
+        mut incoming: SurfaceActionResult,
+    ) -> Result<SurfaceActionResult, ServerError> {
+        Self::validate_result(&mut incoming)?;
         // Require the action event to exist in recent history and match seq/action.
         let history = self.history.lock().await;
         let Some(ev) = history.1.iter().find(|ev| ev.id == incoming.action_id) else {
@@ -467,11 +529,8 @@ impl SurfaceBridgeRegistry {
             }
         }
         drop(snapshot);
-        if let Some(seq) = id
-            .strip_prefix("feed_")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|n| *n > 0 && format!("feed_{n}") == id)
-        {
+        if is_native_feed_id(id) {
+            let seq = id["feed_".len()..].parse::<i64>().unwrap();
             let page = store.list_feed(None, seq.checked_add(1), 1).await?;
             if page
                 .items
@@ -520,6 +579,7 @@ impl SurfaceBridgeRegistry {
         guard.0 += 1;
         let ev = SurfaceActionEvent {
             seq: guard.0,
+            target_client_id: None,
             id: format!("act_{}", Uuid::new_v4().simple()),
             action: action.to_owned(),
             params: validated_params,
@@ -1123,9 +1183,15 @@ pub(super) async fn get_client_state(
 
 pub(super) async fn update_client_state(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(incoming): Json<SurfaceSnapshot>,
+    headers: HeaderMap,
+    Json(mut incoming): Json<SurfaceSnapshot>,
 ) -> Result<Json<Value>, ServerError> {
-    let saved = state.surface_bridge.sync_snapshot(incoming).await?;
+    let key = targeted::connection_key(&headers)?;
+    incoming.lifetime = state
+        .surface_bridge
+        .clients
+        .binding(key, &incoming.client_id)?;
+    let saved = state.surface_bridge.sync_snapshot(incoming, key).await?;
     Ok(Json(json!({
         "ok": true,
         "updatedAt": saved.updated_at,
@@ -1172,8 +1238,15 @@ pub(super) async fn post_client_action(
 
 pub(super) async fn post_client_action_result(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(incoming): Json<SurfaceActionResult>,
+    headers: HeaderMap,
+    Json(mut incoming): Json<SurfaceActionResult>,
 ) -> Result<Json<Value>, ServerError> {
+    if targeted::is_private(incoming.action_id.trim()) {
+        let key = targeted::connection_key(&headers)?.ok_or(ServerError::Forbidden)?;
+        SurfaceBridgeRegistry::validate_result(&mut incoming)?;
+        state.surface_bridge.clients.deliver_result(key, incoming)?;
+        return Ok(Json(json!({ "ok": true })));
+    }
     let saved = state.surface_bridge.record_result(incoming).await?;
     Ok(Json(json!({
         "ok": true,
@@ -1200,14 +1273,28 @@ pub(super) async fn get_client_action_result(
 pub(super) struct ActionStreamQuery {
     #[serde(default)]
     pub after: Option<u64>,
+    #[serde(default, rename = "clientId")]
+    pub client_id: Option<String>,
 }
 
 pub(super) async fn stream_client_actions(
     accounts::ScopedState(state): accounts::ScopedState,
     Query(query): Query<ActionStreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<impl axum::response::IntoResponse, ServerError> {
     let after = query.after.unwrap_or(0);
     let mut rx = state.surface_bridge.tx.subscribe();
+    let connection = query
+        .client_id
+        .map(|id| state.surface_bridge.clients.register(id))
+        .transpose()?;
+    let mut headers = HeaderMap::new();
+    if let Some(binding) = &connection {
+        headers.insert(targeted::CONNECTION_HEADER, binding.response_header()?);
+        headers.insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+    }
     let replay: Vec<SurfaceActionEvent> = if after > 0 {
         state
             .surface_bridge
@@ -1238,12 +1325,26 @@ pub(super) async fn stream_client_actions(
             }
         }
         loop {
-            match rx.recv().await {
+            let received = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                received = rx.recv() => received,
+            };
+            match received {
                 Ok(ev) => {
                     if ev.seq <= last_seq {
                         continue;
                     }
                     last_seq = ev.seq;
+                    let ev = if targeted::is_private(&ev.id) {
+                        let Some(event) = connection.as_ref().and_then(|c| c.request(&ev.id))
+                        else {
+                            continue;
+                        };
+                        event
+                    } else {
+                        ev
+                    };
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                     let sse = Event::default()
                         .id(ev.seq.to_string())
@@ -1259,13 +1360,47 @@ pub(super) async fn stream_client_actions(
         }
     });
 
-    Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    let stream = Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
+    Ok((headers, stream))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_tabs_never_republish_private_preview_details_from_legacy_clients() {
+        let bridge = SurfaceBridgeRegistry::default();
+        let preview = SurfaceTabInfo {
+            id: "tab-file-private-id".into(),
+            kind: "media".into(),
+            title: "private-title".into(),
+            url: Some("/artifacts/private-render.png".into()),
+            file_path: Some("/private-shot/render.png".into()),
+        };
+        let saved = bridge
+            .update_snapshot(SurfaceSnapshot {
+                open_tabs: vec![
+                    preview.clone(),
+                    SurfaceTabInfo {
+                        kind: "private-type".into(),
+                        ..preview
+                    },
+                ],
+                ..Default::default()
+            })
+            .await;
+        for snapshot in [saved, bridge.snapshot().await.unwrap()] {
+            let tabs = serde_json::to_value(&snapshot.open_tabs).unwrap();
+            assert!(!tabs.to_string().contains("private"));
+            assert_eq!(tabs[0]["id"], "slot-1");
+            assert_eq!(tabs[1]["id"], "slot-2");
+            assert_eq!(tabs[0]["kind"], "media");
+            assert_eq!(tabs[1]["kind"], "unknown");
+            assert!(tabs[0].get("url").is_none() && tabs[0].get("filePath").is_none());
+        }
+    }
 
     #[tokio::test]
     async fn surface_bridge_mirrors_hotspots_and_validates_ui_actions() {
@@ -1440,7 +1575,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        bridge.sync_snapshot(snapshot.clone()).await.unwrap();
+        bridge.sync_snapshot(snapshot.clone(), None).await.unwrap();
         async fn check(state: &AppState, count: usize) {
             let page = query_hotspots_core(state, None, None, 1, None, true)
                 .await
@@ -1467,13 +1602,16 @@ mod tests {
         };
         update("a", true).await.unwrap();
         update("a", true).await.unwrap();
-        bridge.sync_snapshot(snapshot.clone()).await.unwrap();
+        bridge.sync_snapshot(snapshot.clone(), None).await.unwrap();
         check(&state, 1).await;
         let restarted = SurfaceBridgeRegistry::with_store(state.store.clone());
-        let replay = restarted.sync_snapshot(snapshot.clone()).await.unwrap();
+        let replay = restarted
+            .sync_snapshot(snapshot.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(replay.hotspots[0].read, Some(true));
         assert!(replay.hotspots[0].liked);
-        bridge.sync_snapshot(replay).await.unwrap();
+        bridge.sync_snapshot(replay, None).await.unwrap();
         update("a", false).await.unwrap();
         check(&state, 2).await;
         update("a", true).await.unwrap();
@@ -1484,7 +1622,11 @@ mod tests {
             validate_surface_action("set_hotspot_read", json!({"id":"a","read":"true"})).is_err()
         );
         let other = crate::context_recall::tests::state().await;
-        other.surface_bridge.sync_snapshot(snapshot).await.unwrap();
+        other
+            .surface_bridge
+            .sync_snapshot(snapshot, None)
+            .await
+            .unwrap();
         check(&other, 2).await;
     }
 
@@ -1497,7 +1639,7 @@ mod tests {
                         {"id":"new","title":"New","read":false}]
         }))
         .unwrap();
-        bridge.sync_snapshot(legacy).await.unwrap();
+        bridge.sync_snapshot(legacy, None).await.unwrap();
         let all = query_hotspots_core(&state, None, None, 10, None, false)
             .await
             .unwrap();
@@ -2224,5 +2366,90 @@ agents:
             .await;
         assert!(matches!(evicted_res, Err(ServerError::NotFound(_))));
         assert!(bridge.action_result(&old_ev.id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn keyed_sync_snapshot_does_not_overwrite_shared_state_after_disconnect() {
+        let bridge = SurfaceBridgeRegistry::default();
+        let conn = bridge.clients.register("win-1".into()).unwrap();
+        let key = conn
+            .response_header()
+            .unwrap()
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .unwrap();
+        let mut initial = SurfaceSnapshot {
+            client_id: "win-1".into(),
+            active_session_id: Some("session-initial".into()),
+            ..Default::default()
+        };
+        initial.lifetime = bridge.clients.binding(Some(key), "win-1").unwrap();
+        bridge.sync_snapshot(initial, Some(key)).await.unwrap();
+
+        let mut stale = SurfaceSnapshot {
+            client_id: "win-1".into(),
+            active_session_id: Some("session-stale".into()),
+            ..Default::default()
+        };
+        stale.lifetime = bridge.clients.binding(Some(key), "win-1").unwrap();
+        // Disconnect before sync_snapshot runs.
+        drop(conn);
+
+        let err = bridge.sync_snapshot(stale, Some(key)).await.unwrap_err();
+        assert!(matches!(err, ServerError::Forbidden));
+        // Dead-lifetime snapshot is cleared on read rather than replaced by stale state.
+        assert!(bridge.snapshot().await.is_none());
+
+        // Also verify an unrelated live shared snapshot is preserved when a dropped key posts.
+        let live_conn = bridge.clients.register("win-live".into()).unwrap();
+        let live_key = live_conn
+            .response_header()
+            .unwrap()
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .unwrap();
+        let mut live = SurfaceSnapshot {
+            client_id: "win-live".into(),
+            active_session_id: Some("session-live".into()),
+            ..Default::default()
+        };
+        live.lifetime = bridge.clients.binding(Some(live_key), "win-live").unwrap();
+        bridge.sync_snapshot(live, Some(live_key)).await.unwrap();
+
+        let dropped_conn = bridge.clients.register("win-drop".into()).unwrap();
+        let dropped_key = dropped_conn
+            .response_header()
+            .unwrap()
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .unwrap();
+        let mut dropped = SurfaceSnapshot {
+            client_id: "win-drop".into(),
+            active_session_id: Some("session-drop".into()),
+            ..Default::default()
+        };
+        dropped.lifetime = bridge
+            .clients
+            .binding(Some(dropped_key), "win-drop")
+            .unwrap();
+        drop(dropped_conn);
+
+        let err = bridge
+            .sync_snapshot(dropped, Some(dropped_key))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServerError::Forbidden));
+        assert_eq!(
+            bridge
+                .snapshot()
+                .await
+                .unwrap()
+                .active_session_id
+                .as_deref(),
+            Some("session-live")
+        );
     }
 }
