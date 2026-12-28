@@ -775,6 +775,16 @@ impl Store for PostgresStore {
         dispatch!(self, Store::session_resume, &id)
     }
 
+    async fn session_execution(
+        &self,
+        id: &str,
+        excluding: Option<&str>,
+    ) -> Result<Option<(String, String)>, PersistError> {
+        let id = id.to_owned();
+        let excluding = excluding.map(str::to_owned);
+        dispatch!(self, Store::session_execution, &id, excluding.as_deref())
+    }
+
     async fn reconciliation_receipt(
         &self,
         session: &str,

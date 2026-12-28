@@ -189,6 +189,27 @@ async fn prompt_snapshot(
 ) -> Result<Snapshot, ServerError> {
     let policy = state.policy()?;
     let runtime = policy.agent(agent).restrict(policy.node("local"));
+    if let Some(selection) = engine_selection::selection(task)? {
+        // A selected text-only driver receives no MCP, DCC, or workspace grants.
+        runtime
+            .restrict(policy.runtime(&selection.engine_id))
+            .restrict(policy.provider(&selection.engine_id))
+            .restrict(policy.provider_for(agent))
+            .require(Operation::Read)?;
+        let mut contract = contract_for(state, Mode::ReadOnly)?;
+        let resources = &mut contract.accessible_resources;
+        resources.workspace_access = "none".into();
+        resources.workspace_roots.clear();
+        resources.runtimes.insert(agent.id.clone(), Mode::ReadOnly);
+        resources
+            .runtimes
+            .insert(selection.engine_id.clone(), Mode::ReadOnly);
+        return Ok(Snapshot {
+            contract,
+            project: None,
+            configuration_digest: digest(&json!([agent, selection, options])),
+        });
+    }
     // A coding task always provisions a writable private worktree. A model's
     // plan/read-only setting cannot turn that admission into an inspection.
     let op = if task_workspace::requires_write(task) {

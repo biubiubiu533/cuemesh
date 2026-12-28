@@ -21,12 +21,20 @@ pub(super) fn key<'a>(session: &'a str, task: &TaskRecord) -> Cow<'a, str> {
     }
 }
 
+/// Admission needs the reset boundary and binding state, never a native session ID.
+pub(super) struct Continuity {
+    pub(super) bound: bool,
+    pub(super) generation: u64,
+    pub(super) reset_at: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Sessions(Arc<Mutex<HashMap<String, Arc<Handle>>>>);
 
 #[derive(Default)]
 pub(super) struct Handle {
     pub(super) session: Mutex<RuntimeSession>,
+    pub(super) admission: Arc<Mutex<()>>,
     last_options: Mutex<Option<Value>>,
     /// Claimed task currently using this lane, so ACP `session/new` picks up its cwd.
     task: Mutex<Option<TaskRecord>>,

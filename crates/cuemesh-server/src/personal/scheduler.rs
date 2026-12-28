@@ -286,7 +286,13 @@ pub async fn tick_scheduler_for(state: &AppState) {
                         .num_seconds();
                 }
             }
-            if messages.len() > 6 && session_idle_secs >= IDLE_EPISODE_GAP_SECONDS {
+            // Idle summaries become agent-wide context on future turns.
+            if messages.len() > 6
+                && session_idle_secs >= IDLE_EPISODE_GAP_SECONDS
+                && crate::engine_selection::require_legacy_session(state, &sid)
+                    .await
+                    .is_ok()
+            {
                 let mut episodes = load_episodes(&root);
                 let cutoff = messages.len().saturating_sub(6);
                 let last_seq = episodes.last().map(|e| e.end_seq).unwrap_or(-1);

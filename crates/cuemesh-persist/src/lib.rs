@@ -308,6 +308,13 @@ pub trait Store:
     async fn session_titles(&self) -> Result<BTreeMap<String, String>, PersistError>;
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError>;
     async fn session_resume(&self, id: &str) -> Result<Value, PersistError>;
+    /// Latest admitted (run ID, execution JSON) for a session. Exclude the
+    /// executing run when checking the grant issued before its admission.
+    async fn session_execution(
+        &self,
+        id: &str,
+        excluding: Option<&str>,
+    ) -> Result<Option<(String, String)>, PersistError>;
     async fn reconciliation_receipt(&self, session: &str, run: &str)
         -> Result<Value, PersistError>;
     async fn acknowledge_uncertain(
@@ -1295,6 +1302,29 @@ impl Store for RelationalStore {
 
     async fn session_resume(&self, id: &str) -> Result<Value, PersistError> {
         resume::snapshot(&*self.read_connection()?, id)
+    }
+
+    async fn session_execution(
+        &self,
+        id: &str,
+        excluding: Option<&str>,
+    ) -> Result<Option<(String, String)>, PersistError> {
+        // turns::admit_new records prompt.queued at attempt zero. Its session
+        // sequence survives clock changes. A missing event cannot clear a grant.
+        let db = self.read_connection()?;
+        Ok(db
+            .query_row(
+                "SELECT t.id, json_extract(t.options_json,'$.execution') FROM tasks t
+             LEFT JOIN events e ON e.id='evt_' || t.id || '_prompt.queued_0'
+               AND e.session_id=t.session_id AND e.event_type='prompt.queued'
+             WHERE t.session_id=?1 AND t.kind='prompt' AND t.options_json IS NOT NULL
+               AND (CAST(?2 AS TEXT) IS NULL OR t.id<>?2)
+               AND json_extract(t.options_json,'$.execution') IS NOT NULL
+             ORDER BY COALESCE(e.seq,-1) DESC, t.created_at DESC, t.id DESC LIMIT 1",
+                params![id, excluding],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     async fn reconciliation_receipt(

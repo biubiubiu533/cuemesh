@@ -19,6 +19,9 @@ mod conversations;
 mod custom_agents;
 mod dcc_context;
 mod deployment;
+mod engine_delivery;
+mod engine_selection;
+pub use engine_selection::DesktopEngine;
 mod evolution_engine;
 pub mod execution_nodes;
 mod external_import;
@@ -175,6 +178,7 @@ pub struct AppState {
     registry_client: reqwest::Client,
     gateway: gateway::Gateway,
     local_discovery: Option<runtime_discovery::Discovery>,
+    desktop_engines: Arc<engine_selection::Defaults>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
@@ -620,6 +624,7 @@ impl AppState {
             registry_client: reqwest::Client::new(),
             gateway: gateway::Gateway::from_env(),
             local_discovery: None,
+            desktop_engines: Default::default(),
             runtime_options: runtime_options::Registry::default(),
             custom_runtimes: runtime_registry::RuntimeRegistry::new(
                 std::env::var_os("CUEMESH_RUNTIMES_DIR").map(Into::into),
@@ -836,6 +841,10 @@ pub fn router(state: AppState) -> Router {
             get(list_agents).post(custom_agents::create),
         )
         .route("/api/v1/agents/{id}/run-options", get(run_options::get))
+        .route(
+            "/api/v1/agents/{id}/engine-options",
+            get(engine_selection::options),
+        )
         .route(
             "/api/v1/agents/{id}",
             get(settings::get_agent).patch(settings::patch_agent),
@@ -3013,6 +3022,9 @@ async fn create_task(
     headers: HeaderMap,
     Json(request): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskRecord>), ServerError> {
+    if request.options.execution.is_some() {
+        return Err(engine_selection::incompatible());
+    }
     // These routes assign provenance themselves. Generic jobs must never opt
     // into a leader's private recall or appear in the integration receipt API.
     if request
@@ -3172,6 +3184,21 @@ impl DeltaSink<'_> {
     }
 }
 
+impl AppState {
+    async fn session_continuity(
+        &self,
+        id: &str,
+    ) -> Result<session_runtime::Continuity, ServerError> {
+        let binding =
+            codex_app_server::load_external_thread_binding_state(self.store.as_ref(), id).await?;
+        Ok(session_runtime::Continuity {
+            bound: binding.thread_id.is_some() || binding.source.is_some(),
+            generation: binding.generation,
+            reset_at: binding.reset_at,
+        })
+    }
+}
+
 async fn prompt_acp_session(
     state: &AppState,
     task: &TaskRecord,
@@ -3179,6 +3206,9 @@ async fn prompt_acp_session(
     user: &MessageRecord,
     media: &mut images::publication::Turn,
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
+    if engine_selection::selection(task)?.is_some() {
+        return engine_delivery::prompt(state, task, user).await;
+    }
     let user_message_id = user.id.as_str();
     let receipt = if let Some(context) =
         task.context.as_ref().filter(|value| value["kind"] == "dcc")
@@ -3637,7 +3667,9 @@ async fn get_run(
         if task.waiting_reason.as_deref() == Some("waiting_for_input") {
             run["questions"] = json!(state.store.pending_questions(Some(&id), 1).await?);
         }
-        run["steer"] = json!(if task.kind == "prompt" {
+        run["steer"] = json!(if task.kind == "prompt"
+            && engine_selection::selection(&task)?.is_none()
+        {
             steer::capability(&state, &task.agent_id).await
         } else {
             steer::Capability::None
