@@ -250,11 +250,17 @@ impl SurfaceBridgeRegistry {
     ) -> Result<SurfaceSnapshot, ServerError> {
         let _guard = self.history.lock().await;
         incoming.hotspots.truncate(MAX_HOTSPOTS * 4);
-        for item in &mut incoming.hotspots {
-            item.id = clamp_text(&item.id, 128);
+        for item in &incoming.hotspots {
+            if contains_credential_assignment(&item.id) {
+                return Err(ServerError::InvalidRequest(
+                    "hotspot id must not contain credential assignments".into(),
+                ));
+            }
         }
+        let discarded_hotspots = sanitize_and_dedup_hotspots(&mut incoming.hotspots);
         if let Some(store) = self.store.as_deref() {
             hotspot_read_state::reconcile(store, &mut incoming.hotspots).await?;
+            hotspot_read_state::acknowledge_pending_aliases(store, &discarded_hotspots).await?;
         }
         let saved = Self::normalize_snapshot(incoming);
         if let Some(key) = key {
@@ -316,21 +322,7 @@ impl SurfaceBridgeRegistry {
             dcc.name = clamp_text(&dcc.name, 96);
             dcc.scene = sanitize_optional(dcc.scene.take(), 256);
         }
-        incoming.hotspots.truncate(MAX_HOTSPOTS * 4);
-        for item in &mut incoming.hotspots {
-            item.id = clamp_text(&item.id, 128);
-            item.title = clamp_text(&item.title, 240);
-            item.summary = sanitize_optional(item.summary.take(), 480);
-            item.topic_tag = sanitize_optional(item.topic_tag.take(), 64);
-            item.source = sanitize_optional(item.source.take(), 64);
-            item.link_url = item
-                .link_url
-                .take()
-                .and_then(|u| sanitize_http_url(&u).ok());
-            item.published_at = sanitize_optional(item.published_at.take(), 64);
-        }
-        sort_and_dedup_hotspots(&mut incoming.hotspots);
-        incoming.hotspots.truncate(MAX_HOTSPOTS);
+        sanitize_and_dedup_hotspots(&mut incoming.hotspots);
         let mut seen_subs = std::collections::HashSet::new();
         let mut clean_subs =
             Vec::with_capacity(incoming.subscriptions.len().min(MAX_SUBSCRIPTIONS));
@@ -520,8 +512,8 @@ impl SurfaceBridgeRegistry {
                         "Desktop does not support reading state for this hotspot".into(),
                     ));
                 }
+                hotspot_read_state::mark(store, id, read).await?;
                 if item.read != Some(read) {
-                    hotspot_read_state::mark(store, id, read).await?;
                     item.read = Some(read);
                     snap.updated_at = now();
                 }
@@ -875,6 +867,25 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
     }
 }
 
+fn sanitize_and_dedup_hotspots(items: &mut Vec<SurfaceHotspotItem>) -> Vec<SurfaceHotspotItem> {
+    items.truncate(MAX_HOTSPOTS * 4);
+    for item in items.iter_mut() {
+        item.id = clamp_text(&item.id, 128);
+        item.title = clamp_text(&item.title, 240);
+        item.summary = sanitize_optional(item.summary.take(), 480);
+        item.topic_tag = sanitize_optional(item.topic_tag.take(), 64);
+        item.source = sanitize_optional(item.source.take(), 64);
+        item.link_url = item
+            .link_url
+            .take()
+            .and_then(|u| sanitize_http_url(&u).ok());
+        item.published_at = sanitize_optional(item.published_at.take(), 64);
+    }
+    let discarded = sort_and_dedup_hotspots_with_discarded(items);
+    items.truncate(MAX_HOTSPOTS);
+    discarded
+}
+
 fn contains_credential_assignment(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     ["token=", "api_key=", "apikey=", "secret=", "password="]
@@ -905,47 +916,81 @@ fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
     )
 }
 
-/// Deduplicate and deterministically sort desktop hotspots newest-first using
-/// parsed UTC epoch milliseconds (supporting RFC 3339 offsets, fractional
-/// seconds, RFC 2822 RSS `pubDate`, naive dates, and Unix timestamps).
-/// Items with valid timestamps always precede undated items; equal keys keep
-/// stable incoming order.
-pub(crate) fn sort_and_dedup_hotspots(items: &mut Vec<SurfaceHotspotItem>) {
-    let mut index_by_key: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut deduped: Vec<SurfaceHotspotItem> = Vec::with_capacity(items.len());
-    for item in items.drain(..) {
-        let key = hotspot_dedup_key(&item);
-        if let Some(&existing_idx) = index_by_key.get(&key) {
-            let existing = &mut deduped[existing_idx];
-            let existing_ts = existing
-                .published_at
-                .as_deref()
-                .and_then(superagent::parse_timestamp_ms);
-            let incoming_ts = item
-                .published_at
-                .as_deref()
-                .and_then(superagent::parse_timestamp_ms);
-            let liked = existing.liked || item.liked;
-            if (incoming_ts.is_some(), incoming_ts) > (existing_ts.is_some(), existing_ts) {
-                let mut newer = item;
-                newer.liked = liked;
-                newer.read = newer.read.or(existing.read);
-                *existing = newer;
-            } else {
-                existing.liked = liked;
-                existing.read = existing.read.or(item.read);
-                if existing.summary.is_none() {
-                    existing.summary = item.summary;
-                }
-                if existing.topic_tag.is_none() {
-                    existing.topic_tag = item.topic_tag;
-                }
-            }
-        } else {
-            index_by_key.insert(key, deduped.len());
-            deduped.push(item);
+fn merge_hotspot_items(existing: &mut SurfaceHotspotItem, incoming: SurfaceHotspotItem) {
+    let stable_id = (!existing.id.trim().is_empty()).then(|| existing.id.clone());
+    let existing_ts = existing
+        .published_at
+        .as_deref()
+        .and_then(superagent::parse_timestamp_ms);
+    let incoming_ts = incoming
+        .published_at
+        .as_deref()
+        .and_then(superagent::parse_timestamp_ms);
+    let liked = existing.liked || incoming.liked;
+    if (incoming_ts.is_some(), incoming_ts) > (existing_ts.is_some(), existing_ts) {
+        let mut newer = incoming;
+        newer.liked = liked;
+        newer.read = newer.read.or(existing.read);
+        *existing = newer;
+    } else {
+        existing.liked = liked;
+        existing.read = existing.read.or(incoming.read);
+        if existing.summary.is_none() {
+            existing.summary = incoming.summary;
         }
+        if existing.topic_tag.is_none() {
+            existing.topic_tag = incoming.topic_tag;
+        }
+    }
+    if let Some(stable_id) = stable_id {
+        existing.id = stable_id;
+    }
+}
+
+fn sort_and_dedup_hotspots_with_discarded(
+    items: &mut Vec<SurfaceHotspotItem>,
+) -> Vec<SurfaceHotspotItem> {
+    let mut deduped: Vec<SurfaceHotspotItem> = Vec::with_capacity(items.len());
+    let mut discarded = Vec::new();
+    for item in items.drain(..) {
+        let id_key = item.id.trim().to_owned();
+        let key = hotspot_dedup_key(&item);
+        let matching: Vec<usize> = deduped
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, existing)| {
+                let same_id = !id_key.is_empty() && existing.id.trim() == id_key;
+                let same_key = hotspot_dedup_key(existing) == key;
+                (same_id || same_key).then_some(idx)
+            })
+            .collect();
+        if matching.is_empty() {
+            deduped.push(item);
+            continue;
+        }
+
+        let mut canonical_idx = matching
+            .iter()
+            .copied()
+            .find(|idx| !id_key.is_empty() && deduped[*idx].id.trim() == id_key)
+            .unwrap_or(matching[0]);
+        let mut other_indices: Vec<usize> = matching
+            .into_iter()
+            .filter(|idx| *idx != canonical_idx)
+            .collect();
+        other_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in other_indices {
+            let other = deduped.remove(idx);
+            if idx < canonical_idx {
+                canonical_idx -= 1;
+            }
+            discarded.push(other.clone());
+            merge_hotspot_items(&mut deduped[canonical_idx], other);
+        }
+        if !id_key.is_empty() && deduped[canonical_idx].id.trim() != id_key {
+            discarded.push(item.clone());
+        }
+        merge_hotspot_items(&mut deduped[canonical_idx], item);
     }
     deduped.sort_by(|a, b| {
         let ta = a
@@ -967,6 +1012,7 @@ pub(crate) fn sort_and_dedup_hotspots(items: &mut Vec<SurfaceHotspotItem>) {
             })
     });
     *items = deduped;
+    discarded
 }
 
 pub(crate) async fn query_hotspots_core(
@@ -2451,5 +2497,443 @@ agents:
                 .as_deref(),
             Some("session-live")
         );
+    }
+
+    #[tokio::test]
+    async fn sync_snapshot_rejects_credential_id_dedups_before_reconcile_and_protects_same_value_mark(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+
+        // Thread 2: credential-bearing IDs in snapshot sync must be rejected before persistence.
+        let cred_err = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "story?token=placeholder".into(),
+                    title: "Bad ID".into(),
+                    read: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await;
+        assert!(cred_err.is_err(), "credential-bearing id must be rejected");
+        let (_, stored_after_reject) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert!(
+            stored_after_reject.is_null()
+                || stored_after_reject.as_object().is_none_or(|m| m.is_empty()),
+            "rejected credential id must never be persisted"
+        );
+
+        // Thread 4: explicit mark matching cached settled value still records pending protection.
+        state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "a".into(),
+                    title: "Story A".into(),
+                    link_url: Some("https://example.com/a".into()),
+                    published_at: Some("2026-12-27T12:00:00Z".into()),
+                    read: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        state
+            .surface_bridge
+            .dispatch(
+                "set_hotspot_read",
+                json!({ "id": "a", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // A stale pre-action snapshot reporting false must NOT overwrite the pending true mark.
+        let stale = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "a".into(),
+                    title: "Story A".into(),
+                    link_url: Some("https://example.com/a".into()),
+                    published_at: Some("2026-12-27T12:00:00Z".into()),
+                    read: Some(false),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(stale.hotspots[0].read, Some(true));
+
+        // Thread 3: duplicate URL+timestamp items must deduplicate before reconciliation so
+        // snapshot and persisted storage agree on the retained canonical item (`true`).
+        let deduped = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "a".into(),
+                        title: "Story A".into(),
+                        link_url: Some("https://example.com/a".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "a".into(),
+                        title: "Story A".into(),
+                        link_url: Some("https://example.com/a".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(deduped.hotspots.len(), 1);
+        assert_eq!(deduped.hotspots[0].read, Some(true));
+        let (_, stored) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored["a"]["read"], true);
+        assert_eq!(stored["a"]["pending"], false);
+    }
+
+    #[tokio::test]
+    async fn same_id_different_urls_dedup_keeps_storage_marks_restart_and_counts_consistent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+
+        let synced = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "shared-id".into(),
+                        title: "Story Shared".into(),
+                        link_url: Some("https://example.com/shared?ref=1".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "shared-id".into(),
+                        title: "Story Shared".into(),
+                        link_url: Some("https://example.com/shared?ref=2".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(synced.hotspots.len(), 1);
+        assert_eq!(synced.hotspots[0].id, "shared-id");
+        assert_eq!(synced.hotspots[0].read, Some(true));
+
+        let (_, stored) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored["shared-id"]["read"], true);
+        assert_eq!(stored["shared-id"]["pending"], false);
+
+        let before_mark = query_hotspots_core(&state, None, None, 10, None, false)
+            .await
+            .unwrap();
+        assert_eq!(before_mark["totalCount"], 1);
+        assert_eq!(before_mark["unreadCount"], 0);
+        assert_eq!(before_mark["unknownReadCount"], 0);
+
+        // Mark unread twice (duplicate mark) and verify count + persisted pending state.
+        for _ in 0..2 {
+            state
+                .surface_bridge
+                .dispatch(
+                    "set_hotspot_read",
+                    json!({ "id": "shared-id", "read": false }),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let after_mark = query_hotspots_core(&state, None, None, 10, None, false)
+            .await
+            .unwrap();
+        assert_eq!(after_mark["totalCount"], 1);
+        assert_eq!(after_mark["unreadCount"], 1);
+        assert_eq!(after_mark["readStateKnown"], true);
+        let (_, stored_pending) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored_pending["shared-id"]["read"], false);
+        assert_eq!(stored_pending["shared-id"]["pending"], true);
+
+        // Stale snapshot with opposite value and alternate URL must not revert pending mark.
+        let stale = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "shared-id".into(),
+                    title: "Story Shared".into(),
+                    link_url: Some("https://example.com/shared?ref=3".into()),
+                    published_at: Some("2026-12-27T12:00:00Z".into()),
+                    read: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(stale.hotspots.len(), 1);
+        assert_eq!(stale.hotspots[0].read, Some(false));
+
+        // Restart recovery with `read: None` preserves the unread state and counts.
+        let restarted = make_hotspot_test_state(tmp.path()).await;
+        let recovered = restarted
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "shared-id".into(),
+                    title: "Story Shared".into(),
+                    link_url: Some("https://example.com/shared?ref=2".into()),
+                    published_at: Some("2026-12-27T12:00:00Z".into()),
+                    read: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(recovered.hotspots.len(), 1);
+        assert_eq!(recovered.hotspots[0].read, Some(false));
+        let after_restart = query_hotspots_core(&restarted, None, None, 10, None, false)
+            .await
+            .unwrap();
+        assert_eq!(after_restart["totalCount"], 1);
+        assert_eq!(after_restart["unreadCount"], 1);
+        assert_eq!(after_restart["readStateKnown"], true);
+    }
+
+    #[tokio::test]
+    async fn reconcile_hydrates_before_eviction_and_reports_unpersisted_read_as_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+        let mut saved = serde_json::Map::new();
+        for idx in 0..512 {
+            let id = if idx == 0 {
+                "oldest".to_owned()
+            } else {
+                format!("settled-{idx}")
+            };
+            saved.insert(
+                id,
+                json!({
+                    "read": idx % 2 == 0,
+                    "updated_at": if idx == 0 { "2020-01-01T00:00:00Z" } else { "2026-12-28T00:00:00Z" },
+                    "pending": false
+                }),
+            );
+        }
+        let (revision, _) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        state
+            .store
+            .replace_settings(hotspot_read_state::KEY, revision, Value::Object(saved))
+            .await
+            .unwrap();
+
+        let hydrated = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "newest".into(),
+                        title: "New item".into(),
+                        published_at: Some("2026-12-29T00:00:00Z".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "oldest".into(),
+                        title: "Previously saved".into(),
+                        published_at: Some("2026-12-28T00:00:00Z".into()),
+                        read: None,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        let old = hydrated
+            .hotspots
+            .iter()
+            .find(|item| item.id == "oldest")
+            .unwrap();
+        assert_eq!(old.read, Some(true));
+
+        let mut pending = serde_json::Map::new();
+        for idx in 0..512 {
+            pending.insert(
+                format!("pending-{idx}"),
+                json!({
+                    "read": true,
+                    "updated_at": "2026-12-28T00:00:00Z",
+                    "pending": true
+                }),
+            );
+        }
+        let (revision, _) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        state
+            .store
+            .replace_settings(hotspot_read_state::KEY, revision, Value::Object(pending))
+            .await
+            .unwrap();
+        let full = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "unrecorded".into(),
+                    title: "Capacity limited".into(),
+                    read: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(full.hotspots[0].read, None);
+        let counts = query_hotspots_core(&state, None, None, 10, None, false)
+            .await
+            .unwrap();
+        assert_eq!(counts["unreadCount"], Value::Null);
+        assert_eq!(counts["unknownReadCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn dedup_preserves_removed_pending_ack_and_merges_id_url_groups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+        state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                supported_actions: vec!["set_hotspot_read".into()],
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "pending-id".into(),
+                    title: "Pending item".into(),
+                    link_url: Some("https://example.com/shared".into()),
+                    read: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        state
+            .surface_bridge
+            .dispatch(
+                "set_hotspot_read",
+                json!({ "id": "pending-id", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let merged = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "canonical-id".into(),
+                        title: "Canonical item".into(),
+                        link_url: Some("https://example.com/shared".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "pending-id".into(),
+                        title: "Pending item".into(),
+                        link_url: Some("https://example.com/shared".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(merged.hotspots.len(), 1);
+        assert_eq!(merged.hotspots[0].id, "canonical-id");
+        let (_, stored) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored["pending-id"]["pending"], false);
+
+        let separate = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                hotspots: vec![
+                    SurfaceHotspotItem {
+                        id: "stable-id".into(),
+                        title: "Stable item".into(),
+                        link_url: Some("https://example.com/one".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    },
+                    SurfaceHotspotItem {
+                        id: "other-id".into(),
+                        title: "Other item".into(),
+                        link_url: Some("https://example.com/two".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(separate.hotspots.len(), 2);
+        let merged_groups = state
+            .surface_bridge
+            .sync_snapshot(SurfaceSnapshot {
+                hotspots: vec![SurfaceHotspotItem {
+                    id: "stable-id".into(),
+                    title: "Stable item".into(),
+                    link_url: Some("https://example.com/two".into()),
+                    read: Some(false),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(merged_groups.hotspots.len(), 1);
+        assert_eq!(merged_groups.hotspots[0].id, "stable-id");
     }
 }
