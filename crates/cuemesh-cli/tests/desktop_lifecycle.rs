@@ -642,10 +642,11 @@ fn concurrent_daemon_starts_share_one_authenticated_listener() {
     let supervisor = peer["supervisor_pid"].as_u64().unwrap();
     let bind = bind_of(&peer);
     let mut adopted = 0;
-    for result in &results {
+    for (index, result) in results.iter().enumerate() {
         assert!(
             result.status.success(),
-            "daemon start failed: {}",
+            "daemon start {index} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
         let receipt = start_receipt(

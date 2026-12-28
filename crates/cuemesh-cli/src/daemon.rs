@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::time::sleep;
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,7 +49,17 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
     let _startup = takeover::serialize(&home)?;
     let lock = lock_path(&args.state_file);
     let request = if is_held(&lock)? {
-        match takeover::decide(&home, &args).await? {
+        let decision = match takeover::decide(&home, &args).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                if let Some(bind) = wait_for_starting_peer(&home, &args, &args.state_file).await {
+                    Decision::Adopt(bind)
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        match decision {
             Decision::Adopt(bind) => {
                 println!("CueMesh daemon already running on {bind}");
                 return Ok(());
@@ -87,6 +98,49 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         )));
     }
     launch
+}
+
+/// A concurrent launcher may observe the supervisor state after it has taken
+/// the lock but before its worker has published a healthy endpoint. Treat that
+/// narrow window as a starting supervisor, not as an incompatible daemon.
+async fn wait_for_starting_peer(
+    home: &Home,
+    args: &SuperviseArgs,
+    state_file: &Path,
+) -> Option<std::net::SocketAddr> {
+    let state = SupervisorState::load(state_file).ok()?;
+    if !cuemesh_lifecycle::is_alive(state.pid) || state.worker_pid.is_none() {
+        return None;
+    }
+    let started = chrono::DateTime::parse_from_rfc3339(&state.started_at).ok()?;
+    if chrono::Utc::now()
+        .signed_duration_since(started.with_timezone(&chrono::Utc))
+        .to_std()
+        .ok()?
+        > START_TIMEOUT + Duration::from_secs(10)
+    {
+        return None;
+    }
+    if endpoint::read(&home.endpoint()).is_some() {
+        return None;
+    }
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    while Instant::now() < deadline && is_held(&lock_path(state_file)).ok()? {
+        if !cuemesh_lifecycle::is_alive(state.pid) {
+            return None;
+        }
+        if let Some(endpoint) = endpoint::read(&home.endpoint())
+            .filter(|entry| entry.supervisor_pid == Some(state.pid) && entry.is_live())
+        {
+            if crate::takeover::healthy(&endpoint, args.service.token()).await {
+                return Some(endpoint.bind);
+            }
+            return None;
+        }
+        sleep(POLL).await;
+    }
+    None
 }
 
 async fn wait_ready(
