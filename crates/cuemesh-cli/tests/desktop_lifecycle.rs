@@ -342,18 +342,29 @@ fn invalid_configuration_fails_with_the_configuration_exit_code() {
 #[test]
 fn the_service_exits_with_its_owner_and_withdraws_its_endpoint() {
     let home = Home::new();
-    let owner = Running(sleeper());
-    let owner_pid = owner.0.id().to_string();
-    let mut service = home.serve(&["--owner-pid", &owner_pid]);
-    let entry = home.endpoint_of(service.id());
-    assert_eq!(entry["owner_pid"].as_u64(), Some(u64::from(owner.0.id())));
-    drop(owner);
-    let status = exited(&mut service);
-    assert!(status.success(), "{status}");
-    assert!(
-        home.endpoint().is_none(),
-        "the endpoint record must be withdrawn"
-    );
+    let run = || {
+        let owner = Running(sleeper());
+        let owner_pid = owner.0.id().to_string();
+        let mut service = Running(home.serve(&["--owner-pid", &owner_pid]));
+        let entry = home.endpoint_of(service.0.id());
+        assert_eq!(entry["owner_pid"].as_u64(), Some(u64::from(owner.0.id())));
+        assert_authenticated_listener(&entry);
+        drop(owner);
+        let status = exited(&mut service.0);
+        assert!(status.success(), "{status}");
+        assert!(
+            !home.endpoint_file().exists(),
+            "the endpoint record must be withdrawn"
+        );
+        assert!(
+            !cuemesh_lifecycle::is_held(&home.path().join("run/cuemesh.service.lock")).unwrap()
+        );
+        entry
+    };
+    let first = run();
+    // Reopen the same home immediately. Ports and PIDs can be recycled.
+    let reopened = run();
+    assert_ne!(first["instance_id"], reopened["instance_id"]);
 }
 
 #[test]
@@ -433,9 +444,144 @@ fn a_token_protected_listener_admits_proxied_hosts_but_not_other_sites() {
     );
 }
 
+/// Keep detached supervisors in their own test homes, including on assertion failure.
+struct DaemonCleanup<'a>(Option<&'a Home>);
+
+impl DaemonCleanup<'_> {
+    fn stop(mut self) {
+        let home = self.0.take().unwrap();
+        let result = home.output(&["daemon", "stop"]);
+        assert!(
+            result.status.success(),
+            "daemon stop failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for file in ["cuemesh.daemon.json.lock", "cuemesh.service.lock"] {
+            assert!(
+                !cuemesh_lifecycle::is_held(&home.path().join("run").join(file)).unwrap(),
+                "{file} is still held after stop"
+            );
+        }
+        assert!(
+            !home.endpoint_file().exists(),
+            "stopped daemon left a published endpoint"
+        );
+    }
+}
+
+impl Drop for DaemonCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(home) = self.0 {
+            let _ = home.command(&["daemon", "stop"]).output();
+        }
+    }
+}
+
+fn assert_authenticated_listener(peer: &serde_json::Value) {
+    let bind = bind_of(peer);
+    let addr: std::net::SocketAddr = bind.parse().unwrap();
+    assert!(addr.ip().is_loopback() && addr.port() != 0);
+    assert_eq!(peer["product"], "CueMesh");
+    assert_eq!(peer["api_version"], "v1");
+    assert_eq!(peer["mode"], "local");
+    assert_eq!(peer["token_required"], true);
+    assert_eq!(peer["version"], env!("CARGO_PKG_VERSION"));
+    assert!(peer["instance_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(peer["pid"].as_u64().is_some_and(|pid| pid > 0));
+    let (code, body) = authorized(&bind, "/api/v1/daemon/status", &[]);
+    assert_eq!(code, 200);
+    let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status["status"], "running");
+    assert_eq!(status["owner_authenticated"], true);
+    for field in [
+        "product",
+        "mode",
+        "bind",
+        "version",
+        "pid",
+        "instance_id",
+        "supervisor_pid",
+        "owner_pid",
+    ] {
+        assert_eq!(status[field], peer[field], "listener disagrees on {field}");
+    }
+}
+
+fn daemon_endpoint(home: &Home) -> serde_json::Value {
+    let peer = wait_for("the daemon endpoint", || home.endpoint());
+    assert_eq!(peer["takeover_api_version"], "v1");
+    assert!(peer["supervisor_pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert_eq!(peer["owner_pid"], peer["supervisor_pid"]);
+    assert_authenticated_listener(&peer);
+    peer
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartReceipt {
+    Starting,
+    Listening,
+    Adopted,
+}
+
+// An ordinary start can return before publication. Only its exact supervisor
+// can report that state. An adopting caller must always name the actual bind.
+fn start_receipt(stdout: &str, stderr: &str, supervisor: u64, bind: &str) -> Option<StartReceipt> {
+    let pending = stderr
+        .lines()
+        .any(|line| line == "CueMesh supervisor has started and is waiting for the listener");
+    let mut lines = stdout.lines().filter(|line| line.starts_with("CueMesh "));
+    let first = lines.next()?;
+    let second = lines.next();
+    if lines.next().is_some() {
+        return None;
+    }
+    if first == format!("CueMesh daemon already running on {bind}") && second.is_none() && !pending
+    {
+        return Some(StartReceipt::Adopted);
+    }
+    if first != format!("CueMesh daemon started: pid {supervisor}") {
+        return None;
+    }
+    match (second, pending) {
+        (None, true) => Some(StartReceipt::Starting),
+        (Some(line), false) if line == format!("CueMesh listening on http://{bind}") => {
+            Some(StartReceipt::Listening)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn starting_requires_the_matching_supervisor_and_an_explicit_wait_notice() {
+    let pending = "CueMesh supervisor has started and is waiting for the listener";
+    let started = "CueMesh daemon started: pid 42";
+    let bind = "127.0.0.1:4010";
+    assert_eq!(
+        start_receipt(started, pending, 42, bind),
+        Some(StartReceipt::Starting)
+    );
+    assert_eq!(start_receipt(started, "", 42, bind), None);
+    assert_eq!(start_receipt(started, pending, 43, bind), None);
+    let wrong = format!("{started}\nCueMesh listening on http://127.0.0.1:4011");
+    assert_eq!(start_receipt(&wrong, pending, 42, bind), None);
+    assert_eq!(start_receipt(&wrong, "", 42, bind), None);
+    assert_eq!(
+        start_receipt(
+            "CueMesh daemon already running on 127.0.0.1:4011",
+            "",
+            42,
+            bind
+        ),
+        None
+    );
+}
+
 #[test]
 fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
     let home = Home::new();
+    let cleanup = DaemonCleanup(Some(&home));
     let start = home.output(&["daemon", "start", "--bind", "127.0.0.1:0"]);
     assert!(
         start.status.success(),
@@ -459,18 +605,13 @@ fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
 
     let again = home.output(&["daemon", "start", "--bind", "127.0.0.1:0"]);
     let unchanged = home.endpoint();
-    let stop = home.output(&["daemon", "stop"]);
+    cleanup.stop();
     assert!(
         again.status.success(),
         "{}",
         String::from_utf8_lossy(&again.stderr)
     );
     assert_eq!(unchanged.unwrap()["pid"], running["endpoint"]["pid"]);
-    assert!(
-        stop.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
     let stopped = status();
     assert_eq!(stopped["running"], false);
     assert!(home.endpoint().is_none());
@@ -486,6 +627,7 @@ fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
 #[test]
 fn concurrent_daemon_starts_share_one_authenticated_listener() {
     let home = Home::new();
+    let cleanup = DaemonCleanup(Some(&home));
     let args = ["daemon", "start", "--bind", "127.0.0.1:0"];
     let start = || {
         home.command(&args)
@@ -496,7 +638,28 @@ fn concurrent_daemon_starts_share_one_authenticated_listener() {
     };
     let pair = [start(), start()];
     let results = pair.map(|child| child.wait_with_output().unwrap());
-    let peer = home.endpoint().unwrap();
+    let peer = daemon_endpoint(&home);
+    let supervisor = peer["supervisor_pid"].as_u64().unwrap();
+    let bind = bind_of(&peer);
+    let mut adopted = 0;
+    for result in &results {
+        assert!(
+            result.status.success(),
+            "daemon start failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipt = start_receipt(
+            &String::from_utf8_lossy(&result.stdout),
+            &String::from_utf8_lossy(&result.stderr),
+            supervisor,
+            &bind,
+        )
+        .expect("start did not identify the authenticated listener or its starting supervisor");
+        if receipt == StartReceipt::Adopted {
+            adopted += 1;
+        }
+    }
+    assert_eq!(adopted, 1, "one launcher must reuse the other's listener");
     let wrong = home
         .command(&args)
         .env("CUEMESH_TOKEN", "unrelated")
@@ -516,26 +679,24 @@ fn concurrent_daemon_starts_share_one_authenticated_listener() {
     let incompatible = home.output(&args);
     std::fs::write(home.endpoint_file(), peer.to_string()).unwrap();
     let other = Home::new();
+    let other_cleanup = DaemonCleanup(Some(&other));
     let separate = other.output(&args);
-    let independent = other.endpoint();
+    assert!(separate.status.success());
+    let independent = daemon_endpoint(&other);
     let unchanged = home.endpoint();
-    let _ = other.output(&["daemon", "stop"]);
-    let _ = home.output(&["daemon", "stop"]);
-    for result in &results {
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(String::from_utf8_lossy(&result.stdout).contains(&bind_of(&peer)));
-    }
     assert_eq!(wrong.status.code(), Some(75));
     assert_eq!(missing.status.code(), Some(75));
     assert_eq!(unsupported.status.code(), Some(75));
     assert_eq!(incompatible.status.code(), Some(75));
     assert_eq!(unchanged.unwrap(), peer);
-    assert!(separate.status.success());
-    assert_ne!(independent.unwrap()["instance_id"], peer["instance_id"]);
+    assert_ne!(independent["instance_id"], peer["instance_id"]);
+    cleanup.stop();
+    assert_eq!(
+        daemon_endpoint(&other),
+        independent,
+        "stopping one home changed the other"
+    );
+    other_cleanup.stop();
 }
 
 #[test]
