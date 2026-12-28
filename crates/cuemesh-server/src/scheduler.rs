@@ -427,6 +427,77 @@ impl SchedulerHandle {
     }
 }
 
+async fn dispatch_available_lanes<F, Fut>(
+    state: &AppState,
+    scoped_states: &[AppState],
+    lanes: &Arc<tokio::sync::Semaphore>,
+    lanes_for_task: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    last_grant: &mut Option<String>,
+    stopping: &tokio::sync::watch::Receiver<bool>,
+    run_task: F,
+) -> (usize, Option<Fault>)
+where
+    F: Fn(AppState, TaskRecord) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut dispatched = 0usize;
+    let mut fault = None;
+    let mut remaining = lanes.available_permits();
+    let mut ready = claim_order(scoped_states, last_grant.as_deref());
+    while let Some(scoped) = ready.pop_front() {
+        if *stopping.borrow() || remaining == 0 {
+            break;
+        }
+        // Secure every permit before a durable claim. A blocked
+        // account drops out of this pass without consuming a lane.
+        let Ok(permit) = lanes.clone().try_acquire_owned() else {
+            break;
+        };
+        let Ok(account_permit) = scoped.lanes.clone().try_acquire_owned() else {
+            continue;
+        };
+        let Ok(claim) = state.scheduler_gate.clone().try_read_owned() else {
+            break;
+        };
+        let claim_at = now();
+        rate_limit_hold::hold_due(scoped, &claim_at).await;
+        let lease_until = timestamp_after_seconds(LEASE_SECONDS);
+        let (mut task, scheduled) = match claim_with_capacity(scoped, &claim_at, &lease_until).await
+        {
+            Ok(Some(claimed)) => claimed,
+            Ok(None) => continue,
+            Err(_) => {
+                fault = Some(Fault::Claim);
+                continue;
+            }
+        };
+        remaining -= 1;
+        dispatched += 1;
+        *last_grant = Some(scoped.account_id.clone());
+        ready.push_back(scoped);
+        rate_limit_hold::clear(scoped, &mut task).await;
+        let lane_state = scoped.clone();
+        let run_task = run_task.clone();
+        let lane = tokio::spawn(async move {
+            let _claim = claim;
+            let _permit = permit;
+            let _account_permit = account_permit;
+            let _runtime_permit = scheduled._runtime;
+            scheduled
+                .subject
+                .scope(run_task(lane_state.clone(), task))
+                .await;
+            drop((_runtime_permit, _account_permit, _permit, _claim));
+            lane_state.scheduler_notify.notify_one();
+        });
+        lanes_for_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(lane.abort_handle());
+    }
+    (dispatched, fault)
+}
+
 pub(super) fn start(
     state: &AppState,
     mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -565,56 +636,20 @@ pub(super) fn start(
                 }
                 // Bound each pass even if short jobs keep returning permits.
                 // Rebuild the active account set before spending those grants.
-                let mut remaining = lanes.available_permits();
-                let mut ready = claim_order(&scoped_states, last_grant.as_deref());
-                while let Some(scoped) = ready.pop_front() {
-                    if *stopping.borrow() || remaining == 0 {
-                        break;
-                    }
-                    // Secure every permit before a durable claim. A blocked
-                    // account drops out of this pass without consuming a lane.
-                    let Ok(permit) = lanes.clone().try_acquire_owned() else {
-                        break;
-                    };
-                    let Ok(account_permit) = scoped.lanes.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let Ok(claim) = state.scheduler_gate.clone().try_read_owned() else {
-                        break;
-                    };
-                    let claim_at = now();
-                    rate_limit_hold::hold_due(scoped, &claim_at).await;
-                    let lease_until = timestamp_after_seconds(LEASE_SECONDS);
-                    let (mut task, scheduled) =
-                        match claim_with_capacity(scoped, &claim_at, &lease_until).await {
-                            Ok(Some(claimed)) => claimed,
-                            Ok(None) => continue,
-                            Err(_) => {
-                                fault = Some(Fault::Claim);
-                                continue;
-                            }
-                        };
-                    remaining -= 1;
-                    last_grant = Some(scoped.account_id.clone());
-                    ready.push_back(scoped);
-                    rate_limit_hold::clear(scoped, &mut task).await;
-                    let lane_state = scoped.clone();
-                    let lane = tokio::spawn(async move {
-                        let _claim = claim;
-                        let _permit = permit;
-                        let _account_permit = account_permit;
-                        let _runtime_permit = scheduled._runtime;
-                        scheduled
-                            .subject
-                            .scope(execute_task(&lane_state, task))
-                            .await;
-                        drop((_runtime_permit, _account_permit, _permit, _claim));
-                        lane_state.scheduler_notify.notify_one();
-                    });
-                    lanes_for_task
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(lane.abort_handle());
+                let (_, dispatch_fault) = dispatch_available_lanes(
+                    &state,
+                    &scoped_states,
+                    &lanes,
+                    &lanes_for_task,
+                    &mut last_grant,
+                    &stopping,
+                    |lane_state, task| async move {
+                        execute_task(&lane_state, task).await;
+                    },
+                )
+                .await;
+                if dispatch_fault.is_some() {
+                    fault = dispatch_fault;
                 }
                 for scoped in scoped_states {
                     if *stopping.borrow() {
@@ -1247,6 +1282,217 @@ mod tests {
                 {"runtime": "fast", "limit": 2, "active": 0},
                 {"runtime": "slow", "limit": 3, "active": 1}
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_runtime_and_channel_verify_claim_lease_capacity_and_dispatch() {
+        #[derive(Default)]
+        struct FakeRuntime {
+            dispatched: Vec<(String, Option<String>)>,
+        }
+
+        impl FakeRuntime {
+            fn execute(&mut self, task: &TaskRecord) -> String {
+                self.dispatched
+                    .push((task.id.clone(), task.lease_until.clone()));
+                format!("fake-ok:{}", task.id)
+            }
+        }
+
+        #[derive(Default)]
+        struct FakeChannel {
+            delivered: Vec<(String, String)>,
+        }
+
+        impl FakeChannel {
+            fn send(&mut self, task_id: &str, body: String) {
+                self.delivered.push((task_id.to_owned(), body));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_dir = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: fake-core\nagents:\n  - id: fake-rt-a\n    type: claude\n    max_concurrent_runs: 1\n  - id: fake-rt-b\n    type: claude\n    max_concurrent_runs: 1\n",
+        )
+        .unwrap();
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(
+            Directory::new(cuemesh_manifest::ManifestSet::load(&manifest_dir).unwrap()),
+            store.clone(),
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap()
+        .with_manifest_directory(manifest_dir);
+        Health::configure(&state).await;
+
+        let at = "2026-01-01T00:00:00Z";
+        for (id, agent_id) in [
+            ("task-a1", "fake-rt-a"),
+            ("task-a2", "fake-rt-a"),
+            ("task-b1", "fake-rt-b"),
+        ] {
+            let task: TaskRecord = serde_json::from_value(json!({
+                "id": id,
+                "agent_id": agent_id,
+                "kind": "prompt",
+                "source": "api",
+                "prompt": "synthetic work",
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": at,
+                "created_at": at,
+                "updated_at": at
+            }))
+            .unwrap();
+            store.enqueue_task(&task, None).await.unwrap();
+        }
+
+        let runtime = Arc::new(std::sync::Mutex::new(FakeRuntime::default()));
+        let channel = Arc::new(std::sync::Mutex::new(FakeChannel::default()));
+        let started_tx = Arc::new(tokio::sync::Notify::new());
+        let release_a1 = Arc::new(tokio::sync::Notify::new());
+        let release_b1 = Arc::new(tokio::sync::Notify::new());
+        let started_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let lanes = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LANES));
+        let active_lanes: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_stop_tx, stopping) = tokio::sync::watch::channel(false);
+        let mut last_grant = None;
+        let scoped_states = vec![state.clone()];
+
+        let runner = {
+            let runtime = runtime.clone();
+            let channel = channel.clone();
+            let started_tx = started_tx.clone();
+            let release_a1 = release_a1.clone();
+            let release_b1 = release_b1.clone();
+            let started_count = started_count.clone();
+            move |_lane_state: AppState, task: TaskRecord| {
+                let runtime = runtime.clone();
+                let channel = channel.clone();
+                let started_tx = started_tx.clone();
+                let release_a1 = release_a1.clone();
+                let release_b1 = release_b1.clone();
+                let started_count = started_count.clone();
+                async move {
+                    let reply = runtime.lock().unwrap().execute(&task);
+                    started_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    started_tx.notify_one();
+                    match task.id.as_str() {
+                        "task-a1" => release_a1.notified().await,
+                        "task-b1" => release_b1.notified().await,
+                        _ => {}
+                    }
+                    channel.lock().unwrap().send(&task.id, reply);
+                }
+            }
+        };
+
+        // First production dispatch pass claims `task-a1` and `task-b1` in parallel
+        // while leaving `task-a2` queued because `fake-rt-a` has limit 1.
+        let (first_dispatched, first_fault) = dispatch_available_lanes(
+            &state,
+            &scoped_states,
+            &lanes,
+            &active_lanes,
+            &mut last_grant,
+            &stopping,
+            runner.clone(),
+        )
+        .await;
+        assert!(first_fault.is_none());
+        assert_eq!(first_dispatched, 2);
+
+        while started_count.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            started_tx.notified().await;
+        }
+
+        // A second pass while `fake-rt-a` still holds its permit must not claim `task-a2`.
+        let (blocked_dispatched, blocked_fault) = dispatch_available_lanes(
+            &state,
+            &scoped_states,
+            &lanes,
+            &active_lanes,
+            &mut last_grant,
+            &stopping,
+            runner.clone(),
+        )
+        .await;
+        assert!(blocked_fault.is_none());
+        assert_eq!(blocked_dispatched, 0);
+
+        // Drain any permit left by `Health::configure` so `woken` observes
+        // the production lane's own `scheduler_notify.notify_one()`.
+        let _ = tokio::time::timeout(Duration::ZERO, state.scheduler_notify.notified()).await;
+
+        // Allow `task-a1` to finish so the production lane releases its permit and wakes
+        // the scheduler via `scheduler_notify`.
+        let woken = state.scheduler_notify.notified();
+        release_a1.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), woken)
+            .await
+            .expect("lane completion should notify the scheduler");
+
+        // After the lane released `fake-rt-a`'s permit, the next pass dispatches `task-a2`.
+        let (next_dispatched, next_fault) = dispatch_available_lanes(
+            &state,
+            &scoped_states,
+            &lanes,
+            &active_lanes,
+            &mut last_grant,
+            &stopping,
+            runner,
+        )
+        .await;
+        assert!(next_fault.is_none());
+        assert_eq!(next_dispatched, 1);
+
+        while started_count.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+            started_tx.notified().await;
+        }
+
+        // Let `task-b1` complete and wait for all spawned lane tasks to exit.
+        release_b1.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = {
+                    let guard = active_lanes.lock().unwrap();
+                    guard.iter().all(|handle| handle.is_finished())
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all dispatched lanes should complete");
+
+        let dispatched = runtime.lock().unwrap().dispatched.clone();
+        assert_eq!(dispatched.len(), 3);
+        let mut dispatched_ids: Vec<&str> = dispatched.iter().map(|(id, _)| id.as_str()).collect();
+        dispatched_ids.sort_unstable();
+        assert_eq!(dispatched_ids, vec!["task-a1", "task-a2", "task-b1"]);
+        assert!(dispatched.iter().all(|(_, lease)| lease.is_some()));
+
+        let mut delivered = channel.lock().unwrap().delivered.clone();
+        delivered.sort_unstable();
+        assert_eq!(
+            delivered,
+            vec![
+                ("task-a1".to_owned(), "fake-ok:task-a1".to_owned()),
+                ("task-a2".to_owned(), "fake-ok:task-a2".to_owned()),
+                ("task-b1".to_owned(), "fake-ok:task-b1".to_owned()),
+            ]
         );
     }
 }
