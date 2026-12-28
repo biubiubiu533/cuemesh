@@ -17,8 +17,10 @@
 
 use crate::accounts::ScopedState;
 use crate::artifacts::mcp_provider::{
-    dispatch_tool as dispatch_legacy_tool, json_rpc_error_value, json_rpc_ok_value,
-    mcp_group_enabled, resolve_external_origin, tool_error_payload, tool_success_payload,
+    build_discover_result, build_server_capabilities, dispatch_tool as dispatch_legacy_tool,
+    json_rpc_error_value, json_rpc_error_with_data, json_rpc_ok_value, mcp_group_enabled,
+    negotiate_initialize_version, resolve_external_origin, resolve_request_protocol_version,
+    tool_error_payload, tool_success_payload, with_result_type_if_2026,
 };
 use crate::{
     issues, library, mcp_skills, runtime_registry, settings, superagent, work_trackers, AppState,
@@ -34,7 +36,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 pub(crate) const SERVER_NAME: &str = "super-agent";
 
 const SUPER_AGENT_INSTRUCTIONS: &str = "\
@@ -165,92 +166,78 @@ async fn dispatch_rpc_item(
         }
     }
 
+    let request_version = match resolve_request_protocol_version(method, headers, &params) {
+        Ok(version) => version,
+        Err((code, message, data)) => {
+            return Some(json_rpc_error_with_data(id, code, &message, data));
+        }
+    };
+
     Some(match method {
         "initialize" => {
-            let version = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .filter(|v| {
-                    matches!(
-                        *v,
-                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                    )
-                })
-                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            let mcp_cfg = state
-                .harness
-                .kernel
-                .plugin_config("mcp-server")
-                .unwrap_or_default();
-            let skills_enabled = state.harness.kernel.is_enabled("skills-provider")
-                && mcp_cfg["skills_extension"].as_bool().unwrap_or(true);
-            let directory_read = state
-                .harness
-                .kernel
-                .plugin_config("skills-provider")
-                .and_then(|c| c["directory_read"].as_bool())
-                .unwrap_or(true);
-            let list_changed = mcp_cfg["tools_list_changed"].as_bool().unwrap_or(true);
-            let mut capabilities = json!({
-                "tools": { "listChanged": list_changed },
-                "resources": {},
-                "completions": {},
-            });
-            if skills_enabled {
-                capabilities["extensions"] = json!({
-                    mcp_skills::SKILLS_EXTENSION_ID: {
-                        "directoryRead": directory_read
-                    }
-                });
-            }
+            let version = negotiate_initialize_version(&params, request_version);
+            let capabilities = build_server_capabilities(state);
             json_rpc_ok_value(
                 id,
-                json!({
-                    "protocolVersion": version,
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": SUPER_AGENT_INSTRUCTIONS,
-                    "capabilities": capabilities
-                }),
+                with_result_type_if_2026(
+                    json!({
+                        "protocolVersion": version,
+                        "serverInfo": {
+                            "name": SERVER_NAME,
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": SUPER_AGENT_INSTRUCTIONS,
+                        "capabilities": capabilities
+                    }),
+                    Some(version),
+                ),
             )
         }
-        "ping" => json_rpc_ok_value(id, json!({})),
+        "server/discover" => {
+            let capabilities = build_server_capabilities(state);
+            json_rpc_ok_value(
+                id,
+                build_discover_result(SERVER_NAME, SUPER_AGENT_INSTRUCTIONS, capabilities),
+            )
+        }
+        "ping" => json_rpc_ok_value(id, with_result_type_if_2026(json!({}), request_version)),
         "tools/list" => json_rpc_ok_value(
             id,
-            json!({ "tools": super_agent_tool_descriptors_for(state) }),
+            with_result_type_if_2026(
+                json!({ "tools": super_agent_tool_descriptors_for(state) }),
+                request_version,
+            ),
         ),
         "skills/list" => match mcp_skills::handle_skills_list(state, &params).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "skills/get" => match mcp_skills::handle_skills_get(state, &params).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/list" => match mcp_skills::handle_resources_list(state).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/templates/list" => {
             match mcp_skills::handle_resources_templates_list(state).await {
-                Ok(res) => json_rpc_ok_value(id, res),
+                Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
                 Err((code, msg)) => json_rpc_error_value(id, code, &msg),
             }
         }
         "completion/complete" => match mcp_skills::handle_completion_complete(state, &params).await
         {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/read" => match mcp_skills::handle_resources_read(state, &params).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await
         {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "tools/call" => {
@@ -264,9 +251,12 @@ async fn dispatch_rpc_item(
             if !super_agent_tool_enabled(state, name) {
                 return Some(json_rpc_ok_value(
                     id,
-                    tool_error_payload(&format!(
-                        "tool '{name}' is disabled or not exposed on /mcp/super-agent"
-                    )),
+                    with_result_type_if_2026(
+                        tool_error_payload(&format!(
+                            "tool '{name}' is disabled or not exposed on /mcp/super-agent"
+                        )),
+                        request_version,
+                    ),
                 ));
             }
             let args = params
@@ -274,8 +264,14 @@ async fn dispatch_rpc_item(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match dispatch_sa_tool(state, principal, headers, base_url, name, args).await {
-                Ok(payload) => json_rpc_ok_value(id, tool_success_payload(payload)),
-                Err(err) => json_rpc_ok_value(id, tool_error_payload(&err)),
+                Ok(payload) => json_rpc_ok_value(
+                    id,
+                    with_result_type_if_2026(tool_success_payload(payload), request_version),
+                ),
+                Err(err) => json_rpc_ok_value(
+                    id,
+                    with_result_type_if_2026(tool_error_payload(&err), request_version),
+                ),
             }
         }
         _ => json_rpc_error_value(id, -32601, &format!("Method not found: {method}")),
