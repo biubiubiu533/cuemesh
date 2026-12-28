@@ -1317,6 +1317,28 @@ async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
     let f = Fixture::new().await;
     let project_dir = f.root.path().join("active-project");
     std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path =
+        crate::automation_mcp::validated_directory(&f.state, AGENT, project_dir.to_str().unwrap())
+            .unwrap();
+    let project_id = crate::automation_mcp::local_project_id(&project_path);
+    let workspace = personal::workspace_root(&f.state, AGENT);
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("projects.json"),
+        json!({
+            "active_project_id": project_id,
+            "projects": [{
+                "id": project_id,
+                "name": "Active Project",
+                "kind": "local_workspace",
+                "path": project_path,
+                "source": "test"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
     f.state
         .store
         .upsert_session(&SessionRecord {
@@ -1329,6 +1351,19 @@ async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
         })
         .await
         .unwrap();
+
+    // Control: ordinary workspace resolution binds the active project for this session.
+    let control = f
+        .state
+        .session_workspace("unbound", AGENT, None)
+        .await
+        .unwrap();
+    assert!(control.bound);
+    assert_eq!(control.selected.as_deref(), Some(project_id.as_str()));
+    assert_eq!(control.cwd.as_deref(), Some(project_path.as_str()));
+
+    let before = f.get("unbound").await;
+    let expected_revision = before["revision"].clone();
     let body = f
         .body("unbound", "claude-code", "none", "no workspace pin")
         .await;
@@ -1343,4 +1378,8 @@ async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
         .unwrap()
         .unwrap();
     assert_eq!(task.execution_dir, None);
+    let (_, meta) = crate::load_session_threads_meta(&f.state).await.unwrap();
+    assert!(meta["unbound"]["project_id"].is_null());
+    assert!(meta["unbound"]["project_dir"].is_null());
+    assert_eq!(f.get("unbound").await["revision"], expected_revision);
 }
