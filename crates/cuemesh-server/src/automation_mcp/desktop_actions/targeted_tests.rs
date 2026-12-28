@@ -607,6 +607,157 @@ async fn legacy_control_waits_for_runtime_hand_back() {
 }
 
 #[tokio::test]
+async fn registered_surface_catalog_drives_real_mcp_and_sse_without_legacy_fallback() {
+    let (root, mut scope) = fixture().await;
+    let policy_path = root.path().join("surface-policy.yaml");
+    std::fs::write(&policy_path, "{}").unwrap();
+    scope.state = scope
+        .state
+        .with_resource_policy(policy_path.clone())
+        .unwrap();
+    let mut window = Window::open(&scope, "current", "session", &[]).await;
+    let catalog = |revision: u64| {
+        json!({
+            "clientId":"current","appName":"Fixture Surface","activeAgentId":"buddy","activeSessionId":"session",
+            "extensionCatalog":{
+                "contract":"cuemesh.surface-actions.v1","provider":"studio.tools","revision":revision,
+                "actions":[{
+                    "id":"studio.tools/set_marker","requestedAccess":"change","requiresLocalApproval":true,
+                    "available":true,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"}
+                }]
+            }
+        })
+    };
+    window.post("/api/v1/client/state", catalog(1)).await;
+    assert!(scope
+        .state
+        .surface_bridge
+        .snapshot()
+        .await
+        .unwrap()
+        .extension_catalog
+        .is_none());
+    let discover = json!({"operation":"discover"});
+    assert_eq!(
+        call(&scope, "surface_actions", discover.clone()).await["isError"],
+        true
+    );
+    scope
+        .state
+        .harness
+        .kernel
+        .mount_plugin(cuemesh_manifest::profile::PluginEntry {
+            id: "studio.tools".into(),
+            name: "Fixture Surface".into(),
+            disabled: false,
+            order: 80,
+            config: json!({}),
+        })
+        .unwrap();
+    assert_eq!(
+        call(&scope, "surface_actions", discover.clone()).await["isError"],
+        true
+    );
+    scope
+        .state
+        .harness
+        .kernel
+        .replace_plugin_config(
+            "studio.tools",
+            json!({"contract":"cuemesh.surface-actions.v1"}),
+        )
+        .unwrap();
+    std::fs::write(&policy_path, "tool_providers: {studio.tools: read_only}").unwrap();
+    assert_eq!(
+        call(&scope, "surface_actions", discover.clone()).await["isError"],
+        true
+    );
+    std::fs::write(&policy_path, "{}").unwrap();
+    let discovered = call(&scope, "surface_actions", discover.clone()).await;
+    assert_eq!(discovered["isError"], false);
+    let registered = payload(&discovered);
+    assert_eq!(
+        registered["catalog"]["actions"][0]["id"],
+        "studio.tools/set_marker"
+    );
+    let catalog_id = registered["catalogId"].clone();
+    let input = json!({"operation":"invoke","catalogId":catalog_id,"action":"studio.tools/set_marker","params":{"enabled":true}});
+    let pending = call(&scope, "surface_actions", input.clone());
+    tokio::pin!(pending);
+    let event = tokio::select! {
+        _ = &mut pending => panic!("MCP returned before receiving the extension result"),
+        event = window.event() => event,
+    };
+    assert_eq!(event["action"], "studio.tools/set_marker");
+    assert_eq!(event["catalogRevision"], 1);
+    assert_eq!(event["params"]["enabled"], true);
+    let receipt = |event: &Value| {
+        json!({
+            "actionId":event["id"],"action":event["action"],"seq":event["seq"],
+            "catalogRevision":event["catalogRevision"],"ok":true,"result":{"confirmed":true}
+        })
+    };
+    window
+        .post("/api/v1/client/actions/result", receipt(&event))
+        .await;
+    let completed = pending.await;
+    assert_eq!(completed["isError"], false);
+    assert_eq!(payload(&completed)["receiptVerified"], true);
+    // The server correlates a receipt; only the host can attest approval/effect.
+    assert_eq!(payload(&completed)["verified"], false);
+    assert_eq!(payload(&completed)["result"]["confirmed"], true);
+
+    let mut foreign = input.clone();
+    foreign["action"] = json!("foreign.tools/set_marker");
+    assert_eq!(
+        call(&scope, "surface_actions", foreign).await["isError"],
+        true
+    );
+
+    let pending = call(&scope, "surface_actions", input.clone());
+    tokio::pin!(pending);
+    let _event = tokio::select! {
+        _ = &mut pending => panic!("MCP returned before receiving the extension result"),
+        event = window.event() => event,
+    };
+    window.post("/api/v1/client/state", catalog(2)).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), pending).await.unwrap()["isError"],
+        true
+    );
+    // Old discovery cannot act after a new catalog revision.
+    assert_eq!(
+        call(&scope, "surface_actions", input).await["isError"],
+        true
+    );
+
+    let refreshed = payload(&call(&scope, "surface_actions", discover.clone()).await);
+    assert_ne!(refreshed["catalogId"], registered["catalogId"]);
+    assert_eq!(refreshed["catalog"]["revision"], 2);
+    let fresh = json!({"operation":"invoke","catalogId":refreshed["catalogId"],"action":"studio.tools/set_marker","params":{"enabled":true}});
+    scope
+        .state
+        .harness
+        .kernel
+        .toggle_plugin("studio.tools", false)
+        .unwrap();
+    assert_eq!(
+        call(&scope, "surface_actions", fresh).await["isError"],
+        true
+    );
+    assert_eq!(
+        call(&scope, "surface_actions", discover).await["isError"],
+        true
+    );
+    assert!(scope
+        .state
+        .surface_bridge
+        .history_snapshot()
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
 async fn surface_plugin_disable_hides_actions_and_invalidates_inflight_receipt() {
     let (_root, scope) = fixture().await;
     let mut window = Window::open(&scope, "current", "session", &["get_appearance"]).await;

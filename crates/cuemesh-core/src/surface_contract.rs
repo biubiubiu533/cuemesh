@@ -11,6 +11,7 @@ use thiserror::Error;
 
 pub const SURFACE_CONTRACT_V1: &str = "cuemesh.surface-actions.v1";
 pub const MAX_SURFACE_ACTIONS: usize = 64;
+pub const MAX_SURFACE_ACTION_ID_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,10 +93,10 @@ impl SurfaceCatalog {
         let mut ids = BTreeSet::new();
         let namespace = format!("{}/", envelope.provider);
         for action in &envelope.actions {
-            if !action
-                .id
-                .strip_prefix(&namespace)
-                .is_some_and(|suffix| !suffix.contains('/') && validate_plugin_id(suffix).is_ok())
+            if action.id.len() > MAX_SURFACE_ACTION_ID_BYTES
+                || !action.id.strip_prefix(&namespace).is_some_and(|suffix| {
+                    !suffix.contains('/') && validate_plugin_id(suffix).is_ok()
+                })
                 || !ids.insert(action.id.as_str())
             {
                 return Err(CatalogError::InvalidAction(action.id.clone()));

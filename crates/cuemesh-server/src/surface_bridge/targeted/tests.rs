@@ -376,3 +376,128 @@ async fn a_cancelled_or_timed_out_caller_withdraws_its_receipt_slot() {
         assert!(clients.values().all(|client| client.pending.is_empty()));
     }
 }
+
+#[tokio::test]
+async fn extension_registration_is_private_monotonic_and_never_follows_a_reconnect() {
+    let f = Fixture::new().await;
+    let mut a = f.open("clientId=a").await;
+    let b = f.open("clientId=b").await;
+    let state = |revision| {
+        json!({
+            "clientId":"a","activeAgentId":"lead","activeSessionId":"session-a",
+            "extensionCatalog":{
+                "contract":"cuemesh.surface-actions.v1","provider":"studio.tools","revision":revision,
+                "actions":[{"id":"studio.tools/get_marker","requestedAccess":"read",
+                    "requiresLocalApproval":false,"available":true,
+                    "inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}]
+            }
+        })
+    };
+    assert_eq!(
+        f.call(STATE, None, Some(state(1))).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.call(STATE, b.header.as_ref(), Some(state(1)))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut wrong = state(1);
+    wrong["extensionCatalog"]["contract"] = json!("cuemesh.surface-actions.v0");
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(wrong)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(state(1)))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let binding = f.bridge.targeted_catalog("lead", "session-a").unwrap();
+    assert!(f.bridge.targeted_catalog("other", "session-a").is_none());
+    assert!(f.bridge.targeted_catalog("lead", "session-b").is_none());
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(state(1)))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.bridge.targeted_catalog("lead", "session-a").unwrap().id,
+        binding.id
+    );
+    let mut changed = state(1);
+    changed["extensionCatalog"]["actions"][0]["available"] = json!(false);
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(changed))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        f.bridge.targeted_catalog("lead", "session-a").unwrap().id,
+        binding.id
+    );
+
+    assert_eq!(f.publish(&a, "a", "session-a").await, StatusCode::OK);
+    assert!(f.bridge.targeted_catalog("lead", "session-a").is_none());
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(state(1)))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(state(2)))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let second = f.bridge.targeted_catalog("lead", "session-a").unwrap();
+    let bridge = f.bridge.clone();
+    let live = second.clone();
+    let waiting = tokio::spawn(async move {
+        bridge
+            .dispatch_registered_action(
+                "lead",
+                "run-before-disconnect",
+                "session-a",
+                "studio.tools/get_marker",
+                json!({}),
+                &live,
+            )
+            .await
+    });
+    let event = a.next().await;
+    assert_eq!(event["catalogRevision"], 2);
+    drop(a);
+    assert!(tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    let a = f.open("clientId=a").await;
+    assert_eq!(
+        f.call(STATE, a.header.as_ref(), Some(state(2)))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let third = f.bridge.targeted_catalog("lead", "session-a").unwrap();
+    assert_ne!(second.id, third.id);
+    assert!(f
+        .bridge
+        .dispatch_registered_action(
+            "lead",
+            "run-1",
+            "session-a",
+            "studio.tools/get_marker",
+            json!({}),
+            &second
+        )
+        .await
+        .is_err());
+    assert!(f.bridge.history_snapshot().await.is_empty());
+}

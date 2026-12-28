@@ -7,6 +7,7 @@ on:
       - '.github/workflows/rust-contracts.yml'
       - 'Cargo.*'
       - 'crates/**'
+      - 'docs/extension-surface-contract.md'
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/daemon-takeover.py'
       - 'tests/e2e/dispatcher/**'
@@ -39,6 +40,7 @@ on:
       - '.github/workflows/rust-contracts.yml'
       - 'Cargo.*'
       - 'crates/**'
+      - 'docs/extension-surface-contract.md'
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/daemon-takeover.py'
       - 'tests/e2e/dispatcher/**'
@@ -92,6 +94,11 @@ jobs:
           github-token: ''
           cache: 'false'
       - run: vx just test-daemon-takeover
+      - name: Check surface extension contracts and private action transport
+        run: |
+          vx cargo test --locked -p cuemesh-core surface_contract::
+          vx cargo test --locked -p cuemesh-server --lib surface_bridge:: -- --test-threads=2
+          vx cargo test --locked -p cuemesh-server --lib automation_mcp::desktop_actions:: -- --test-threads=2
 
   rust-contracts:
     runs-on: ubuntu-24.04

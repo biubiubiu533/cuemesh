@@ -9,6 +9,7 @@ use super::{
     SurfaceSnapshot,
 };
 use axum::http::{HeaderMap, HeaderValue};
+use cuemesh_core::surface_contract::SurfaceCatalog;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +29,16 @@ struct Client {
     id: String,
     lifetime: Arc<()>,
     snapshot: Option<SurfaceSnapshot>,
+    catalog: Option<RegisteredCatalog>,
+    last_catalog_revision: u64,
     pending: HashMap<String, Pending>,
+}
+
+/// Public correlation ID is distinct from the secret SSE connection header.
+#[derive(Clone)]
+pub(crate) struct RegisteredCatalog {
+    pub id: Uuid,
+    pub catalog: SurfaceCatalog,
 }
 
 struct Pending {
@@ -140,6 +150,8 @@ impl Clients {
                 id,
                 lifetime: Arc::new(()),
                 snapshot: None,
+                catalog: None,
+                last_catalog_revision: 0,
                 pending: HashMap::new(),
             },
         );
@@ -166,17 +178,48 @@ impl Clients {
         }
     }
 
-    pub(super) fn publish(&self, key: Uuid, state: &SurfaceSnapshot) -> Result<(), ServerError> {
+    pub(super) fn publish(
+        &self,
+        key: Uuid,
+        state: &SurfaceSnapshot,
+        catalog: Option<SurfaceCatalog>,
+    ) -> Result<(), ServerError> {
         let mut clients = self.0.lock().map_err(|_| disconnected())?;
         let client = clients.get_mut(&key).ok_or(ServerError::Forbidden)?;
         if client.id != state.client_id {
             return Err(ServerError::Forbidden);
+        }
+        if catalog.as_ref()
+            != client
+                .catalog
+                .as_ref()
+                .map(|registered| &registered.catalog)
+        {
+            if let Some(catalog) = &catalog {
+                if catalog.revision() <= client.last_catalog_revision {
+                    return Err(ServerError::Conflict(
+                        "Surface catalog changed without a newer revision".into(),
+                    ));
+                }
+                client.last_catalog_revision = catalog.revision();
+            }
+            // Requests under the withdrawn contract cannot be confirmed.
+            client
+                .pending
+                .retain(|_, pending| pending.request.catalog_revision.is_none());
+            client.catalog = catalog.map(|catalog| RegisteredCatalog {
+                id: Uuid::new_v4(),
+                catalog,
+            });
         }
         if client.snapshot.as_ref().is_some_and(|previous| {
             previous.active_agent_id != state.active_agent_id
                 || previous.active_session_id != state.active_session_id
         }) {
             client.pending.clear();
+            if let Some(registered) = &mut client.catalog {
+                registered.id = Uuid::new_v4();
+            }
         }
         client.snapshot = Some(state.clone());
         Ok(())
@@ -194,7 +237,10 @@ impl Clients {
             .get(&receipt.action_id)
             .ok_or(ServerError::Forbidden)?
             .request;
-        if request.seq != receipt.seq || request.action != receipt.action {
+        if request.seq != receipt.seq
+            || request.action != receipt.action
+            || request.catalog_revision != receipt.catalog_revision
+        {
             return Err(ServerError::InvalidRequest(
                 "Mismatched desktop receipt".into(),
             ));
@@ -257,6 +303,50 @@ impl SurfaceBridgeRegistry {
         action: &str,
         params: serde_json::Value,
     ) -> Result<SurfaceActionResult, ServerError> {
+        self.dispatch_targeted(agent, run, session, action, params, None)
+            .await
+    }
+
+    /// The existing authenticated and account-local bridge can enumerate a
+    /// negotiated catalog without exposing it in shared snapshots.
+    pub(crate) fn targeted_catalog(&self, agent: &str, session: &str) -> Option<RegisteredCatalog> {
+        let clients = self.clients.0.lock().ok()?;
+        let key = selected(&clients, agent, session).ok()?;
+        clients.get(&key)?.catalog.clone()
+    }
+
+    /// Only the already-authorized caller may invoke this transport. The
+    /// catalog and its declared requested access are not permission grants.
+    pub(crate) async fn dispatch_registered_action(
+        &self,
+        agent: &str,
+        run: &str,
+        session: &str,
+        action: &str,
+        params: serde_json::Value,
+        catalog: &RegisteredCatalog,
+    ) -> Result<SurfaceActionResult, ServerError> {
+        if !params.is_object()
+            || serde_json::to_vec(&params)
+                .map_or(true, |v| v.len() > super::MAX_ACTION_RESULT_BYTES)
+        {
+            return Err(ServerError::InvalidRequest(
+                "Surface action parameters must be a bounded object".into(),
+            ));
+        }
+        self.dispatch_targeted(agent, run, session, action, params, Some(catalog))
+            .await
+    }
+
+    async fn dispatch_targeted(
+        &self,
+        agent: &str,
+        run: &str,
+        session: &str,
+        action: &str,
+        params: serde_json::Value,
+        registration: Option<&RegisteredCatalog>,
+    ) -> Result<SurfaceActionResult, ServerError> {
         if run.is_empty() {
             return Err(ServerError::Forbidden);
         }
@@ -275,7 +365,21 @@ impl SurfaceBridgeRegistry {
             }
             let client = clients.get_mut(&key).ok_or_else(disconnected)?;
             let state = client.snapshot.as_ref().ok_or_else(disconnected)?;
-            if !state.supported_actions.iter().any(|name| name == action) {
+            if let Some(registration) = registration {
+                let current = client.catalog.as_ref().ok_or_else(|| {
+                    ServerError::Unavailable("No negotiated surface catalog".into())
+                })?;
+                if current.id != registration.id {
+                    return Err(ServerError::Conflict(
+                        "Surface catalog binding is not current".into(),
+                    ));
+                }
+                if current.catalog.action(action).is_none() {
+                    return Err(ServerError::Unavailable(
+                        "Action unavailable in the current catalog".into(),
+                    ));
+                }
+            } else if !state.supported_actions.iter().any(|name| name == action) {
                 return Err(ServerError::Unavailable(
                     "Action unavailable in the current view".into(),
                 ));
@@ -289,6 +393,7 @@ impl SurfaceBridgeRegistry {
                 id: id.clone(),
                 seq,
                 action: action.to_owned(),
+                catalog_revision: registration.map(|registration| registration.catalog.revision()),
                 params,
                 target_client_id: Some(client.id.clone()),
                 agent_id: Some(agent.to_owned()),
@@ -305,6 +410,7 @@ impl SurfaceBridgeRegistry {
                 id: id.clone(),
                 seq,
                 action: String::new(),
+                catalog_revision: None,
                 params: serde_json::Value::Null,
                 target_client_id: None,
                 agent_id: None,
