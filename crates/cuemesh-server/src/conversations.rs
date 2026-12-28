@@ -72,9 +72,21 @@ pub(super) async fn create_session_run(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<CreateRunRequest>,
+    Json(mut request): Json<CreateRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let session = ensure_session(&state, &id).await?;
+    engine_selection::authorize(
+        &state,
+        &mut request.options,
+        &session,
+        request.context.as_ref(),
+        request.parent_run_id.is_none()
+            && request.goal.is_none()
+            && request.run_after.is_none()
+            && request.runtime_fallback.is_none()
+            && request.notification.is_none()
+            && request.user_task.is_none(),
+    )?;
     let parent = check_parent(
         &state,
         request.parent_run_id.as_deref(),
@@ -149,6 +161,9 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "needs_reconciliation": task.needs_reconciliation() || task.status == cuemesh_persist::task_checkpoints::HELD,
         "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
     });
+    if let Some(execution) = engine_selection::receipt(&run["options"]) {
+        run["execution"] = execution;
+    }
     if let Some(policy) = task.notification() {
         run["notification"] = json!(policy);
     }
@@ -406,6 +421,20 @@ pub(super) async fn enqueue_requested_turn(
     admission: &cuemesh_persist::Admission,
     registration: Option<cuemesh_persist::user_tasks::Registration>,
 ) -> Result<TaskRecord, ServerError> {
+    let (task, _) = admit_requested_turn(state, session, request, admission, registration).await?;
+    state.scheduler_notify.notify_one();
+    Ok(task)
+}
+
+/// Admit a turn without waking the scheduler so callers can finish post-admission
+/// workspace updates (such as personal memory commands) before notifying workers.
+pub(super) async fn admit_requested_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+    registration: Option<cuemesh_persist::user_tasks::Registration>,
+) -> Result<(TaskRecord, bool), ServerError> {
     let key = request.key;
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission)
         .await?
@@ -430,7 +459,7 @@ pub(super) async fn enqueue_requested_turn(
                 )
                 .await?
             {
-                return Ok(task);
+                return Ok((task, false));
             }
         }
         return Err(err);
@@ -456,7 +485,7 @@ pub(super) async fn enqueue_requested_turn(
                 )
                 .await?
             {
-                return Ok(task);
+                return Ok((task, false));
             }
         }
         return Err(error);
@@ -479,8 +508,7 @@ pub(super) async fn enqueue_requested_turn(
             )
             .await?;
     }
-    state.scheduler_notify.notify_one();
-    Ok(task)
+    Ok((task, created))
 }
 
 impl PreparedTurn {
@@ -548,7 +576,8 @@ impl PreparedTurn {
                 )
                 .await?;
             }
-            Ok::<_, ServerError>(guard)
+            let engine_guard = engine_selection::guard_admission(state, &task).await?;
+            Ok::<_, ServerError>((guard, engine_guard))
         }
         .await;
         let _selection_guard = match gate {
@@ -624,6 +653,7 @@ pub(super) async fn prepare_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    engine_selection::require_legacy_session(state, &session.id).await?;
     if let Err(err) = runtime_policy::ensure_session_not_revoked(
         state.store.as_ref(),
         &session.id,
@@ -660,6 +690,14 @@ async fn prepare_turn_without_skill_check(
     request: &TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
+    if request
+        .options
+        .execution
+        .as_ref()
+        .is_some_and(|selection| !selection.direct)
+    {
+        return Err(engine_selection::incompatible());
+    }
     let context = with_dcc_lock(request.context.clone());
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
@@ -749,12 +787,18 @@ async fn encode_turn(
                 .entrypoints
                 .get("acp")
                 .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-            let opts = request
-                .options
-                .encode_with_skills(entrypoint, &allowed_skills)?;
-            let bound_project_dir = if request.source == cuemesh_persist::coding_thread::SOURCE {
-                // The coding endpoint pins its explicit project before enqueue,
-                // independent of the origin session's mutable selection.
+            let opts = if request.options.execution.is_some() {
+                Some(serde_json::to_string(&request.options)?)
+            } else {
+                request
+                    .options
+                    .encode_with_skills(entrypoint, &allowed_skills)?
+            };
+            let bound_project_dir = if request.options.execution.is_some()
+                || request.source == cuemesh_persist::coding_thread::SOURCE
+            {
+                // Coding threads pin their explicit project before enqueue, and
+                // selected text turns receive no workspace grant or project pin.
                 None
             } else {
                 let workspace = state
@@ -839,6 +883,12 @@ async fn encode_turn(
         updated_at: timestamp,
         completed_at: None,
     };
+    if let Some(execution) = &request.options.execution {
+        // The store uses this server-assigned key for capacity before claiming a task.
+        task.context
+            .get_or_insert_with(|| json!({"kind":"other","app":"desktop"}))["runtime"] =
+            json!(execution.engine_id);
+    }
     deployment::admit_prompt(state, &mut task, session_workspace).await?;
     let provenance = super::session_provenance::SessionProvenance {
         schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
@@ -1141,6 +1191,12 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         if task.source == cuemesh_persist::coding_thread::SOURCE {
             coding_run::check(state, &task, agent).await?;
         }
+        if engine_selection::selection(&task)?.is_some() {
+            return Ok(None);
+        }
+        if let Some(id) = task.session_id.as_deref() {
+            engine_selection::require_legacy_session(state, id).await?;
+        }
         task_checkpoints::prepare_prompt(state, &task, &directory, agent).await?;
         match agent
             .entrypoints
@@ -1316,6 +1372,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     }
     // A report is a leaf even if the model echoes a delegation plan.
     if completed
+        && matches!(engine_selection::selection(&task), Ok(None))
         && !matches!(
             task.source.as_str(),
             handoff::WAKE_SOURCE | cuemesh_persist::coding_thread::SOURCE
@@ -1736,7 +1793,11 @@ pub(super) async fn work_attempt(
     let mut user = message_record(session_id, "user", &task.prompt);
     user.context = task.context.clone();
     user.id = format!("msg_{}_user", task.id);
-    if !state.store.prepare_prompt_attempt(task, &user).await? {
+    // Scoped Desktop inputs are staged atomically by mark_dispatch after
+    // isolation and readback checks. Failed preflight must not add a bubble.
+    if engine_selection::selection(task)?.is_none()
+        && !state.store.prepare_prompt_attempt(task, &user).await?
+    {
         return Err(ServerError::InvalidRequest(
             "run stopped before dispatch".into(),
         ));
@@ -1755,13 +1816,16 @@ pub(super) async fn work_attempt(
     let agent = directory.agent(&task.agent_id)?;
     let output = output.or_else(|| media.has_output().then(String::new));
     let usage_raw = usage.clone();
-    let usage = prompt_usage(
+    let mut usage = prompt_usage(
         session_id,
         agent,
         &task.prompt,
         output.as_deref(),
         usage.as_ref(),
     );
+    if let Some(selection) = engine_selection::selection(task)? {
+        usage.provider = selection.engine_id;
+    }
     // Persist normalized last-turn token occupancy & auto-compaction trigger.
     let last_turn_snapshot = context_budget::TokenUsageSnapshot {
         input_tokens: u64::try_from(usage.input_tokens).ok(),

@@ -215,14 +215,51 @@ pub(crate) fn is_dispatcher_lane_name(name: &str) -> bool {
     name == "dispatcher" || name.starts_with("frontdesk_")
 }
 
+const REMEMBER_PREFIXES: [&str; 6] = [
+    "记住：",
+    "记住:",
+    "请记住：",
+    "请记住:",
+    "Remember:",
+    "remember:",
+];
+const FORGET_PREFIXES: [&str; 6] = ["忘掉：", "忘掉:", "忘记：", "忘记:", "Forget:", "forget:"];
+
+fn has_memory_commands(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        REMEMBER_PREFIXES
+            .iter()
+            .chain(FORGET_PREFIXES.iter())
+            .any(|prefix| trimmed.starts_with(prefix))
+    })
+}
+
 pub(crate) async fn start_personal_run(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<PersonalRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    let options = req.options.with_notification(req.notification)?;
-    let session = ensure_personal_session(&state, &agent_id).await?;
+    let mut options = req.options.with_notification(req.notification)?;
+    let session = if options.execution.is_some() {
+        let session = crate::ensure_session(&state, &personal_session_id(&agent_id)).await?;
+        crate::engine_selection::authorize(
+            &state,
+            &mut options,
+            &session,
+            req.context.as_ref(),
+            session.agent_id == agent_id
+                && req.source == "desktop"
+                && req.dcc_lock.is_none()
+                && req.parent_run_id.is_none()
+                && req.user_task.is_none()
+                && matches!(req.lane.as_deref(), None | Some("auto" | "serial")),
+        )?;
+        session
+    } else {
+        ensure_personal_session(&state, &agent_id).await?
+    };
     if let Some(parent) = req.parent_run_id.as_deref() {
         personal_target(&state, &session, parent).await?;
     }
@@ -246,29 +283,6 @@ pub(crate) async fn start_personal_run(
             && !matches!(effective_source, "schedule" | "proactive" | "autonomy"),
     )?;
 
-    let root = workspace_root(&state, &agent_id);
-    let _ = ensure_workspace_dirs(&root);
-    for line in req.content.lines() {
-        let trimmed = line.trim();
-        for prefix in [
-            "记住：",
-            "记住:",
-            "请记住：",
-            "请记住:",
-            "Remember:",
-            "remember:",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let _ = append_memory_fact(&root, rest, effective_source, None);
-            }
-        }
-        for prefix in ["忘掉：", "忘掉:", "忘记：", "忘记:", "Forget:", "forget:"] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let _ = forget_memory_keyword(&root, rest);
-            }
-        }
-    }
-
     let default_kind = match effective_source {
         "maya" | "houdini" | "blender" | "unreal" | "3dsmax" | "nuke" => "dcc",
         "feishu" | "dingtalk" | "wecom" | "im" => "channel",
@@ -291,6 +305,7 @@ pub(crate) async fn start_personal_run(
         Some(key) => state.store.request_thread(&session.id, key).await?,
         None => None,
     };
+    let apply_memory_commands = options.execution.is_none() && previous_lane.is_none();
     let resolved_lane_id = if let Some(lane) = previous_lane.filter(|lane| match lane_mode {
         "parallel" | "worker" | "frontdesk" => {
             lane.starts_with(&format!("{}:lane:{}_", session.id, lane_mode))
@@ -391,7 +406,15 @@ pub(crate) async fn start_personal_run(
         }
     };
 
-    let task = conversations::enqueue_requested_turn(
+    // Hold the scheduler claim lock across admission and local memory updates so
+    // an in-flight claim or the 500ms poll cannot claim the queued turn with stale memory.
+    let claim_guard = if apply_memory_commands && has_memory_commands(&req.content) {
+        Some(state.runtime_usage.lock_claims().await)
+    } else {
+        None
+    };
+
+    let (task, created) = conversations::admit_requested_turn(
         &state,
         &session,
         TurnRequest {
@@ -409,6 +432,28 @@ pub(crate) async fn start_personal_run(
         registration,
     )
     .await?;
+
+    // Only newly admitted ordinary turns may update memory. Finish these
+    // updates before releasing the claim lock and notifying the scheduler.
+    let root = workspace_root(&state, &agent_id);
+    if created && apply_memory_commands {
+        let _ = ensure_workspace_dirs(&root);
+        for line in req.content.lines() {
+            let trimmed = line.trim();
+            for prefix in REMEMBER_PREFIXES {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let _ = append_memory_fact(&root, rest, effective_source, None);
+                }
+            }
+            for prefix in FORGET_PREFIXES {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let _ = forget_memory_keyword(&root, rest);
+                }
+            }
+        }
+    }
+    drop(claim_guard);
+    state.scheduler_notify.notify_one();
 
     append_trace_event(
         &root,
@@ -510,6 +555,9 @@ pub(crate) async fn steer_personal_run(
     Path((agent_id, run_id)): Path<(String, String)>,
     Json(req): Json<SteerPersonalRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    if req.options.execution.is_some() {
+        return Err(crate::engine_selection::incompatible());
+    }
     let caller = run_control::Caller::new(&principal, "personal");
     if req.mode != "stop" && req.note.trim().is_empty() {
         return Err(ServerError::InvalidRequest(
@@ -518,6 +566,9 @@ pub(crate) async fn steer_personal_run(
     }
     let session = ensure_personal_session(&state, &agent_id).await?;
     let target_task = personal_target(&state, &session, &run_id).await?;
+    if req.mode != "stop" && crate::engine_selection::selection(&target_task)?.is_some() {
+        return Err(crate::engine_selection::incompatible());
+    }
     let root = workspace_root(&state, &agent_id);
     let trace = |outcome: &str, result: &Value| {
         append_trace_event(

@@ -7,6 +7,12 @@ pub(super) struct RunOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) notification: Option<cuemesh_core::notification::NotificationPolicy>,
     pub(super) model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "engine_selection::deserialize"
+    )]
+    pub(super) execution: Option<engine_selection::Execution>,
     pub(super) effort: Option<String>,
     pub(super) tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,6 +199,9 @@ impl RunOptions {
         resolved: &cuemesh_manifest::ResolvedModelApi,
         allowed_skill_ids: &[String],
     ) -> Result<Option<String>, ServerError> {
+        if self.execution.is_some() {
+            return Err(engine_selection::incompatible());
+        }
         if self.model.is_none()
             && self.effort.is_none()
             && self.tier.is_none()
@@ -270,6 +279,9 @@ impl RunOptions {
         entrypoint: &cuemesh_manifest::Entrypoint,
         allowed_skill_ids: &[String],
     ) -> Result<Option<String>, ServerError> {
+        if self.execution.is_some() {
+            return Err(engine_selection::incompatible());
+        }
         if self.model.is_none()
             && self.effort.is_none()
             && self.tier.is_none()

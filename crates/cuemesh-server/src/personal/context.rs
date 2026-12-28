@@ -449,6 +449,11 @@ pub fn record_turn_diary(
     task: &TaskRecord,
     assistant_output: Option<&MessageRecord>,
 ) {
+    // A confirmed text turn has no authority to persist memory, schedule work,
+    // or feed a quoted reply into a later automatic check-in.
+    if !matches!(crate::engine_selection::selection(task), Ok(None)) {
+        return;
+    }
     let root = workspace_root(state, &task.agent_id);
     if ensure_workspace_dirs(&root).is_err() {
         return;

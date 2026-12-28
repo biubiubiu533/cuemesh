@@ -71,6 +71,79 @@ separate sessions, busy-turn reads and rejected writes, missing sessions and
 recovery with a new server state. Existing native and stdio E2E fixtures cover
 catalog reuse, saved options, execution, restart and streaming isolation.
 
+## Desktop execution selection
+
+An embedded Desktop owner can explicitly enable text-only turns on an
+existing local Claude CLI or Codex app-server agent. Call
+`AppState::with_desktop_engine_defaults(agent_ids, engines)` after installing
+the final directory. Each `DesktopEngine` contains an engine ID, one
+absolute Windows executable (`claude.exe` or `codex.exe`), exact model IDs
+from a local declaration or confirmed cache, and the provider's login home.
+The trusted host verifies publisher and signature before registration.
+CueMesh checks image identity and content again under a read lock before
+launch. Only register tool-disabled drivers and host-owned agent IDs.
+Never forward user command lines, settings, model guesses or credentials.
+The optional per-agent `entrypoints.acp.desktop_engines` map instead accepts
+a local `command`, `models` and `text_only: true` per engine in an isolated
+operator-managed launcher. Overlapping declarations are ambiguous.
+
+`GET /api/v1/agents/{id}/engine-options` returns the current engine and
+`engines` with `engine_id`, `available`, `models` (value and label),
+`fingerprint`, `revision` and an optional reason. Browsing starts no provider
+and checks no login. Use `?session_id={session}` after a draft materializes.
+Verify the same service, agent, engine, fingerprint and exact model before
+using the fresh revision. Reconfirm on changes. A revision is session-bound,
+expires within five minutes and changes with policy and recent history.
+
+Send through the existing ordinary or personal runs endpoint with the same
+agent, session and idempotency key. The following is a request shape.
+Replace placeholders with the exact advertised values.
+
+```json
+{
+  "content": "Review the description",
+  "options": {
+    "model": "<advertised-model>",
+    "execution": {
+      "engine_id": "codex",
+      "agent_id": "<current-agent>",
+      "session_id": "<current-session>",
+      "revision": "<session-revision>",
+      "confirmed": true,
+      "context": "none"
+    }
+  }
+}
+```
+
+Use `none` for only the explicit input. With separate user consent, `recent`
+quotes up to six completed public text messages within 4,000 Unicode
+characters. No memory, tools, attachments, target grants, fallback,
+provider-session reuse or permission override is carried over. Reject an
+incompatible task, native binding, policy, DCC context or busy session.
+When `execution_required` is true, refresh before a new turn. Never strip
+the selection to retry. An exact replay uses the original key and body.
+The latest admitted selection stays bound even when unrelated tasks push
+it outside the recent activity window. Each new turn needs fresh consent.
+A quoted reply cannot seed automatic follow-ups, personal memory or diary
+entries. A later `none` turn sends only the new request.
+
+Each turn uses a fresh private home. Built-in login is Windows-only.
+Only after confirmation can the verified native driver read the selected
+provider's regular login through a temporary, delete-on-close reference.
+CueMesh locks the file and its ancestors against writes and replacement,
+rejects reparse points and multiple hard links, and verifies that opening
+the reference resolves to the locked file. These locks outlive the child.
+No credential bytes are copied or passed in the environment. Login refresh
+through this reference cannot write back. Unsupported filesystems, denied
+locks, missing link privileges or unsupported login methods fail closed.
+There is no fallback to an interpreter, another declaration or a shared
+home. The admitted run's `execution` records
+the requested target. Use a matching `prompt.options.accepted` for actual
+model confirmation. Codex verifies before turn input. Claude reports its
+initial selection after the prompt write. A mismatch fails the turn without
+switching providers. A failure does not establish that no input was sent.
+
 ## Remaining extraction
 
 Discovery/readiness, Claude CLI configuration, and prompt execution still have

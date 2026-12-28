@@ -60,6 +60,9 @@ pub(super) async fn prepare(
     content: &str,
     key: &str,
 ) -> Result<Effect, ServerError> {
+    if crate::engine_selection::selection(task)?.is_some() {
+        return Ok(Effect::Refuse("explicit_execution_required"));
+    }
     validate_prompt(content)?;
     identifier(key, "idempotency key")?;
     let Some(session) = task.session_id.as_deref() else {

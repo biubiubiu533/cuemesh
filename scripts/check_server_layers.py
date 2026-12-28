@@ -30,14 +30,15 @@ VALID_LAYERS: FrozenSet[str] = frozenset(
 )
 
 # Explicit classification of every top-level `mod` in crates/cuemesh-server/src/lib.rs.
-# Total: 99 modules (25 core, 39 adapter, 32 shared/assembly, 3 test).
+# Total: 101 modules (26 core, 40 adapter, 32 shared/assembly, 3 test).
 MODULE_LAYERS: Dict[str, str] = {
     # Test-only top-level modules (3)
     "node_contract_tests": "test",
     "runtime_fallback_tests": "test",
     "steer_tests": "test",
-    # Scheduling core and policy modules (25)
+    # Scheduling core and policy modules (26)
     "admission": "core",
+    "engine_selection": "core",
     "handoff": "core",
     "quotas": "core",
     "rate_limit_hold": "core",
@@ -62,7 +63,7 @@ MODULE_LAYERS: Dict[str, str] = {
     "work": "core",
     "workflows": "core",
     "worktree_reclaim": "core",
-    # Concrete runtime, DCC, channel, and integration adapter modules (39)
+    # Concrete runtime, DCC, channel, and integration adapter modules (40)
     "audio": "adapter",
     "automation_mcp": "adapter",
     "bots": "adapter",
@@ -70,6 +71,7 @@ MODULE_LAYERS: Dict[str, str] = {
     "codex_app_server": "adapter",
     "coding_run": "adapter",
     "dcc_context": "adapter",
+    "engine_delivery": "adapter",
     "execution_nodes": "adapter",
     "external_import": "adapter",
     "external_sessions": "adapter",
