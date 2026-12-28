@@ -1104,6 +1104,41 @@ async fn ordinary_personal_memory_commands_apply_once_after_admission() {
 }
 
 #[tokio::test]
+async fn personal_memory_commands_hold_scheduler_claim_lock_during_admission() {
+    let f = Fixture::new().await;
+    let root = personal::workspace_root(&f.state, AGENT);
+    let claim_guard = f.state.runtime_usage.lock_claims().await;
+    let state = f.state.clone();
+    let body = json!({"source":"desktop","content":"Remember: claim-lock-marker"});
+    let handle = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/personal/reviewer/runs")
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", "claim-lock-mem")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router(state).oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let result: Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"status": status.as_u16()}));
+        (status, result)
+    });
+
+    // While claim_lock is held, the turn must not be committed as queued before memory writes.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!handle.is_finished());
+    assert!(f.state.store.list_tasks().await.unwrap().is_empty());
+
+    drop(claim_guard);
+    let (status, queued) = handle.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(queued["status"], "queued");
+    assert!(personal::workspace::load_bounded_memory_md(&root).contains("claim-lock-marker"));
+}
+
+#[tokio::test]
 async fn failed_background_turns_cannot_displace_confirmation_from_the_session() {
     let database = tempfile::tempdir().unwrap();
     let path = database.path().join("session.db");

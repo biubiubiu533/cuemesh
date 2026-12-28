@@ -215,6 +215,26 @@ pub(crate) fn is_dispatcher_lane_name(name: &str) -> bool {
     name == "dispatcher" || name.starts_with("frontdesk_")
 }
 
+const REMEMBER_PREFIXES: [&str; 6] = [
+    "记住：",
+    "记住:",
+    "请记住：",
+    "请记住:",
+    "Remember:",
+    "remember:",
+];
+const FORGET_PREFIXES: [&str; 6] = ["忘掉：", "忘掉:", "忘记：", "忘记:", "Forget:", "forget:"];
+
+fn has_memory_commands(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        REMEMBER_PREFIXES
+            .iter()
+            .chain(FORGET_PREFIXES.iter())
+            .any(|prefix| trimmed.starts_with(prefix))
+    })
+}
+
 pub(crate) async fn start_personal_run(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
@@ -386,6 +406,14 @@ pub(crate) async fn start_personal_run(
         }
     };
 
+    // Hold the scheduler claim lock across admission and local memory updates so
+    // an in-flight claim or the 500ms poll cannot claim the queued turn with stale memory.
+    let claim_guard = if apply_memory_commands && has_memory_commands(&req.content) {
+        Some(state.runtime_usage.lock_claims().await)
+    } else {
+        None
+    };
+
     let (task, created) = conversations::admit_requested_turn(
         &state,
         &session,
@@ -406,31 +434,25 @@ pub(crate) async fn start_personal_run(
     .await?;
 
     // Only newly admitted ordinary turns may update memory. Finish these
-    // updates before notifying the scheduler so the turn sees the new state.
+    // updates before releasing the claim lock and notifying the scheduler.
     let root = workspace_root(&state, &agent_id);
     if created && apply_memory_commands {
         let _ = ensure_workspace_dirs(&root);
         for line in req.content.lines() {
             let trimmed = line.trim();
-            for prefix in [
-                "记住：",
-                "记住:",
-                "请记住：",
-                "请记住:",
-                "Remember:",
-                "remember:",
-            ] {
+            for prefix in REMEMBER_PREFIXES {
                 if let Some(rest) = trimmed.strip_prefix(prefix) {
                     let _ = append_memory_fact(&root, rest, effective_source, None);
                 }
             }
-            for prefix in ["忘掉：", "忘掉:", "忘记：", "忘记:", "Forget:", "forget:"] {
+            for prefix in FORGET_PREFIXES {
                 if let Some(rest) = trimmed.strip_prefix(prefix) {
                     let _ = forget_memory_keyword(&root, rest);
                 }
             }
         }
     }
+    drop(claim_guard);
     state.scheduler_notify.notify_one();
 
     append_trace_event(
