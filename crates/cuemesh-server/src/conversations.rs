@@ -421,6 +421,20 @@ pub(super) async fn enqueue_requested_turn(
     admission: &cuemesh_persist::Admission,
     registration: Option<cuemesh_persist::user_tasks::Registration>,
 ) -> Result<TaskRecord, ServerError> {
+    let (task, _) = admit_requested_turn(state, session, request, admission, registration).await?;
+    state.scheduler_notify.notify_one();
+    Ok(task)
+}
+
+/// Admit a turn without waking the scheduler so callers can finish post-admission
+/// workspace updates (such as personal memory commands) before notifying workers.
+pub(super) async fn admit_requested_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+    registration: Option<cuemesh_persist::user_tasks::Registration>,
+) -> Result<(TaskRecord, bool), ServerError> {
     let key = request.key;
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission)
         .await?
@@ -445,7 +459,7 @@ pub(super) async fn enqueue_requested_turn(
                 )
                 .await?
             {
-                return Ok(task);
+                return Ok((task, false));
             }
         }
         return Err(err);
@@ -471,7 +485,7 @@ pub(super) async fn enqueue_requested_turn(
                 )
                 .await?
             {
-                return Ok(task);
+                return Ok((task, false));
             }
         }
         return Err(error);
@@ -494,8 +508,7 @@ pub(super) async fn enqueue_requested_turn(
             )
             .await?;
     }
-    state.scheduler_notify.notify_one();
-    Ok(task)
+    Ok((task, created))
 }
 
 impl PreparedTurn {
@@ -781,9 +794,11 @@ async fn encode_turn(
                     .options
                     .encode_with_skills(entrypoint, &allowed_skills)?
             };
-            let bound_project_dir = if request.source == cuemesh_persist::coding_thread::SOURCE {
-                // The coding endpoint pins its explicit project before enqueue,
-                // independent of the origin session's mutable selection.
+            let bound_project_dir = if request.options.execution.is_some()
+                || request.source == cuemesh_persist::coding_thread::SOURCE
+            {
+                // Coding threads pin their explicit project before enqueue, and
+                // selected text turns receive no workspace grant or project pin.
                 None
             } else {
                 let workspace = state

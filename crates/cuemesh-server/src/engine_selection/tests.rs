@@ -1256,3 +1256,56 @@ async fn restricted_history_omits_untrusted_payloads_and_never_replays_from_anot
     assert_eq!(f.run(&queued).await["status"], "completed");
     assert_eq!(f.captured().last().unwrap()["text"], json!(["separate"]));
 }
+
+#[tokio::test]
+async fn claude_definitive_error_fails_turn_without_reconciliation() {
+    let f = Fixture::new().await;
+    std::fs::write(f.root.path().join("scenario"), "provider_error").unwrap();
+    let body = f.body(SESSION, "claude-code", "none", "fail cleanly").await;
+    let first = f.send(&body, "fail").await;
+    let run = f.run(&first).await;
+    assert_eq!(run["status"], "failed");
+    assert_eq!(run["needs_reconciliation"], false);
+    let events = f.state.store.event_page(SESSION, None, -1).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "prompt.provider_failed"));
+
+    std::fs::remove_file(f.root.path().join("scenario")).unwrap();
+    let body = f.body(SESSION, "claude-code", "none", "recover").await;
+    let second = f.send(&body, "recover").await;
+    assert_eq!(f.run(&second).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
+    let f = Fixture::new().await;
+    let project_dir = f.root.path().join("active-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    f.state
+        .store
+        .upsert_session(&SessionRecord {
+            id: "unbound".into(),
+            agent_id: AGENT.into(),
+            status: "open".into(),
+            created_at: now(),
+            updated_at: now(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let body = f
+        .body("unbound", "claude-code", "none", "no workspace pin")
+        .await;
+    let (status, queued) = f.request("sessions/unbound/runs", Some(body), "pin").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(f.run(&queued).await["status"], "completed");
+    let task = f
+        .state
+        .store
+        .get_task(queued["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.execution_dir, None);
+}

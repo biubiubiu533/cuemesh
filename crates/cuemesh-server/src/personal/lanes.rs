@@ -386,7 +386,7 @@ pub(crate) async fn start_personal_run(
         }
     };
 
-    let task = conversations::enqueue_requested_turn(
+    let (task, created) = conversations::admit_requested_turn(
         &state,
         &session,
         TurnRequest {
@@ -405,10 +405,10 @@ pub(crate) async fn start_personal_run(
     )
     .await?;
 
-    // Only admitted ordinary turns may update memory. A refused follow-up
-    // or a replay must not persist instructions from a prior quote.
+    // Only newly admitted ordinary turns may update memory. Finish these
+    // updates before notifying the scheduler so the turn sees the new state.
     let root = workspace_root(&state, &agent_id);
-    if apply_memory_commands {
+    if created && apply_memory_commands {
         let _ = ensure_workspace_dirs(&root);
         for line in req.content.lines() {
             let trimmed = line.trim();
@@ -431,6 +431,7 @@ pub(crate) async fn start_personal_run(
             }
         }
     }
+    state.scheduler_notify.notify_one();
 
     append_trace_event(
         &root,
