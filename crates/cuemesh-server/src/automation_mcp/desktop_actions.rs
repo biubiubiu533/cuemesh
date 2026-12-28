@@ -227,7 +227,7 @@ async fn dispatch_targeted(
         .harness
         .kernel
         .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
-        .map_err(crate::harness_runtime::map_harness_error)?;
+        .map_err(crate::map_harness_error)?;
     let client = target(scope, action)?;
     let art_request = (action == home_art::ACTION).then(|| params.clone());
     let receipt = scope
@@ -242,7 +242,7 @@ async fn dispatch_targeted(
         .harness
         .kernel
         .verify_provider_binding(&binding)
-        .map_err(crate::harness_runtime::map_harness_error)?;
+        .map_err(crate::map_harness_error)?;
     if target(scope, action)? != client || receipt.action != action {
         return Err(ServerError::Forbidden);
     }
@@ -315,10 +315,10 @@ pub(super) async fn extension(scope: &Scope, args: Value) -> Result<Value, Serve
     let kernel = &scope.state.harness.kernel;
     let surface = kernel
         .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
-        .map_err(crate::harness_runtime::map_harness_error)?;
+        .map_err(crate::map_harness_error)?;
     let provider = kernel
         .bind_provider(registration.catalog.provider())
-        .map_err(crate::harness_runtime::map_harness_error)?;
+        .map_err(crate::map_harness_error)?;
     if provider.provider_id() != registration.catalog.provider() {
         return Err(ServerError::Forbidden);
     }
@@ -355,10 +355,10 @@ pub(super) async fn extension(scope: &Scope, args: Value) -> Result<Value, Serve
     scope.check_project_action(TOOL).await?;
     kernel
         .verify_provider_binding(&surface)
-        .map_err(crate::harness_runtime::map_harness_error)?;
+        .map_err(crate::map_harness_error)?;
     kernel
         .verify_provider_binding(&provider)
-        .map_err(crate::harness_runtime::map_harness_error)?;
+        .map_err(crate::map_harness_error)?;
     if !scope
         .state
         .surface_bridge

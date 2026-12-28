@@ -125,7 +125,7 @@ impl Scope {
                 .harness
                 .kernel
                 .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
-                .map_err(crate::harness_runtime::map_harness_error)?;
+                .map_err(crate::map_harness_error)?;
         }
         if name == "surface_actions" {
             let registration = self
@@ -151,7 +151,7 @@ impl Scope {
             }
             kernel
                 .bind_provider(provider)
-                .map_err(crate::harness_runtime::map_harness_error)?;
+                .map_err(crate::map_harness_error)?;
         }
         Ok(())
     }

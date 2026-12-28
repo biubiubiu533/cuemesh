@@ -1654,6 +1654,24 @@ pub enum ServerError {
     NotFound(String),
 }
 
+pub(crate) fn map_harness_error(err: cuemesh_core::harness::HarnessError) -> ServerError {
+    use cuemesh_core::harness::HarnessError;
+    match err {
+        HarnessError::PluginNotFound(id) => ServerError::NotFound(format!("harness plugin {id}")),
+        HarnessError::InvalidPluginId(msg) => ServerError::InvalidRequest(msg),
+        HarnessError::EmptyPluginName => {
+            ServerError::InvalidRequest("plugin name cannot be empty".into())
+        }
+        HarnessError::SeamUnavailable(seam) => {
+            ServerError::Unavailable(format!("no enabled provider for seam: {seam}"))
+        }
+        HarnessError::StaleSeamBinding(seam) => {
+            ServerError::Conflict(format!("seam binding is no longer current: {seam}"))
+        }
+        HarnessError::LockPoisoned => ServerError::Unavailable("harness lock poisoned".into()),
+    }
+}
+
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = match &self {

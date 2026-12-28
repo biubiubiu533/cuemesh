@@ -11,11 +11,11 @@
 //! or `run_approvals.rs` (dynamic ACP permissions) — complements them cleanly under `/api/v1/harness/*`.
 
 use crate::accounts::{self, ScopedState};
-use crate::{AppState, ServerError};
+use crate::{map_harness_error, AppState, ServerError};
 use axum::extract::{Path, Query};
 use axum::routing::{get, patch};
 use axum::{Extension, Json, Router};
-use cuemesh_core::harness::{HarnessError, HarnessKernel, HarnessPluginSpec};
+use cuemesh_core::harness::{HarnessKernel, HarnessPluginSpec};
 use cuemesh_core::platform::{
     AuditOutcome, DccCapabilityProfile, DccCapabilityRegistry, DccToolBinding, MemoryAuditSink,
     PolicyConfig, PolicyEngine, Principal,
@@ -247,23 +247,6 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/api/v1/harness/audit", get(get_audit))
         .route("/api/v1/harness/dcc-profiles", get(list_dcc_profiles))
-}
-
-pub(crate) fn map_harness_error(err: HarnessError) -> ServerError {
-    match err {
-        HarnessError::PluginNotFound(id) => ServerError::NotFound(format!("harness plugin {id}")),
-        HarnessError::InvalidPluginId(msg) => ServerError::InvalidRequest(msg),
-        HarnessError::EmptyPluginName => {
-            ServerError::InvalidRequest("plugin name cannot be empty".into())
-        }
-        HarnessError::SeamUnavailable(seam) => {
-            ServerError::Unavailable(format!("no enabled provider for seam: {seam}"))
-        }
-        HarnessError::StaleSeamBinding(seam) => {
-            ServerError::Conflict(format!("seam binding is no longer current: {seam}"))
-        }
-        HarnessError::LockPoisoned => ServerError::Unavailable("harness lock poisoned".into()),
-    }
 }
 
 async fn get_topology(ScopedState(state): ScopedState) -> Json<Value> {
