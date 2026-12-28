@@ -50,7 +50,17 @@ Measured `tools/list` schema budgets (verified by `crates/cuemesh-server/tests/s
 | `POST /mcp/super-agent` | Accepts a single JSON-RPC 2.0 object or a JSON-RPC batch array. Replies with `200 OK`, `Cache-Control: no-store`, and `mcp-session-id`. Pure notifications return `202 Accepted`. Returns `503 Service Unavailable` when the `mcp-server` harness plugin is disabled. |
 | `DELETE /mcp/super-agent` | Returns `204 No Content`. |
 
-Supported `initialize.protocolVersion` values: `2024-11-05`, `2025-03-26` (default), `2025-06-18`, `2025-11-25`.
+Supported `initialize.protocolVersion` values (ordered newest-first): `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` (default), `2024-11-05`.
+
+### 2.2.1 MCP `2026-07-28` Discovery & Version Validation
+
+Both `/mcp/super-agent` and legacy `/mcp` support MCP `2026-07-28` while preserving full backward compatibility for `2024-11-05`–`2025-11-25`:
+
+- **`server/discover`**: Returns `resultType: "complete"`, `supportedVersions` (`["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]`), `capabilities`, `serverInfo`, `instructions`, `ttlMs: 0`, and `cacheScope: "private"` (because active plugins and skills are dynamic and account-scoped). Gated by the same `mcp-server` harness check and `ScopedState` auth middleware as other RPC calls.
+- **`resultType` discriminator**: Responses negotiated as `2026-07-28` (via `initialize.protocolVersion`, `MCP-Protocol-Version` header, or `params._meta["io.modelcontextprotocol/protocolVersion"]`) include `resultType: "complete"` on every successful JSON-RPC result object. Earlier revisions (`2024-11-05`–`2025-11-25`) omit `resultType` unchanged.
+- **Version validation errors**:
+  - `-32020`: `MCP-Protocol-Version` header disagrees with `params._meta["io.modelcontextprotocol/protocolVersion"]` (or with `initialize.protocolVersion`).
+  - `-32022`: Unsupported `MCP-Protocol-Version` header or `_meta["io.modelcontextprotocol/protocolVersion"]`, with `error.data.supported` listing the supported revisions.
 
 On `initialize`, the server MUST return:
 - `serverInfo.name`: `"super-agent"`

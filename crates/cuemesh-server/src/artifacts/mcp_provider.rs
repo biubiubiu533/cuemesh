@@ -21,7 +21,230 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) const PROTOCOL_VERSION_2026_07_28: &str = "2026-07-28";
+pub(crate) const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    PROTOCOL_VERSION_2026_07_28,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+pub(crate) const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+pub(crate) const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+pub(crate) const ERR_HEADER_MISMATCH: i64 = -32020;
+pub(crate) const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+pub(crate) fn supported_protocol_version(version: &str) -> Option<&'static str> {
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == version)
+}
+
+pub(crate) fn resolve_request_protocol_version(
+    method: &str,
+    headers: &HeaderMap,
+    params: &Value,
+) -> Result<Option<&'static str>, (i64, String, Option<Value>)> {
+    let header_version = match headers.get(PROTOCOL_VERSION_HEADER) {
+        Some(raw) => {
+            let value = raw
+                .to_str()
+                .map(str::trim)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    (
+                        ERR_UNSUPPORTED_PROTOCOL_VERSION,
+                        "Unsupported MCP-Protocol-Version header".to_string(),
+                        Some(json!({ "supported": SUPPORTED_PROTOCOL_VERSIONS })),
+                    )
+                })?;
+            let matched = supported_protocol_version(value).ok_or_else(|| {
+                (
+                    ERR_UNSUPPORTED_PROTOCOL_VERSION,
+                    format!("Unsupported MCP protocol version: {value}"),
+                    Some(json!({ "supported": SUPPORTED_PROTOCOL_VERSIONS })),
+                )
+            })?;
+            Some(matched)
+        }
+        None => None,
+    };
+
+    let meta_version = match params
+        .get("_meta")
+        .and_then(|m| m.get(PROTOCOL_VERSION_META_KEY))
+    {
+        Some(raw) => {
+            let value = raw.as_str().map(str::trim).ok_or_else(|| {
+                (
+                    ERR_UNSUPPORTED_PROTOCOL_VERSION,
+                    format!("Unsupported _meta[{PROTOCOL_VERSION_META_KEY}] value"),
+                    Some(json!({ "supported": SUPPORTED_PROTOCOL_VERSIONS })),
+                )
+            })?;
+            let matched = supported_protocol_version(value).ok_or_else(|| {
+                (
+                    ERR_UNSUPPORTED_PROTOCOL_VERSION,
+                    format!("Unsupported MCP protocol version: {value}"),
+                    Some(json!({ "supported": SUPPORTED_PROTOCOL_VERSIONS })),
+                )
+            })?;
+            Some(matched)
+        }
+        None => None,
+    };
+
+    if let (Some(hv), Some(mv)) = (header_version, meta_version) {
+        if hv != mv {
+            return Err((
+                ERR_HEADER_MISMATCH,
+                format!(
+                    "MCP-Protocol-Version header '{hv}' does not match _meta['{PROTOCOL_VERSION_META_KEY}'] '{mv}'"
+                ),
+                Some(json!({ "header": hv, "meta": mv })),
+            ));
+        }
+    }
+
+    if method == "initialize" {
+        if let Some(init_ver) = params.get("protocolVersion").and_then(Value::as_str) {
+            if let Some(hv) = header_version {
+                if hv != init_ver {
+                    return Err((
+                        ERR_HEADER_MISMATCH,
+                        format!(
+                            "MCP-Protocol-Version header '{hv}' does not match initialize protocolVersion '{init_ver}'"
+                        ),
+                        Some(json!({ "header": hv, "protocolVersion": init_ver })),
+                    ));
+                }
+            }
+            if let Some(mv) = meta_version {
+                if mv != init_ver {
+                    return Err((
+                        ERR_HEADER_MISMATCH,
+                        format!(
+                            "_meta['{PROTOCOL_VERSION_META_KEY}'] '{mv}' does not match initialize protocolVersion '{init_ver}'"
+                        ),
+                        Some(json!({ "meta": mv, "protocolVersion": init_ver })),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(header_version.or(meta_version))
+}
+
+pub(crate) fn negotiate_initialize_version(
+    params: &Value,
+    request_version: Option<&'static str>,
+) -> &'static str {
+    params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .and_then(supported_protocol_version)
+        .or(request_version)
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION)
+}
+
+pub(crate) fn with_result_type_if_2026(result: Value, version: Option<&str>) -> Value {
+    if version != Some(PROTOCOL_VERSION_2026_07_28) {
+        return result;
+    }
+    let mut result = result;
+    if let Some(obj) = result.as_object_mut() {
+        obj.entry("resultType").or_insert_with(|| json!("complete"));
+    }
+    result
+}
+
+pub(crate) fn build_server_capabilities(state: &AppState) -> Value {
+    let mcp_cfg = state
+        .harness
+        .kernel
+        .plugin_config("mcp-server")
+        .unwrap_or_default();
+    let skills_enabled = state.harness.kernel.is_enabled("skills-provider")
+        && mcp_cfg["skills_extension"].as_bool().unwrap_or(true);
+    let directory_read = state
+        .harness
+        .kernel
+        .plugin_config("skills-provider")
+        .and_then(|c| c["directory_read"].as_bool())
+        .unwrap_or(true);
+    let list_changed = mcp_cfg["tools_list_changed"].as_bool().unwrap_or(true);
+    let mut capabilities = json!({
+        "tools": { "listChanged": list_changed },
+        "resources": {},
+        "completions": {},
+    });
+    if skills_enabled {
+        capabilities["extensions"] = json!({
+            mcp_skills::SKILLS_EXTENSION_ID: {
+                "directoryRead": directory_read
+            }
+        });
+    }
+    capabilities
+}
+
+pub(crate) fn build_discover_result(
+    server_name: &str,
+    instructions: &str,
+    capabilities: Value,
+) -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+        "capabilities": capabilities,
+        "serverInfo": {
+            "name": server_name,
+            "version": env!("CARGO_PKG_VERSION")
+        },
+        "instructions": instructions,
+        "ttlMs": 0,
+        "cacheScope": "private"
+    })
+}
+
+fn legacy_server_identity(state: &AppState) -> (&'static str, String) {
+    let include_artifacts = mcp_group_enabled(state, "artifacts");
+    let include_dcc =
+        mcp_group_enabled(state, "dcc") && state.harness.kernel.is_enabled("dcc-capabilities");
+    let include_surface = mcp_group_enabled(state, "surface");
+    let server_name = if include_artifacts {
+        "cuemesh-artifacts"
+    } else {
+        "cuemesh"
+    };
+    let mut extra_tools = Vec::new();
+    if include_dcc {
+        extra_tools
+            .push("`cuemesh_dcc` for progressive live DCC discovery/search/invocation & workflows");
+    }
+    if include_surface {
+        extra_tools.push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
+    }
+    let extra_suffix = if extra_tools.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", extra_tools.join("; "))
+    };
+    let instructions = if include_artifacts {
+        format!(
+            "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, `cuemesh_feed` for subscribed hot topics/feeds/inbox/watchers/hot memory, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution{extra_suffix}."
+        )
+    } else {
+        format!(
+            "CueMesh Super Agent MCP: Use `skills/list`, `skills/get`, `resources/list`, and `resources/read` for progressive skill & feed disclosure; `cuemesh_discover` to inspect the full ecosystem (agents, DCCs, Desktop surface, skills, evolution); `cuemesh_feed` for subscribed hot topics, feeds, inbox, watchers, and hot memory; `memory_search`/`memory_read` for historical memory; `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for multi-agent orchestration and Gear evolution{extra_suffix}."
+        )
+    };
+    (server_name, instructions)
+}
 
 pub async fn handle_mcp_delete() -> StatusCode {
     StatusCode::NO_CONTENT
@@ -133,120 +356,80 @@ async fn dispatch_rpc_item(
         }
     }
 
+    let request_version = match resolve_request_protocol_version(method, headers, &params) {
+        Ok(version) => version,
+        Err((code, message, data)) => {
+            return Some(json_rpc_error_with_data(id, code, &message, data));
+        }
+    };
+
     Some(match method {
         "initialize" => {
-            let version = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .filter(|v| {
-                    matches!(
-                        *v,
-                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                    )
-                })
-                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            let mcp_cfg = state
-                .harness
-                .kernel
-                .plugin_config("mcp-server")
-                .unwrap_or_default();
-            let skills_enabled = state.harness.kernel.is_enabled("skills-provider")
-                && mcp_cfg["skills_extension"].as_bool().unwrap_or(true);
-            let directory_read = state
-                .harness
-                .kernel
-                .plugin_config("skills-provider")
-                .and_then(|c| c["directory_read"].as_bool())
-                .unwrap_or(true);
-            let list_changed = mcp_cfg["tools_list_changed"].as_bool().unwrap_or(true);
-            let mut capabilities = json!({
-                "tools": { "listChanged": list_changed },
-                "resources": {},
-                "completions": {},
-            });
-            if skills_enabled {
-                capabilities["extensions"] = json!({
-                    mcp_skills::SKILLS_EXTENSION_ID: {
-                        "directoryRead": directory_read
-                    }
-                });
-            }
-            let include_artifacts = mcp_group_enabled(state, "artifacts");
-            let include_dcc = mcp_group_enabled(state, "dcc")
-                && state.harness.kernel.is_enabled("dcc-capabilities");
-            let include_surface = mcp_group_enabled(state, "surface");
-            let server_name = if include_artifacts {
-                "cuemesh-artifacts"
-            } else {
-                "cuemesh"
-            };
-            let mut extra_tools = Vec::new();
-            if include_dcc {
-                extra_tools.push("`cuemesh_dcc` for progressive live DCC discovery/search/invocation & workflows");
-            }
-            if include_surface {
-                extra_tools
-                    .push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
-            }
-            let extra_suffix = if extra_tools.is_empty() {
-                String::new()
-            } else {
-                format!("; {}", extra_tools.join("; "))
-            };
-            let instructions = if include_artifacts {
-                format!(
-                    "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, `cuemesh_feed` for subscribed hot topics/feeds/inbox/watchers/hot memory, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution{extra_suffix}."
-                )
-            } else {
-                format!(
-                    "CueMesh Super Agent MCP: Use `skills/list`, `skills/get`, `resources/list`, and `resources/read` for progressive skill & feed disclosure; `cuemesh_discover` to inspect the full ecosystem (agents, DCCs, Desktop surface, skills, evolution); `cuemesh_feed` for subscribed hot topics, feeds, inbox, watchers, and hot memory; `memory_search`/`memory_read` for historical memory; `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for multi-agent orchestration and Gear evolution{extra_suffix}."
-                )
-            };
+            let version = negotiate_initialize_version(&params, request_version);
+            let capabilities = build_server_capabilities(state);
+            let (server_name, instructions) = legacy_server_identity(state);
             json_rpc_ok_value(
                 id,
-                json!({
-                    "protocolVersion": version,
-                    "serverInfo": {
-                        "name": server_name,
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": instructions,
-                    "capabilities": capabilities
-                }),
+                with_result_type_if_2026(
+                    json!({
+                        "protocolVersion": version,
+                        "serverInfo": {
+                            "name": server_name,
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": instructions,
+                        "capabilities": capabilities
+                    }),
+                    Some(version),
+                ),
             )
         }
-        "ping" => json_rpc_ok_value(id, json!({})),
-        "tools/list" => json_rpc_ok_value(id, json!({ "tools": mcp_tool_descriptors_for(state) })),
+        "server/discover" => {
+            let capabilities = build_server_capabilities(state);
+            let (server_name, instructions) = legacy_server_identity(state);
+            json_rpc_ok_value(
+                id,
+                build_discover_result(server_name, &instructions, capabilities),
+            )
+        }
+        "ping" => json_rpc_ok_value(id, with_result_type_if_2026(json!({}), request_version)),
+        "tools/list" => json_rpc_ok_value(
+            id,
+            with_result_type_if_2026(
+                json!({ "tools": mcp_tool_descriptors_for(state) }),
+                request_version,
+            ),
+        ),
         "skills/list" => match mcp_skills::handle_skills_list(state, &params).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "skills/get" => match mcp_skills::handle_skills_get(state, &params).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/list" => match mcp_skills::handle_resources_list(state).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/templates/list" => {
             match mcp_skills::handle_resources_templates_list(state).await {
-                Ok(res) => json_rpc_ok_value(id, res),
+                Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
                 Err((code, msg)) => json_rpc_error_value(id, code, &msg),
             }
         }
         "completion/complete" => match mcp_skills::handle_completion_complete(state, &params).await
         {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/read" => match mcp_skills::handle_resources_read(state, &params).await {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await
         {
-            Ok(res) => json_rpc_ok_value(id, res),
+            Ok(res) => json_rpc_ok_value(id, with_result_type_if_2026(res, request_version)),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
         "tools/call" => {
@@ -260,7 +443,10 @@ async fn dispatch_rpc_item(
             if !mcp_tool_enabled(state, name) {
                 return Some(json_rpc_ok_value(
                     id,
-                    tool_error_payload("tool disabled by the active harness profile"),
+                    with_result_type_if_2026(
+                        tool_error_payload("tool disabled by the active harness profile"),
+                        request_version,
+                    ),
                 ));
             }
             let args = params
@@ -268,8 +454,14 @@ async fn dispatch_rpc_item(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match dispatch_tool(state, principal, headers, base_url, name, args).await {
-                Ok(payload) => json_rpc_ok_value(id, tool_success_payload(payload)),
-                Err(err) => json_rpc_ok_value(id, tool_error_payload(&err)),
+                Ok(payload) => json_rpc_ok_value(
+                    id,
+                    with_result_type_if_2026(tool_success_payload(payload), request_version),
+                ),
+                Err(err) => json_rpc_ok_value(
+                    id,
+                    with_result_type_if_2026(tool_error_payload(&err), request_version),
+                ),
             }
         }
         _ => json_rpc_error_value(id, -32601, &format!("Method not found: {method}")),
@@ -285,13 +477,26 @@ pub(crate) fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
 }
 
 pub(crate) fn json_rpc_error_value(id: Option<Value>, code: i64, message: &str) -> Value {
+    json_rpc_error_with_data(id, code, message, None)
+}
+
+pub(crate) fn json_rpc_error_with_data(
+    id: Option<Value>,
+    code: i64,
+    message: &str,
+    data: Option<Value>,
+) -> Value {
+    let mut error = json!({
+        "code": code,
+        "message": message
+    });
+    if let Some(data) = data {
+        error["data"] = data;
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
-        "error": {
-            "code": code,
-            "message": message
-        }
+        "error": error
     })
 }
 

@@ -5,6 +5,7 @@ use std::time::Instant;
 
 const MIME: &str = "text/html;profile=mcp-app";
 const VERSION: &str = "2025-11-25";
+const SUPPORTED_VERSIONS: &[&str] = &["2026-07-28", VERSION, "2025-06-18", "2025-03-26"];
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const APP_LIFETIME: Duration = Duration::from_secs(20 * 60);
 
@@ -254,7 +255,7 @@ impl Connection {
         })).await?;
         connection.version = result["protocolVersion"]
             .as_str()
-            .filter(|version| matches!(*version, VERSION | "2025-06-18" | "2025-03-26"))
+            .filter(|version| SUPPORTED_VERSIONS.contains(version))
             .ok_or_else(|| upstream("Unsupported MCP protocol version"))?
             .into();
         connection.session = session;

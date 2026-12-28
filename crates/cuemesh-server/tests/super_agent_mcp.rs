@@ -681,3 +681,196 @@ async fn super_agent_mcp_profile_tool_gating_and_default_profile_budget() {
     assert_eq!(headless_tools.len(), 6);
     assert!(!headless_tools.iter().any(|t| t["name"] == "sa_dcc"));
 }
+
+async fn rpc_raw(
+    app: &axum::Router,
+    endpoint: &str,
+    headers: &[(&str, &str)],
+    method: &str,
+    params: Value,
+) -> Value {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(endpoint)
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params
+    });
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_2026_07_28_discover_negotiation_and_validation() {
+    let (app, _dir) = build_app_with_profile("default").await;
+    let expected_versions = json!([
+        "2026-07-28",
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05"
+    ]);
+
+    for (endpoint, expected_name) in [
+        ("/mcp/super-agent", "super-agent"),
+        ("/mcp", "cuemesh-artifacts"),
+    ] {
+        // 1. server/discover returns complete metadata, private scope, and zero TTL.
+        let disc = rpc_raw(&app, endpoint, &[], "server/discover", json!({})).await;
+        assert!(
+            disc.get("error").is_none(),
+            "discover error on {endpoint}: {disc}"
+        );
+        let d = &disc["result"];
+        assert_eq!(d["resultType"], json!("complete"));
+        assert_eq!(d["supportedVersions"], expected_versions);
+        assert_eq!(d["ttlMs"], json!(0));
+        assert_eq!(d["cacheScope"], json!("private"));
+        assert_eq!(d["serverInfo"]["name"], json!(expected_name));
+        assert!(d["instructions"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(d["capabilities"]["tools"].is_object());
+        assert!(d["capabilities"]["resources"].is_object());
+        assert!(d["capabilities"]["completions"].is_object());
+
+        // 2. initialize with 2026-07-28 negotiates 2026-07-28 and attaches resultType.
+        let init_2026 = rpc_raw(
+            &app,
+            endpoint,
+            &[],
+            "initialize",
+            json!({ "protocolVersion": "2026-07-28" }),
+        )
+        .await;
+        assert_eq!(init_2026["result"]["protocolVersion"], json!("2026-07-28"));
+        assert_eq!(init_2026["result"]["resultType"], json!("complete"));
+
+        // 3. Subsequent 2026-07-28 calls via header or _meta include resultType: "complete".
+        let ping_hdr = rpc_raw(
+            &app,
+            endpoint,
+            &[("MCP-Protocol-Version", "2026-07-28")],
+            "ping",
+            json!({}),
+        )
+        .await;
+        assert_eq!(ping_hdr["result"]["resultType"], json!("complete"));
+
+        let list_meta = rpc_raw(
+            &app,
+            endpoint,
+            &[],
+            "tools/list",
+            json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }),
+        )
+        .await;
+        assert_eq!(list_meta["result"]["resultType"], json!("complete"));
+        assert!(list_meta["result"]["tools"].is_array());
+
+        let tool_name = if endpoint == "/mcp/super-agent" {
+            "sa_discover"
+        } else {
+            "cuemesh_discover"
+        };
+        let call_hdr = rpc_raw(
+            &app,
+            endpoint,
+            &[("MCP-Protocol-Version", "2026-07-28")],
+            "tools/call",
+            json!({ "name": tool_name, "arguments": {} }),
+        )
+        .await;
+        assert_eq!(call_hdr["result"]["resultType"], json!("complete"));
+        assert_eq!(call_hdr["result"]["isError"], json!(false));
+
+        // 4. Legacy revisions omit resultType (backward compatibility).
+        for legacy in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let init_legacy = rpc_raw(
+                &app,
+                endpoint,
+                &[],
+                "initialize",
+                json!({ "protocolVersion": legacy }),
+            )
+            .await;
+            assert_eq!(init_legacy["result"]["protocolVersion"], json!(legacy));
+            assert!(
+                init_legacy["result"].get("resultType").is_none(),
+                "legacy {legacy} initialize on {endpoint} must omit resultType"
+            );
+
+            let ping_legacy = rpc_raw(
+                &app,
+                endpoint,
+                &[("MCP-Protocol-Version", legacy)],
+                "ping",
+                json!({}),
+            )
+            .await;
+            assert!(
+                ping_legacy["result"].get("resultType").is_none(),
+                "legacy {legacy} ping on {endpoint} must omit resultType"
+            );
+        }
+
+        // 5. Header/body mismatch returns JSON-RPC -32020.
+        let mismatch = rpc_raw(
+            &app,
+            endpoint,
+            &[("MCP-Protocol-Version", "2026-07-28")],
+            "ping",
+            json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-11-25" } }),
+        )
+        .await;
+        assert_eq!(mismatch["error"]["code"], json!(-32020));
+
+        let init_mismatch = rpc_raw(
+            &app,
+            endpoint,
+            &[("MCP-Protocol-Version", "2026-07-28")],
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25" }),
+        )
+        .await;
+        assert_eq!(init_mismatch["error"]["code"], json!(-32020));
+
+        // 6. Unsupported protocol version returns JSON-RPC -32022 with data.supported.
+        let unsupported_hdr = rpc_raw(
+            &app,
+            endpoint,
+            &[("MCP-Protocol-Version", "2099-01-01")],
+            "ping",
+            json!({}),
+        )
+        .await;
+        assert_eq!(unsupported_hdr["error"]["code"], json!(-32022));
+        assert_eq!(
+            unsupported_hdr["error"]["data"]["supported"],
+            expected_versions
+        );
+
+        let unsupported_meta = rpc_raw(
+            &app,
+            endpoint,
+            &[],
+            "ping",
+            json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } }),
+        )
+        .await;
+        assert_eq!(unsupported_meta["error"]["code"], json!(-32022));
+        assert_eq!(
+            unsupported_meta["error"]["data"]["supported"],
+            expected_versions
+        );
+    }
+}
