@@ -79,7 +79,7 @@ pub fn publish(
         process_start_time: cuemesh_lifecycle::process_start_time(std::process::id()),
         takeover_api_version: (crate::takeover::supervised_locally(mode, bind, owner_pid)
             && std::env::var_os("CUEMESH_DAEMON_SCOPE").is_some())
-            .then(|| crate::takeover::TAKEOVER_API_VERSION.into()),
+        .then(|| crate::takeover::TAKEOVER_API_VERSION.into()),
     };
     write_private_json(path, &entry)?;
     Ok(Publication {
@@ -269,7 +269,12 @@ mod security_tests {
         assert_eq!(
             unsafe {
                 windows_sys::Win32::Security::SetFileSecurityW(
-                    active.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>().as_ptr(),
+                    active
+                        .as_os_str()
+                        .encode_wide()
+                        .chain([0])
+                        .collect::<Vec<_>>()
+                        .as_ptr(),
                     windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
                     descriptor,
                 )
@@ -281,6 +286,9 @@ mod security_tests {
         let before = file_dacl_descriptor(&active).unwrap();
         copy_file_dacl(&active, &staged).unwrap();
         let after = file_dacl_descriptor(&staged).unwrap();
-        assert_eq!(before, after, "staged binary must keep the active binary's DACL");
+        assert_eq!(
+            before, after,
+            "staged binary must keep the active binary's DACL"
+        );
     }
 }

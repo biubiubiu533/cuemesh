@@ -26,7 +26,9 @@ pub fn is_same_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool
         return false;
     }
     match expected_start_time {
-        Some(expected) => platform::process_start_time(pid).is_some_and(|actual| actual == expected),
+        Some(expected) => {
+            platform::process_start_time(pid).is_some_and(|actual| actual == expected)
+        }
         None => platform::is_alive(pid),
     }
 }
