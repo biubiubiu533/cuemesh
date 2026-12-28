@@ -63,6 +63,9 @@ pub(crate) async fn reconcile(
     }
     let (revision, mut entries) = load(store).await?;
     let mut dirty = false;
+    // Preserve client-supplied values before hydration so omitted reads do not
+    // masquerade as explicit acknowledgements for pending entries.
+    let incoming_reads: Vec<Option<bool>> = items.iter().map(|item| item.read).collect();
     // Hydrate all omitted values from the original map before processing any
     // new settled entries. A later insertion may evict an old settled entry,
     // but that must not make an earlier snapshot item become unknown.
@@ -73,12 +76,12 @@ pub(crate) async fn reconcile(
             }
         }
     }
-    for item in items {
+    for (item, incoming_read) in items.iter_mut().zip(incoming_reads) {
         if item.id.is_empty() {
             continue;
         }
         let previous = entries.get(&item.id);
-        match (previous, item.read) {
+        match (previous, incoming_read) {
             (Some(saved), None) => item.read = Some(saved.read),
             (Some(saved), Some(incoming)) if saved.pending && saved.read != incoming => {
                 // A duplicate pre-action snapshot is not an acknowledgement.

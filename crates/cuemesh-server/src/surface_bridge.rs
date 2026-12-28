@@ -951,9 +951,16 @@ fn sort_and_dedup_hotspots_with_discarded(
     items: &mut Vec<SurfaceHotspotItem>,
 ) -> Vec<SurfaceHotspotItem> {
     let mut deduped: Vec<SurfaceHotspotItem> = Vec::with_capacity(items.len());
-    let mut discarded = Vec::new();
+    // Retain original (id, read) observations before merges overwrite fields so
+    // discarded aliases can still acknowledge their pending marks.
+    let mut raw_observations = std::collections::BTreeSet::<(String, bool)>::new();
     for item in items.drain(..) {
         let id_key = item.id.trim().to_owned();
+        if !id_key.is_empty() {
+            if let Some(read) = item.read {
+                raw_observations.insert((id_key.clone(), read));
+            }
+        }
         let key = hotspot_dedup_key(&item);
         let matching: Vec<usize> = deduped
             .iter()
@@ -984,14 +991,24 @@ fn sort_and_dedup_hotspots_with_discarded(
             if idx < canonical_idx {
                 canonical_idx -= 1;
             }
-            discarded.push(other.clone());
             merge_hotspot_items(&mut deduped[canonical_idx], other);
-        }
-        if !id_key.is_empty() && deduped[canonical_idx].id.trim() != id_key {
-            discarded.push(item.clone());
         }
         merge_hotspot_items(&mut deduped[canonical_idx], item);
     }
+    let surviving_ids: std::collections::BTreeSet<&str> = deduped
+        .iter()
+        .map(|item| item.id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let discarded = raw_observations
+        .into_iter()
+        .filter(|(id, _)| !surviving_ids.contains(id.as_str()))
+        .map(|(id, read)| SurfaceHotspotItem {
+            id,
+            read: Some(read),
+            ..Default::default()
+        })
+        .collect();
     deduped.sort_by(|a, b| {
         let ta = a
             .published_at
@@ -2508,18 +2525,21 @@ agents:
         // Thread 2: credential-bearing IDs in snapshot sync must be rejected before persistence.
         let cred_err = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "story?token=placeholder".into(),
-                    title: "Bad ID".into(),
-                    read: Some(true),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "story?token=placeholder".into(),
+                        title: "Bad ID".into(),
+                        read: Some(true),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await;
         assert!(cred_err.is_err(), "credential-bearing id must be rejected");
         let (_, stored_after_reject) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
@@ -2532,20 +2552,23 @@ agents:
         // Thread 4: explicit mark matching cached settled value still records pending protection.
         state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "a".into(),
-                    title: "Story A".into(),
-                    link_url: Some("https://example.com/a".into()),
-                    published_at: Some("2026-12-27T12:00:00Z".into()),
-                    read: Some(true),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "a".into(),
+                        title: "Story A".into(),
+                        link_url: Some("https://example.com/a".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         state
@@ -2562,20 +2585,23 @@ agents:
         // A stale pre-action snapshot reporting false must NOT overwrite the pending true mark.
         let stale = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "a".into(),
-                    title: "Story A".into(),
-                    link_url: Some("https://example.com/a".into()),
-                    published_at: Some("2026-12-27T12:00:00Z".into()),
-                    read: Some(false),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "a".into(),
+                        title: "Story A".into(),
+                        link_url: Some("https://example.com/a".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(stale.hotspots[0].read, Some(true));
@@ -2584,30 +2610,33 @@ agents:
         // snapshot and persisted storage agree on the retained canonical item (`true`).
         let deduped = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![
-                    SurfaceHotspotItem {
-                        id: "a".into(),
-                        title: "Story A".into(),
-                        link_url: Some("https://example.com/a".into()),
-                        published_at: Some("2026-12-27T12:00:00Z".into()),
-                        read: Some(true),
-                        ..Default::default()
-                    },
-                    SurfaceHotspotItem {
-                        id: "a".into(),
-                        title: "Story A".into(),
-                        link_url: Some("https://example.com/a".into()),
-                        published_at: Some("2026-12-27T12:00:00Z".into()),
-                        read: Some(false),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }, None)
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![
+                        SurfaceHotspotItem {
+                            id: "a".into(),
+                            title: "Story A".into(),
+                            link_url: Some("https://example.com/a".into()),
+                            published_at: Some("2026-12-27T12:00:00Z".into()),
+                            read: Some(true),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "a".into(),
+                            title: "Story A".into(),
+                            link_url: Some("https://example.com/a".into()),
+                            published_at: Some("2026-12-27T12:00:00Z".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(deduped.hotspots.len(), 1);
@@ -2624,30 +2653,33 @@ agents:
 
         let synced = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![
-                    SurfaceHotspotItem {
-                        id: "shared-id".into(),
-                        title: "Story Shared".into(),
-                        link_url: Some("https://example.com/shared?ref=1".into()),
-                        published_at: Some("2026-12-27T12:00:00Z".into()),
-                        read: Some(true),
-                        ..Default::default()
-                    },
-                    SurfaceHotspotItem {
-                        id: "shared-id".into(),
-                        title: "Story Shared".into(),
-                        link_url: Some("https://example.com/shared?ref=2".into()),
-                        published_at: Some("2026-12-27T12:00:00Z".into()),
-                        read: Some(false),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }, None)
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![
+                        SurfaceHotspotItem {
+                            id: "shared-id".into(),
+                            title: "Story Shared".into(),
+                            link_url: Some("https://example.com/shared?ref=1".into()),
+                            published_at: Some("2026-12-27T12:00:00Z".into()),
+                            read: Some(true),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "shared-id".into(),
+                            title: "Story Shared".into(),
+                            link_url: Some("https://example.com/shared?ref=2".into()),
+                            published_at: Some("2026-12-27T12:00:00Z".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(synced.hotspots.len(), 1);
@@ -2692,20 +2724,23 @@ agents:
         // Stale snapshot with opposite value and alternate URL must not revert pending mark.
         let stale = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "shared-id".into(),
-                    title: "Story Shared".into(),
-                    link_url: Some("https://example.com/shared?ref=3".into()),
-                    published_at: Some("2026-12-27T12:00:00Z".into()),
-                    read: Some(true),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "shared-id".into(),
+                        title: "Story Shared".into(),
+                        link_url: Some("https://example.com/shared?ref=3".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(stale.hotspots.len(), 1);
@@ -2715,20 +2750,23 @@ agents:
         let restarted = make_hotspot_test_state(tmp.path()).await;
         let recovered = restarted
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                client_id: "dcc-mcp-desktop".into(),
-                app_name: "DCC Buddy Desktop".into(),
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "shared-id".into(),
-                    title: "Story Shared".into(),
-                    link_url: Some("https://example.com/shared?ref=2".into()),
-                    published_at: Some("2026-12-27T12:00:00Z".into()),
-                    read: None,
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    client_id: "dcc-mcp-desktop".into(),
+                    app_name: "DCC Buddy Desktop".into(),
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "shared-id".into(),
+                        title: "Story Shared".into(),
+                        link_url: Some("https://example.com/shared?ref=2".into()),
+                        published_at: Some("2026-12-27T12:00:00Z".into()),
+                        read: None,
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(recovered.hotspots.len(), 1);
@@ -2770,25 +2808,28 @@ agents:
 
         let hydrated = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                hotspots: vec![
-                    SurfaceHotspotItem {
-                        id: "newest".into(),
-                        title: "New item".into(),
-                        published_at: Some("2026-12-29T00:00:00Z".into()),
-                        read: Some(false),
-                        ..Default::default()
-                    },
-                    SurfaceHotspotItem {
-                        id: "oldest".into(),
-                        title: "Previously saved".into(),
-                        published_at: Some("2026-12-28T00:00:00Z".into()),
-                        read: None,
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }, None)
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![
+                        SurfaceHotspotItem {
+                            id: "newest".into(),
+                            title: "New item".into(),
+                            published_at: Some("2026-12-29T00:00:00Z".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "oldest".into(),
+                            title: "Previously saved".into(),
+                            published_at: Some("2026-12-28T00:00:00Z".into()),
+                            read: None,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .unwrap();
         let old = hydrated
@@ -2817,15 +2858,18 @@ agents:
             .unwrap();
         let full = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "unrecorded".into(),
-                    title: "Capacity limited".into(),
-                    read: Some(true),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "unrecorded".into(),
+                        title: "Capacity limited".into(),
+                        read: Some(true),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(full.hotspots[0].read, None);
@@ -2842,17 +2886,20 @@ agents:
         let state = make_hotspot_test_state(tmp.path()).await;
         state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                supported_actions: vec!["set_hotspot_read".into()],
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "pending-id".into(),
-                    title: "Pending item".into(),
-                    link_url: Some("https://example.com/shared".into()),
-                    read: Some(true),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "pending-id".into(),
+                        title: "Pending item".into(),
+                        link_url: Some("https://example.com/shared".into()),
+                        read: Some(true),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         state
@@ -2869,25 +2916,28 @@ agents:
 
         let merged = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                hotspots: vec![
-                    SurfaceHotspotItem {
-                        id: "canonical-id".into(),
-                        title: "Canonical item".into(),
-                        link_url: Some("https://example.com/shared".into()),
-                        read: Some(true),
-                        ..Default::default()
-                    },
-                    SurfaceHotspotItem {
-                        id: "pending-id".into(),
-                        title: "Pending item".into(),
-                        link_url: Some("https://example.com/shared".into()),
-                        read: Some(true),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }, None)
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![
+                        SurfaceHotspotItem {
+                            id: "canonical-id".into(),
+                            title: "Canonical item".into(),
+                            link_url: Some("https://example.com/shared".into()),
+                            read: Some(true),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "pending-id".into(),
+                            title: "Pending item".into(),
+                            link_url: Some("https://example.com/shared".into()),
+                            read: Some(true),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(merged.hotspots.len(), 1);
@@ -2897,43 +2947,229 @@ agents:
 
         let separate = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                hotspots: vec![
-                    SurfaceHotspotItem {
-                        id: "stable-id".into(),
-                        title: "Stable item".into(),
-                        link_url: Some("https://example.com/one".into()),
-                        read: Some(false),
-                        ..Default::default()
-                    },
-                    SurfaceHotspotItem {
-                        id: "other-id".into(),
-                        title: "Other item".into(),
-                        link_url: Some("https://example.com/two".into()),
-                        read: Some(true),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }, None)
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![
+                        SurfaceHotspotItem {
+                            id: "stable-id".into(),
+                            title: "Stable item".into(),
+                            link_url: Some("https://example.com/one".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "other-id".into(),
+                            title: "Other item".into(),
+                            link_url: Some("https://example.com/two".into()),
+                            read: Some(true),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(separate.hotspots.len(), 2);
         let merged_groups = state
             .surface_bridge
-            .sync_snapshot(SurfaceSnapshot {
-                hotspots: vec![SurfaceHotspotItem {
-                    id: "stable-id".into(),
-                    title: "Stable item".into(),
-                    link_url: Some("https://example.com/two".into()),
-                    read: Some(false),
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "stable-id".into(),
+                        title: "Stable item".into(),
+                        link_url: Some("https://example.com/two".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }, None)
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(merged_groups.hotspots.len(), 1);
         assert_eq!(merged_groups.hotspots[0].id, "stable-id");
+    }
+
+    #[tokio::test]
+    async fn pending_mark_survives_omitted_read_and_subsequent_stale_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+        state
+            .surface_bridge
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "pending-omit".into(),
+                        title: "Pending omitted read".into(),
+                        read: Some(false),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .surface_bridge
+            .dispatch(
+                "set_hotspot_read",
+                json!({ "id": "pending-omit", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let omitted = state
+            .surface_bridge
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "pending-omit".into(),
+                        title: "Pending omitted read".into(),
+                        read: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(omitted.hotspots[0].read, Some(true));
+        let (_, stored_after_omit) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored_after_omit["pending-omit"]["pending"], true);
+
+        let stale = state
+            .surface_bridge
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "pending-omit".into(),
+                        title: "Pending omitted read".into(),
+                        read: Some(false),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.hotspots[0].read, Some(true));
+        let (_, stored_after_stale) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored_after_stale["pending-omit"]["read"], true);
+        assert_eq!(stored_after_stale["pending-omit"]["pending"], true);
+
+        let acked = state
+            .surface_bridge
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "pending-omit".into(),
+                        title: "Pending omitted read".into(),
+                        read: Some(true),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(acked.hotspots[0].read, Some(true));
+        let (_, stored_after_ack) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored_after_ack["pending-omit"]["pending"], false);
+    }
+
+    #[tokio::test]
+    async fn group_merge_preserves_original_ack_observation_for_discarded_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_hotspot_test_state(tmp.path()).await;
+        state
+            .surface_bridge
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    supported_actions: vec!["set_hotspot_read".into()],
+                    hotspots: vec![SurfaceHotspotItem {
+                        id: "a".into(),
+                        title: "Alias item".into(),
+                        link_url: Some("https://example.com/1".into()),
+                        published_at: Some("2026-12-28T00:00:01Z".into()),
+                        read: Some(false),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .surface_bridge
+            .dispatch(
+                "set_hotspot_read",
+                json!({ "id": "a", "read": true }),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let merged = state
+            .surface_bridge
+            .sync_snapshot(
+                SurfaceSnapshot {
+                    hotspots: vec![
+                        SurfaceHotspotItem {
+                            id: "a".into(),
+                            title: "Alias older ack".into(),
+                            link_url: Some("https://example.com/1".into()),
+                            published_at: Some("2026-12-28T00:00:01Z".into()),
+                            read: Some(true),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "a".into(),
+                            title: "Alias newer overwrite".into(),
+                            link_url: Some("https://example.com/1".into()),
+                            published_at: Some("2026-12-28T00:00:02Z".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "b".into(),
+                            title: "Canonical initial".into(),
+                            link_url: Some("https://example.com/2".into()),
+                            published_at: Some("2026-12-28T00:00:01Z".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                        SurfaceHotspotItem {
+                            id: "b".into(),
+                            title: "Canonical merge".into(),
+                            link_url: Some("https://example.com/1".into()),
+                            published_at: Some("2026-12-28T00:00:03Z".into()),
+                            read: Some(false),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.hotspots.len(), 1);
+        assert_eq!(merged.hotspots[0].id, "b");
+        let (_, stored) = state.store.settings(hotspot_read_state::KEY).await.unwrap();
+        assert_eq!(stored["a"]["pending"], false);
     }
 }
