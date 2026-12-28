@@ -12,6 +12,10 @@ const OWNER: &str = "CUEMESH_LIFECYCLE_TEST_OWNER";
 
 fn helper_command(role: &str) -> std::process::Command {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    if matches!(role, "owner" | "watcher") {
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    }
     command
         .args(["helper", "--exact", "--nocapture", "--test-threads", "1"])
         .env(ROLE, role)
@@ -53,7 +57,14 @@ fn helper() {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                Owner::open(owner).unwrap().exited().unwrap().await;
+                let exited = Owner::open(owner).unwrap().exited().unwrap();
+                // Publish readiness only once the owner handle and wait thread exist.
+                let path = PathBuf::from(std::env::var_os(REPORT).unwrap());
+                std::fs::File::create(path.with_extension("ready")).unwrap();
+                // The watcher outlives its parent. Bound its lifetime on test failure.
+                tokio::time::timeout(Duration::from_secs(60), exited)
+                    .await
+                    .expect("owner watcher did not complete");
             });
             report("owner-exited");
         }
@@ -67,7 +78,11 @@ async fn read_report(path: &Path) -> String {
         if let Ok(value) = std::fs::read_to_string(path) {
             return value;
         }
-        assert!(Instant::now() < deadline, "helper did not report");
+        assert!(
+            Instant::now() < deadline,
+            "helper did not report {}",
+            path.display()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -126,14 +141,22 @@ async fn descendants_of_an_exited_root_are_stopped_when_it_is_reaped() {
 async fn an_owner_exit_is_observed() {
     let folder = tempfile::tempdir().unwrap();
     let report = folder.path().join("owner.state");
-    let mut owner = helper_command("owner")
+    let mut owner = tokio::process::Command::from(helper_command("owner"))
         .env(REPORT, &report)
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    // Let the watcher open its owner before the owner exits.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    owner.kill().unwrap();
-    owner.wait().unwrap();
+    let ready = report.with_extension("ready");
+    tokio::select! {
+        _ = read_report(&ready) => {}
+        status = owner.wait() => panic!("owner exited before the watcher was ready: {status:?}"),
+    }
+    assert!(
+        !report.exists(),
+        "watcher reported an exit before owner shutdown"
+    );
+    // Kill only the owned parent. Its watcher must observe the exit independently.
+    owner.kill().await.unwrap();
     assert_eq!(read_report(&report).await, "owner-exited");
 }
 

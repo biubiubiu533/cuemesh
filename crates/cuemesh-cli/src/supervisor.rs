@@ -86,6 +86,8 @@ pub struct SupervisorState {
     pub owner_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_started_at: Option<u64>,
     #[serde(default)]
     pub restarts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +147,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         started_at: chrono::Utc::now().to_rfc3339(),
         owner_pid: owner.as_ref().map(cuemesh_lifecycle::Owner::pid),
         worker_pid: None,
+        worker_started_at: None,
         restarts: 0,
         last_exit: None,
     };
@@ -190,6 +193,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         };
         let worker_pid = worker.id().unwrap_or_default();
         state.worker_pid = Some(worker_pid);
+        state.worker_started_at = cuemesh_lifecycle::process_start_time(worker_pid);
         state.save(&args.state_file)?;
         let started = Instant::now();
         let mut ready = false;
@@ -255,6 +259,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
             backoff.next(started.elapsed())
         };
         state.worker_pid = None;
+        state.worker_started_at = None;
         state.last_exit = Some(WorkerExit {
             code: status.code(),
             at: chrono::Utc::now().to_rfc3339(),

@@ -8,6 +8,31 @@ pub fn is_alive(pid: u32) -> bool {
     pid != 0 && platform::is_alive(pid)
 }
 
+/// An OS-specific process creation timestamp used only to detect PID reuse.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    platform::process_start_time(pid)
+}
+
+/// Whether `pid` is alive and still matches `expected_start_time` when known.
+///
+/// If `expected_start_time` is `Some` and the running process reports a
+/// different start time, the OS reused `pid` for another process and this
+/// returns `false`.
+pub fn is_same_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    match expected_start_time {
+        Some(expected) => {
+            platform::process_start_time(pid).is_some_and(|actual| actual == expected)
+        }
+        None => platform::is_alive(pid),
+    }
+}
+
 /// Ask `pid` to exit.
 ///
 /// Unix sends `SIGTERM`, which CueMesh handles as a graceful shutdown.
@@ -93,6 +118,15 @@ mod platform {
         }
     }
 
+    pub(super) fn process_start_time(pid: u32) -> Option<u64> {
+        let process = open(pid, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        // SAFETY: the handle grants SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+            return None;
+        }
+        creation_time(process.0).ok()
+    }
+
     pub(super) fn request_exit(pid: u32) -> io::Result<()> {
         force_exit(pid)
     }
@@ -163,6 +197,19 @@ mod platform {
         // SAFETY: signal 0 only checks for existence and permission.
         let found = unsafe { libc::kill(pid, 0) } == 0;
         found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn process_start_time(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(") ")?.1;
+        // Field 22 in /proc/<pid>/stat is index 19 after ") ".
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn process_start_time(_pid: u32) -> Option<u64> {
+        None
     }
 
     fn send(pid: u32, signal: i32) -> io::Result<()> {

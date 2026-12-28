@@ -4,12 +4,13 @@ use crate::home::{default_daemon_state, Home};
 use crate::shutdown;
 use crate::supervisor::{lock_path, SuperviseArgs, SupervisorState};
 use clap::{Args, Subcommand};
-use cuemesh_lifecycle::is_held;
+use cuemesh_lifecycle::{is_held, InstanceLock};
 use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::time::sleep;
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,7 +49,14 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
     let _startup = takeover::serialize(&home)?;
     let lock = lock_path(&args.state_file);
     let request = if is_held(&lock)? {
-        match takeover::decide(&home, &args).await? {
+        let decision = match takeover::decide(&home, &args).await {
+            Ok(decision) => decision,
+            Err(error) => match wait_for_starting_peer(&home, &args, &args.state_file).await {
+                Some(result) => result?,
+                None => return Err(error),
+            },
+        };
+        match decision {
             Decision::Adopt(bind) => {
                 println!("CueMesh daemon already running on {bind}");
                 return Ok(());
@@ -87,6 +95,47 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         )));
     }
     launch
+}
+
+/// A concurrent launcher may observe the supervisor state after it has taken
+/// the lock but before its worker has published a healthy endpoint. Treat that
+/// narrow window as a starting supervisor, then re-run `takeover::decide` so
+/// all scope, ownership, lock, health, and version gates remain enforced.
+async fn wait_for_starting_peer(
+    home: &Home,
+    args: &SuperviseArgs,
+    state_file: &Path,
+) -> Option<Result<crate::takeover::Decision, Failure>> {
+    let state = SupervisorState::load(state_file).ok()?;
+    if !cuemesh_lifecycle::is_alive(state.pid) {
+        return None;
+    }
+    let started = chrono::DateTime::parse_from_rfc3339(&state.started_at).ok()?;
+    if chrono::Utc::now()
+        .signed_duration_since(started.with_timezone(&chrono::Utc))
+        .to_std()
+        .ok()?
+        > START_TIMEOUT + Duration::from_secs(10)
+    {
+        return None;
+    }
+    if endpoint::read(&home.endpoint()).is_some() {
+        return None;
+    }
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    while Instant::now() < deadline && is_held(&lock_path(state_file)).ok()? {
+        if !cuemesh_lifecycle::is_alive(state.pid) {
+            return None;
+        }
+        if endpoint::read(&home.endpoint())
+            .is_some_and(|entry| entry.supervisor_pid == Some(state.pid) && entry.is_live())
+        {
+            return Some(crate::takeover::decide(home, args).await);
+        }
+        sleep(POLL).await;
+    }
+    None
 }
 
 async fn wait_ready(
@@ -262,11 +311,26 @@ async fn stop(state_file: &Path) -> Result<(), Failure> {
     if !is_held(&lock)? {
         // No supervisor holds the lock, so any recorded PID may belong to an
         // unrelated process by now. Only clean up the records.
-        let _ = std::fs::remove_file(state_file);
-        endpoint::withdraw_stale(&home.endpoint());
         match state {
-            Some(state) => println!("CueMesh daemon state was stale: pid {}", state.pid),
-            None => println!("CueMesh daemon is not running"),
+            Some(state) if confirmed_worker_exited(&state, &home.endpoint()) => {
+                remove_stale_state(state_file, &state)?;
+                println!("CueMesh daemon state was stale: pid {}", state.pid);
+            }
+            Some(state) => {
+                finish_stop(
+                    state_file,
+                    &home.service_lock(),
+                    &home.endpoint(),
+                    &state,
+                    STOP_TIMEOUT,
+                )
+                .await?;
+                println!("CueMesh daemon state was stale: pid {}", state.pid);
+            }
+            None => {
+                endpoint::withdraw_stale(&home.endpoint());
+                println!("CueMesh daemon is not running");
+            }
         }
         return Ok(());
     }
@@ -279,8 +343,10 @@ async fn stop(state_file: &Path) -> Result<(), Failure> {
                 state_file.display()
             ))
         })?;
+    confirm_supervisor(state_file, &state)?;
     cuemesh_lifecycle::request_exit(state.pid)?;
     if !released(&lock, STOP_TIMEOUT).await? {
+        confirm_supervisor(state_file, &state)?;
         cuemesh_lifecycle::force_exit(state.pid)?;
         if !released(&lock, STOP_TIMEOUT).await? {
             return Err(Failure::runtime(format!(
@@ -289,13 +355,14 @@ async fn stop(state_file: &Path) -> Result<(), Failure> {
             )));
         }
     }
-    let _ = std::fs::remove_file(state_file);
-    if let Some(entry) =
-        endpoint::read(&home.endpoint()).filter(|entry| entry.supervisor_pid == Some(state.pid))
-    {
-        wait_until_gone(entry.pid, STOP_TIMEOUT).await;
-        endpoint::withdraw(&home.endpoint(), entry.pid);
-    }
+    finish_stop(
+        state_file,
+        &home.service_lock(),
+        &home.endpoint(),
+        &state,
+        STOP_TIMEOUT,
+    )
+    .await?;
     println!("CueMesh daemon stopped: pid {}", state.pid);
     Ok(())
 }
@@ -311,9 +378,310 @@ async fn released(lock: &Path, timeout: Duration) -> Result<bool, Failure> {
     Ok(!is_held(lock)?)
 }
 
-async fn wait_until_gone(pid: u32, timeout: Duration) {
+// Confirmed worker-exited state (e.g. a daemon worker that failed to acquire
+// the service lock because a direct `serve` held it) must not wait on that
+// unrelated service lock when removing the stale supervisor record.
+fn confirmed_worker_exited(state: &SupervisorState, publication: &Path) -> bool {
+    state.worker_pid.is_none()
+        && state.last_exit.is_some()
+        && endpoint::read(publication)
+            .filter(|entry| entry.supervisor_pid == Some(state.pid))
+            .is_none()
+}
+
+fn remove_stale_state(state_file: &Path, state: &SupervisorState) -> Result<(), Failure> {
+    let lock = lock_path(state_file);
+    let _supervisor = InstanceLock::acquire(&lock)
+        .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
+    let remove_state = match SupervisorState::load(state_file) {
+        Ok(current) if same_supervisor(&current, state) => true,
+        Ok(_) => return Err(Failure::runtime("CueMesh supervisor changed during stop")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if remove_state {
+        std::fs::remove_file(state_file)?;
+    }
+    Ok(())
+}
+
+// The supervisor can release its lock before Windows has finished closing the
+// worker's job. Never signal the worker by PID or erase evidence on timeout.
+async fn finish_stop(
+    state_file: &Path,
+    service_lock: &Path,
+    publication: &Path,
+    state: &SupervisorState,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let initial_published =
+        endpoint::read(publication).filter(|entry| entry.supervisor_pid == Some(state.pid));
     let deadline = Instant::now() + timeout;
-    while cuemesh_lifecycle::is_alive(pid) && Instant::now() < deadline {
+    loop {
+        // A worker may still be starting, or may already have withdrawn its endpoint.
+        let worker_alive = state.worker_pid.is_some_and(|pid| {
+            cuemesh_lifecycle::is_same_process_alive(pid, state.worker_started_at)
+        });
+        let published_alive = initial_published
+            .as_ref()
+            .is_some_and(|entry| entry.is_live());
+        if !worker_alive && !published_alive && !is_held(service_lock)? {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::runtime(format!(
+                "Timed out waiting for CueMesh supervisor {}'s worker to exit and release the service lock",
+                state.pid
+            )));
+        }
         tokio::time::sleep(POLL).await;
+    }
+
+    // Refresh the listener baseline after the worker wait so an endpoint
+    // published by a surviving worker during the wait is accepted while still
+    // fencing any subsequent change under the cleanup locks.
+    let previous =
+        endpoint::read(publication).filter(|entry| entry.supervisor_pid == Some(state.pid));
+
+    // A direct supervise/serve invocation does not take the daemon startup
+    // lock. Fence both publishers while checking and retiring this generation.
+    let lock = lock_path(state_file);
+    let _supervisor = InstanceLock::acquire(&lock)
+        .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
+    let _service = InstanceLock::acquire(service_lock)
+        .map_err(|error| Failure::lock(error, "A CueMesh service", service_lock))?;
+    let remove_state = match SupervisorState::load(state_file) {
+        Ok(current) if same_supervisor(&current, state) => true,
+        Ok(_) => return Err(Failure::runtime("CueMesh supervisor changed during stop")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(current) =
+        endpoint::read(publication).filter(|e| e.supervisor_pid == Some(state.pid))
+    {
+        if current.product != "CueMesh"
+            || current.owner_pid != Some(state.pid)
+            || current.is_live()
+            || !previous.is_some_and(|old| {
+                old.pid == current.pid
+                    && old.instance_id == current.instance_id
+                    && old.started_at == current.started_at
+            })
+        {
+            return Err(Failure::runtime("CueMesh listener changed during stop"));
+        }
+        std::fs::remove_file(publication)?;
+    }
+    if remove_state {
+        std::fs::remove_file(state_file)?;
+    }
+    Ok(())
+}
+
+fn same_supervisor(current: &SupervisorState, expected: &SupervisorState) -> bool {
+    current.product == "CueMesh"
+        && current.pid == expected.pid
+        && current.started_at == expected.started_at
+}
+
+fn confirm_supervisor(state_file: &Path, state: &SupervisorState) -> Result<(), Failure> {
+    if !SupervisorState::load(state_file).is_ok_and(|current| same_supervisor(&current, state))
+        || !cuemesh_lifecycle::is_alive(state.pid)
+        || !is_held(&lock_path(state_file))?
+    {
+        return Err(Failure::runtime("CueMesh supervisor changed before stop"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_requires_worker_exit_and_service_lock_release_before_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first"
+        }))
+        .unwrap();
+        // This helper can only observe a PID. Never send a signal in this test.
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let live = temp.path().join("live.json");
+        let record = json!({
+            "product":"CueMesh", "pid":std::process::id(), "supervisor_pid":state.pid,
+            "owner_pid":state.pid, "instance_id":"old", "mode":"local",
+            "bind":"127.0.0.1:1", "token_required":true
+        })
+        .to_string();
+        std::fs::write(&live, &record).unwrap();
+        assert!(matches!(
+            finish_stop(&state_file, &service_lock, &live, &state, Duration::ZERO).await,
+            Err(Failure::Runtime(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), record);
+        assert!(state_file.exists());
+
+        let held = InstanceLock::acquire(&service_lock).unwrap();
+        assert!(matches!(
+            finish_stop(
+                &state_file,
+                &service_lock,
+                &publication,
+                &state,
+                Duration::ZERO
+            )
+            .await,
+            Err(Failure::Runtime(_))
+        ));
+        assert!(state_file.exists());
+        drop(held);
+
+        let mut successor = json!(&state);
+        successor["started_at"] = json!("second");
+        std::fs::write(&state_file, successor.to_string()).unwrap();
+        assert!(matches!(
+            finish_stop(
+                &state_file,
+                &service_lock,
+                &publication,
+                &state,
+                Duration::ZERO
+            )
+            .await,
+            Err(Failure::Runtime(_))
+        ));
+        assert_eq!(
+            SupervisorState::load(&state_file).unwrap().started_at,
+            "second"
+        );
+        let current = SupervisorState::load(&state_file).unwrap();
+        finish_stop(
+            &state_file,
+            &service_lock,
+            &publication,
+            &current,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(!state_file.exists());
+    }
+
+    #[tokio::test]
+    async fn finish_stop_ignores_reused_worker_pid_with_different_start_time() {
+        let Some(actual_start) = cuemesh_lifecycle::process_start_time(std::process::id()) else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first",
+            "worker_pid": std::process::id(),
+            "worker_started_at": actual_start.wrapping_add(1)
+        }))
+        .unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let record = json!({
+            "product":"CueMesh", "pid":std::process::id(), "supervisor_pid":state.pid,
+            "owner_pid":state.pid, "instance_id":"old", "mode":"local",
+            "bind":"127.0.0.1:1", "token_required":true,
+            "process_start_time": actual_start.wrapping_add(1)
+        })
+        .to_string();
+        std::fs::write(&publication, &record).unwrap();
+
+        finish_stop(
+            &state_file,
+            &service_lock,
+            &publication,
+            &state,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(!state_file.exists());
+        assert!(!publication.exists());
+    }
+
+    #[test]
+    fn confirmed_worker_exited_stale_state_cleans_up_without_service_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first",
+            "last_exit": {"code": 75, "at": "2026-12-28T00:00:00Z", "restart_delay_ms": 0}
+        }))
+        .unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let direct_record = json!({
+            "product":"CueMesh", "pid":std::process::id(), "instance_id":"direct",
+            "mode":"local", "bind":"127.0.0.1:1", "token_required":true
+        })
+        .to_string();
+        std::fs::write(&publication, &direct_record).unwrap();
+
+        let _held = InstanceLock::acquire(&service_lock).unwrap();
+        assert!(confirmed_worker_exited(&state, &publication));
+        remove_stale_state(&state_file, &state).unwrap();
+        assert!(!state_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&publication).unwrap(),
+            direct_record
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_stop_accepts_endpoint_published_during_worker_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_file = temp.path().join("daemon.json");
+        let service_lock = temp.path().join("service.lock");
+        let publication = temp.path().join("endpoint.json");
+        let state: SupervisorState = serde_json::from_value(json!({
+            "product":"CueMesh", "pid":42, "mode":"local", "bind":"127.0.0.1:0",
+            "dir":".", "database":"test", "binary":"cuemesh", "started_at":"first"
+        }))
+        .unwrap();
+        std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        // Hold service_lock briefly, publish an endpoint owned by the stopping
+        // supervisor, then release the lock as the surviving worker exits.
+        let held = InstanceLock::acquire(&service_lock).unwrap();
+        let pub_clone = publication.clone();
+        let publisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let record = json!({
+                "product":"CueMesh", "pid":999_999u32, "supervisor_pid":42u32,
+                "owner_pid":42u32, "instance_id":"late", "mode":"local",
+                "bind":"127.0.0.1:1", "token_required":true,
+                "started_at":"2026-12-28T00:00:01Z"
+            })
+            .to_string();
+            std::fs::write(&pub_clone, &record).unwrap();
+            drop(held);
+        });
+
+        finish_stop(
+            &state_file,
+            &service_lock,
+            &publication,
+            &state,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        publisher.await.unwrap();
+        assert!(!state_file.exists());
+        assert!(!publication.exists());
     }
 }

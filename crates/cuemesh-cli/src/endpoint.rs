@@ -27,6 +27,8 @@ pub struct Endpoint {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
     /// Version of the local graceful takeover marker protocol understood by
     /// this daemon. Missing means a legacy peer that must be stopped manually.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,7 +38,8 @@ pub struct Endpoint {
 impl Endpoint {
     /// Whether this record describes a live CueMesh process.
     pub fn is_live(&self) -> bool {
-        self.product == "CueMesh" && cuemesh_lifecycle::is_alive(self.pid)
+        self.product == "CueMesh"
+            && cuemesh_lifecycle::is_same_process_alive(self.pid, self.process_start_time)
     }
 }
 
@@ -73,9 +76,10 @@ pub fn publish(
         api_version: Some("v1".into()),
         version: Some(env!("CARGO_PKG_VERSION").into()),
         started_at: Some(chrono::Utc::now().to_rfc3339()),
+        process_start_time: cuemesh_lifecycle::process_start_time(std::process::id()),
         takeover_api_version: (crate::takeover::supervised_locally(mode, bind, owner_pid)
             && std::env::var_os("CUEMESH_DAEMON_SCOPE").is_some())
-            .then(|| crate::takeover::TAKEOVER_API_VERSION.into()),
+        .then(|| crate::takeover::TAKEOVER_API_VERSION.into()),
     };
     write_private_json(path, &entry)?;
     Ok(Publication {
@@ -265,7 +269,12 @@ mod security_tests {
         assert_eq!(
             unsafe {
                 windows_sys::Win32::Security::SetFileSecurityW(
-                    active.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>().as_ptr(),
+                    active
+                        .as_os_str()
+                        .encode_wide()
+                        .chain([0])
+                        .collect::<Vec<_>>()
+                        .as_ptr(),
                     windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
                     descriptor,
                 )
@@ -277,6 +286,9 @@ mod security_tests {
         let before = file_dacl_descriptor(&active).unwrap();
         copy_file_dacl(&active, &staged).unwrap();
         let after = file_dacl_descriptor(&staged).unwrap();
-        assert_eq!(before, after, "staged binary must keep the active binary's DACL");
+        assert_eq!(
+            before, after,
+            "staged binary must keep the active binary's DACL"
+        );
     }
 }
