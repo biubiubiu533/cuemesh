@@ -4,6 +4,7 @@ mod agent_env;
 pub mod artifacts;
 pub mod audio;
 mod automation_mcp;
+pub use automation_mcp::management::DesktopManagement;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -157,6 +158,7 @@ pub struct AppState {
     deployment: Option<Arc<deployment::Contract>>,
     /// Where requests served with this state entered the service.
     ingress: Ingress,
+    desktop_management: Option<Arc<automation_mcp::management::Binding>>,
     /// Process master key. Per-account artifact capability keys are derived
     /// from it so a token minted for one account never verifies under another.
     web_session_key: Uuid,
@@ -599,6 +601,7 @@ impl AppState {
                 .transpose()
                 .map_err(|e| AdapterError::Failed(e.to_string()))?,
             ingress: Ingress::Listener,
+            desktop_management: None,
             web_session_key,
             subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
                 .map(Into::into),
@@ -920,7 +923,11 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/dcc/instances/{id}/skills",
             get(dcc_context::skills).post(dcc_context::load_skill),
         )
-        .route("/api/v1/sessions/{id}/runs", post(create_session_run))
+        .route(
+            "/api/v1/sessions/{id}/runs",
+            post(create_session_run)
+                .route_layer(middleware::from_fn(automation_mcp::management::owner_turn)),
+        )
         .route("/api/v1/sessions/{id}/handoffs", get(handoff::list))
         .route("/api/v1/handoffs/{handoff_id}", get(handoff::get))
         .route("/api/v1/sessions/{id}/fork", post(subagents::fork_session))
@@ -1298,6 +1305,11 @@ pub async fn serve_until_ready<F, G>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // Cover early startup errors and cancellation before the signal task exists.
+    let _management_lifetime = state
+        .desktop_management
+        .as_ref()
+        .map(|binding| binding.revoke_on_exit());
     let mut shutdown = Box::pin(shutdown);
     if futures_util::poll!(&mut shutdown).is_ready() {
         return Ok(());
@@ -1344,8 +1356,12 @@ where
     let relay_handle = relay::connector::start_relay_connector(&state);
     let stop_for_signal = stop.clone();
     let personal_connectors = state.personal_connectors.clone();
+    let management = state.desktop_management.clone();
     let signal_handle = tokio::spawn(async move {
         shutdown.await;
+        if let Some(binding) = management {
+            binding.revoke();
+        }
         // Revoke first. Requests still draining cannot reopen a connector.
         personal_connectors.shutdown();
         let _ = stop_for_signal.send(true);
