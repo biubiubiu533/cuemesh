@@ -116,6 +116,13 @@ impl Scope {
                 "No desktop is bound to the account workspace".into(),
             ));
         }
+        if name == "control_desktop_ui" {
+            self.state
+                .harness
+                .kernel
+                .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
+                .map_err(crate::harness_runtime::map_harness_error)?;
+        }
         Ok(())
     }
 

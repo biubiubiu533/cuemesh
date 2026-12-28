@@ -246,6 +246,13 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
             }),
         },
         PluginEntry {
+            id: "surface-bridge".into(),
+            name: "@cuemesh/surface-bridge".into(),
+            disabled: false,
+            order: 62,
+            config: json!({}),
+        },
+        PluginEntry {
             id: "a2a-gateway".into(),
             name: "@cuemesh/a2a-gateway".into(),
             disabled: false,
@@ -339,6 +346,9 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
             "desktop"
         }
         "headless" | "cloud" => {
+            if let Some(surface) = plugins.iter_mut().find(|p| p.id == "surface-bridge") {
+                surface.disabled = true;
+            }
             if let Some(dcc) = plugins.iter_mut().find(|p| p.id == "dcc-capabilities") {
                 dcc.disabled = true;
             }
@@ -651,6 +661,19 @@ mod tests {
         let directives = parse_patch_str("- id: nonexistent\n  disabled: true\n", "bad").unwrap();
         let err = resolve_profile("default", &directives, &[], &[]).unwrap_err();
         assert!(matches!(err, ProfileError::InvalidPatch(_)));
+    }
+
+    #[test]
+    fn surface_bridge_can_be_disabled_without_disabling_mcp() {
+        let desktop = resolve_profile("desktop", &[], &[], &[]).unwrap();
+        assert!(desktop.is_enabled("surface-bridge"));
+        let headless = resolve_profile("headless", &[], &[], &[]).unwrap();
+        assert!(!headless.is_enabled("surface-bridge"));
+        assert!(headless.is_enabled("mcp-server"));
+        let patch = parse_patch_str("- id: surface-bridge\n  disabled: true\n", "disable").unwrap();
+        let disabled = resolve_profile("desktop", &patch, &[], &[]).unwrap();
+        assert!(!disabled.is_enabled("surface-bridge"));
+        assert!(disabled.is_enabled("mcp-server"));
     }
 
     #[test]

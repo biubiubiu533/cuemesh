@@ -81,7 +81,7 @@ impl Desktop {
     /// offline for this caller. Never consult the last writer's snapshot.
     pub async fn current(scope: &Scope, targeted: bool) -> Self {
         let bridge = &scope.state.surface_bridge;
-        if !scope.active.load(Ordering::SeqCst) || scope.state.isolation.is_some() {
+        if !scope.active.load(Ordering::SeqCst) || scope.require_tool(CONTROL).is_err() {
             return Self::default();
         }
         if !targeted && !bridge.has_targeted_clients() {
@@ -222,6 +222,12 @@ async fn dispatch_targeted(
     let session = scope.session_id.as_deref().ok_or(ServerError::Forbidden)?;
     scope.admit_tool(CONTROL).await?;
     scope.check_project_action(CONTROL).await?;
+    let binding = scope
+        .state
+        .harness
+        .kernel
+        .bind_provider(cuemesh_core::harness::SURFACE_BRIDGE_SEAM)
+        .map_err(crate::harness_runtime::map_harness_error)?;
     let client = target(scope, action)?;
     let art_request = (action == home_art::ACTION).then(|| params.clone());
     let receipt = scope
@@ -231,6 +237,12 @@ async fn dispatch_targeted(
         .await;
     scope.check_project_action(CONTROL).await?;
     let receipt = receipt?;
+    scope
+        .state
+        .harness
+        .kernel
+        .verify_provider_binding(&binding)
+        .map_err(crate::harness_runtime::map_harness_error)?;
     if target(scope, action)? != client || receipt.action != action {
         return Err(ServerError::Forbidden);
     }

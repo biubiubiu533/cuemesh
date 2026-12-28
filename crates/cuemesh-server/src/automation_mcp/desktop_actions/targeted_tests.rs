@@ -607,6 +607,44 @@ async fn legacy_control_waits_for_runtime_hand_back() {
 }
 
 #[tokio::test]
+async fn surface_plugin_disable_hides_actions_and_invalidates_inflight_receipt() {
+    let (_root, scope) = fixture().await;
+    let mut window = Window::open(&scope, "current", "session", &["get_appearance"]).await;
+    let input = json!({"action":"get_appearance"});
+    let kernel = &scope.state.harness.kernel;
+    kernel.toggle_plugin("surface-bridge", false).unwrap();
+    assert!(Desktop::current(&scope, true).await.actions().is_empty());
+    assert!(scope.require_tool(CONTROL).is_err());
+    assert_eq!(call(&scope, CONTROL, input.clone()).await["isError"], true);
+    assert!(timeout(Duration::from_millis(50), window.stream.next())
+        .await
+        .is_err());
+
+    kernel.toggle_plugin("surface-bridge", true).unwrap();
+    let pending = call(&scope, CONTROL, input.clone());
+    tokio::pin!(pending);
+    let event = tokio::select! {
+        _ = &mut pending => panic!("MCP returned before receipt"),
+        event = window.event() => event,
+    };
+    kernel.toggle_plugin("surface-bridge", false).unwrap();
+    kernel.toggle_plugin("surface-bridge", true).unwrap();
+    window.respond(&event, json!({"theme":"dark"}), None).await;
+    let stale = timeout(Duration::from_secs(2), pending).await.unwrap();
+    assert_eq!(stale["isError"], true);
+    assert!(stale["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("seam binding is no longer current"));
+
+    let (_, fresh) = window
+        .exchange(&scope, CONTROL, input, json!({"theme":"dark"}), None)
+        .await;
+    assert_eq!(fresh["isError"], false);
+    assert_eq!(payload(&fresh)["verified"], true);
+}
+
+#[tokio::test]
 async fn an_empty_receipt_or_disconnect_never_turns_into_legacy_success() {
     let (_root, scope) = fixture().await;
     let mut window = Window::open(&scope, "current", "session", &["get_appearance"]).await;
