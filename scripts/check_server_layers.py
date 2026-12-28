@@ -142,6 +142,7 @@ MODULE_LAYERS: Dict[str, str] = {
 DECLARED_EXCEPTIONS: FrozenSet[Tuple[str, str]] = frozenset(
     (
         ("automation_mcp", "external_sessions"),  # adapter -> adapter
+        ("automation_mcp", "external_wakes"),  # adapter -> adapter
         ("automation_mcp", "multica_feed"),  # adapter -> adapter
         ("automation_mcp", "notification"),  # adapter -> adapter
         ("automation_mcp", "personal"),  # adapter -> adapter
@@ -231,13 +232,29 @@ DECLARED_EXCEPTIONS: FrozenSet[Tuple[str, str]] = frozenset(
 )
 
 _IDENT_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)")
-_MOD_DECL_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)\s*;", re.M)
+_MOD_SEMI_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)\s*;", re.M
+)
+_MOD_DECL_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)\s*(?:;|\{)", re.M
+)
+_MOD_DECL_WITH_PATH_RE = re.compile(
+    r"(?:#\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*)?"
+    r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)\s*;",
+    re.M,
+)
+_INLINE_MOD_RE = re.compile(
+    r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)\s*\{"
+)
 _CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
-_SUPER_GLOB_RE = re.compile(r"\buse\s+super\s*::\s*\*\s*;")
-_CRATE_PREFIX_RE = re.compile(r"\bcrate\s*::\s*")
-_SUPER_PREFIX_RE = re.compile(r"(?<!super::)\bsuper\s*::\s*")
-_SUPER_SUPER_PREFIX_RE = re.compile(r"(?<!super::)\bsuper\s*::\s*super\s*::\s*")
-_UNQUALIFIED_MOD_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:.])([a-zA-Z_][a-zA-Z0-9_]*)\s*::")
+_USE_STMT_RE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);")
+_PATH_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])((?:crate|self|super)(?:\s*::\s*super)*)\s*::\s*"
+)
+_UNQUALIFIED_MOD_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:.])([a-zA-Z_][a-zA-Z0-9_]*)\s*::"
+)
+_CRATE_ROOT_ALIAS = "__crate_root__"
 
 
 def strip_comments_and_strings(src: str) -> str:
@@ -347,11 +364,22 @@ def strip_cfg_test_items(code: str) -> str:
                     j += 1
             else:
                 break
+        paren_depth = 0
+        bracket_depth = 0
         while j < n:
-            if code[j] == ";":
+            ch = code[j]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == ";" and paren_depth == 0 and bracket_depth == 0:
                 j += 1
                 break
-            if code[j] == "{":
+            elif ch == "{" and paren_depth == 0 and bracket_depth == 0:
                 depth = 1
                 j += 1
                 while j < n and depth > 0:
@@ -366,61 +394,330 @@ def strip_cfg_test_items(code: str) -> str:
     return "".join(out)
 
 
-def extract_use_targets(code: str, prefix_re: "re.Pattern[str]") -> Set[str]:
-    """Extract first path segments following a module prefix, including braces."""
-    found: Set[str] = set()
-    n = len(code)
-    for match in prefix_re.finditer(code):
-        j = match.end()
-        while j < n and code[j].isspace():
-            j += 1
-        if j < n and code[j] == "{":
-            depth = 1
-            k = j + 1
-            while k < n and depth > 0:
-                if code[k] == "{":
-                    depth += 1
-                elif code[k] == "}":
-                    depth -= 1
-                k += 1
-            group = code[j + 1 : k - 1]
-            group_depth = 0
-            start = 0
-            for idx, ch in enumerate(group + ","):
-                if ch == "{":
-                    group_depth += 1
-                elif ch == "}":
-                    group_depth -= 1
-                elif ch == "," and group_depth == 0:
-                    item = group[start:idx].strip()
-                    start = idx + 1
-                    seg = _IDENT_RE.match(item)
-                    if seg and seg.group(1) != "self":
-                        found.add(seg.group(1))
+def _split_top_level_commas(text: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text + ","):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            item = text[start:idx].strip()
+            if item:
+                parts.append(item)
+            start = idx + 1
+    return parts
+
+
+def _expand_use_tree(prefix: str, tree: str) -> List[str]:
+    """Expand a Rust use tree into flat path strings."""
+    tree = tree.strip()
+    if not tree:
+        return []
+    brace_pos = tree.find("{")
+    if brace_pos == -1:
+        full = (prefix + tree) if prefix else tree
+        full = re.sub(r"\s+", " ", full).strip()
+        return [full]
+    head = tree[:brace_pos].strip()
+    depth = 1
+    end_pos = brace_pos + 1
+    while end_pos < len(tree) and depth > 0:
+        if tree[end_pos] == "{":
+            depth += 1
+        elif tree[end_pos] == "}":
+            depth -= 1
+        end_pos += 1
+    group = tree[brace_pos + 1 : end_pos - 1]
+    next_prefix = prefix + re.sub(r"\s+", "", head)
+    expanded: List[str] = []
+    for item in _split_top_level_commas(group):
+        if item == "self":
+            cleaned = next_prefix.rstrip(":")
+            if cleaned:
+                expanded.append(cleaned)
+        elif item.startswith("self as "):
+            cleaned = next_prefix.rstrip(":")
+            alias = item[len("self as ") :].strip()
+            if cleaned and alias:
+                expanded.append("{0} as {1}".format(cleaned, alias))
         else:
-            seg = _IDENT_RE.match(code[j:])
-            if seg:
-                found.add(seg.group(1))
-    return found
+            expanded.extend(_expand_use_tree(next_prefix, item))
+    return expanded
+
+
+def _strip_comments_preserve_strings(src: str) -> str:
+    """Remove comments while keeping string literals intact (for #[path = ...])."""
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        if c == '"':
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                i += 1
+                if ch == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                    continue
+                if ch == '"':
+                    break
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _segments_for_depth(path: str, cur_depth: int, root_aliases: Dict[str, str]) -> Tuple[List[str], Optional[str]]:
+    """Parse a flat use path into (segments, optional alias)."""
+    alias: Optional[str] = None
+    if " as " in path:
+        left, right = path.rsplit(" as ", 1)
+        path = left.strip()
+        alias_name = right.strip()
+        if alias_name and alias_name != "_":
+            alias = alias_name
+    segs = [s.strip() for s in path.split("::") if s.strip()]
+    if not segs:
+        return [], alias
+    if segs[0] == "crate":
+        return segs[1:], alias
+    if segs[0] == "self":
+        if cur_depth == 0:
+            return segs[1:], alias
+        return [], None
+    super_count = 0
+    while super_count < len(segs) and segs[super_count] == "super":
+        super_count += 1
+    if super_count > 0:
+        if super_count == cur_depth:
+            return segs[super_count:], alias
+        return [], None
+    # Unqualified path at crate root or referring to a root alias
+    if cur_depth == 0 or segs[0] in root_aliases:
+        return segs, alias
+    return [], None
+
+
+def _resolve_root_aliases(lib_path: pathlib.Path, all_mods: Set[str]) -> Dict[str, str]:
+    """Extract crate-root namespace aliases declared in lib.rs."""
+    raw = lib_path.read_text(encoding="utf-8")
+    code = strip_cfg_test_items(strip_comments_and_strings(raw))
+    aliases: Dict[str, str] = {}
+    for match in _USE_STMT_RE.finditer(code):
+        for path in _expand_use_tree("", match.group(1)):
+            if " as " not in path:
+                continue
+            segs, alias = _segments_for_depth(path, 0, {})
+            if not alias:
+                continue
+            if not segs:
+                aliases[alias] = _CRATE_ROOT_ALIAS
+            elif segs[0] in all_mods:
+                aliases[alias] = segs[0]
+    return aliases
+
+
+def _inline_mod_ranges(code: str) -> List[Tuple[int, int, int]]:
+    """Return (start, end, extra_depth) spans for inline `mod name { ... }` blocks."""
+    # Compute brace-depth transitions and identify inline module openings.
+    starts: Dict[int, str] = {}
+    for m in _INLINE_MOD_RE.finditer(code):
+        brace_idx = m.end() - 1
+        starts[brace_idx] = m.group(1)
+    if not starts:
+        return [(0, len(code), 0)]
+    events: List[Tuple[int, int]] = []
+    mod_stack: List[int] = []
+    brace_depth = 0
+    for idx, ch in enumerate(code):
+        if ch == "{":
+            brace_depth += 1
+            if idx in starts:
+                mod_stack.append(brace_depth)
+                events.append((idx + 1, len(mod_stack)))
+        elif ch == "}":
+            if mod_stack and mod_stack[-1] == brace_depth:
+                mod_stack.pop()
+                events.append((idx, len(mod_stack)))
+            if brace_depth > 0:
+                brace_depth -= 1
+    ranges: List[Tuple[int, int, int]] = []
+    cur_pos = 0
+    cur_depth = 0
+    for pos, new_depth in events:
+        if pos > cur_pos:
+            ranges.append((cur_pos, pos, cur_depth))
+        cur_pos = pos
+        cur_depth = new_depth
+    if cur_pos < len(code):
+        ranges.append((cur_pos, len(code), cur_depth))
+    return ranges
+
+
+def _collect_code_targets(
+    code: str,
+    base_depth: int,
+    all_mods: Set[str],
+    root_aliases: Dict[str, str],
+) -> Tuple[Set[str], bool]:
+    """Extract referenced top-level modules from a single Rust source file."""
+    targets: Set[str] = set()
+    has_super_glob = False
+    ranges = _inline_mod_ranges(code)
+    for start, end, extra_depth in ranges:
+        chunk = code[start:end]
+        cur_depth = base_depth + extra_depth
+        local_aliases: Dict[str, str] = {}
+        chunk_has_super_glob = False
+        chunk_has_crate_glob = False
+
+        # 1. Expand all `use ...;` statements cleanly (handles grouped imports,
+        # nested braces, `use super::{super::gateway::send};`, aliases, and globs).
+        for match in _USE_STMT_RE.finditer(chunk):
+            for flat in _expand_use_tree("", match.group(1)):
+                stripped = flat.strip()
+                if stripped == "super::*":
+                    chunk_has_super_glob = True
+                    if cur_depth == 1:
+                        has_super_glob = True
+                    continue
+                if stripped == "crate::*" or (cur_depth == 0 and stripped == "self::*"):
+                    chunk_has_crate_glob = True
+                    continue
+                segs, alias = _segments_for_depth(stripped, cur_depth, {})
+                if alias:
+                    if not segs:
+                        # e.g. `use crate as root;` or `use super as root;` at depth 1
+                        local_aliases[alias] = _CRATE_ROOT_ALIAS
+                    elif segs[0] in all_mods:
+                        local_aliases[alias] = segs[0]
+                        targets.add(segs[0])
+                elif segs and segs[0] in all_mods:
+                    targets.add(segs[0])
+
+        # 2. Scan inline path prefixes: `crate::foo`, `super::foo`, `super::super::foo`, etc.
+        for match in _PATH_PREFIX_RE.finditer(chunk):
+            prefix = re.sub(r"\s+", "", match.group(1))
+            prefix_segs = prefix.split("::")
+            is_crate_root = False
+            if prefix_segs[0] == "crate":
+                is_crate_root = True
+            elif prefix_segs[0] == "self" and cur_depth == 0:
+                is_crate_root = True
+            elif all(p == "super" for p in prefix_segs) and len(prefix_segs) == cur_depth:
+                is_crate_root = True
+            if not is_crate_root:
+                continue
+            seg_match = _IDENT_RE.match(chunk[match.end() :])
+            if seg_match:
+                seg = seg_match.group(1)
+                if seg in all_mods:
+                    targets.add(seg)
+
+        # 3. Resolve effective aliases (local + inherited root aliases when glob-imported).
+        effective_aliases: Dict[str, str] = {}
+        if chunk_has_crate_glob or (cur_depth == 1 and chunk_has_super_glob):
+            effective_aliases.update(root_aliases)
+            for seg in _UNQUALIFIED_MOD_PATH_RE.findall(chunk):
+                if seg in all_mods:
+                    targets.add(seg)
+        effective_aliases.update(local_aliases)
+
+        for alias_name, resolved in effective_aliases.items():
+            alias_re = re.compile(
+                r"(?<![A-Za-z0-9_:.]){0}\s*::\s*".format(re.escape(alias_name))
+            )
+            if resolved == _CRATE_ROOT_ALIAS:
+                for am in alias_re.finditer(chunk):
+                    seg_match = _IDENT_RE.match(chunk[am.end() :])
+                    if seg_match and seg_match.group(1) in all_mods:
+                        targets.add(seg_match.group(1))
+            elif alias_re.search(chunk):
+                targets.add(resolved)
+
+    return targets, has_super_glob
 
 
 def parse_lib_modules(lib_path: pathlib.Path) -> Tuple[Set[str], Set[str]]:
     """Return (all_top_modules, cfg_test_modules) declared in lib.rs."""
     raw = lib_path.read_text(encoding="utf-8")
     stripped = strip_comments_and_strings(raw)
-    all_mods = set(_MOD_DECL_RE.findall(stripped))
+    semi_mods = set(_MOD_SEMI_RE.findall(stripped))
     prod_stripped = strip_cfg_test_items(stripped)
     prod_mods = set(_MOD_DECL_RE.findall(prod_stripped))
+    all_mods = semi_mods | prod_mods
     test_mods = all_mods - prod_mods
     return all_mods, test_mods
 
 
-def is_test_only_file(rel_parts: Tuple[str, ...]) -> bool:
-    """Return True if a file path under a module directory is test-only."""
-    if "tests" in rel_parts:
-        return True
-    name = rel_parts[-1]
-    return name == "tests.rs" or name.endswith("_tests.rs") or name.endswith("_test.rs")
+def _collect_production_module_files(
+    src_root: pathlib.Path,
+    mod_file: pathlib.Path,
+    depth: int,
+    visited: Set[pathlib.Path],
+) -> List[Tuple[pathlib.Path, int]]:
+    """Recursively follow production `mod` declarations from `mod_file`."""
+    resolved = mod_file.resolve()
+    if resolved in visited or not resolved.is_file():
+        return []
+    visited.add(resolved)
+    result: List[Tuple[pathlib.Path, int]] = [(resolved, depth)]
+    raw = resolved.read_text(encoding="utf-8")
+    prod_with_strings = strip_cfg_test_items(_strip_comments_preserve_strings(raw))
+    child_base = (
+        resolved.parent
+        if resolved.name == "mod.rs"
+        else resolved.parent / resolved.stem
+    )
+    for path_override, child_name in _MOD_DECL_WITH_PATH_RE.findall(prod_with_strings):
+        if path_override:
+            candidate = resolved.parent / path_override
+            if candidate.is_file():
+                result.extend(
+                    _collect_production_module_files(
+                        src_root, candidate, depth + 1, visited
+                    )
+                )
+            continue
+        direct = child_base / "{0}.rs".format(child_name)
+        nested = child_base / child_name / "mod.rs"
+        if direct.is_file():
+            result.extend(
+                _collect_production_module_files(src_root, direct, depth + 1, visited)
+            )
+        elif nested.is_file():
+            result.extend(
+                _collect_production_module_files(src_root, nested, depth + 1, visited)
+            )
+    return result
 
 
 def scan_module_edges(
@@ -431,38 +728,26 @@ def scan_module_edges(
     """Scan production files and return ({src_mod: {dst_mod, ...}}, super_glob_count)."""
     edges: Dict[str, Set[str]] = {}
     super_glob_count = 0
+    root_aliases = _resolve_root_aliases(src_root / "lib.rs", all_mods)
     prod_mods = sorted(all_mods - test_mods)
     for mod in prod_mods:
+        visited: Set[pathlib.Path] = set()
         files: List[Tuple[pathlib.Path, int]] = []
         mod_file = src_root / "{0}.rs".format(mod)
-        mod_dir = src_root / mod
+        mod_dir_rs = src_root / mod / "mod.rs"
         if mod_file.is_file():
-            files.append((mod_file, 1))
-        if mod_dir.is_dir():
-            for path in sorted(mod_dir.rglob("*.rs")):
-                rel_parts = path.relative_to(mod_dir).parts
-                if is_test_only_file(rel_parts):
-                    continue
-                depth = len(rel_parts) + (0 if rel_parts[-1] == "mod.rs" else 1)
-                files.append((path, depth))
+            files.extend(_collect_production_module_files(src_root, mod_file, 1, visited))
+        elif mod_dir_rs.is_file():
+            files.extend(_collect_production_module_files(src_root, mod_dir_rs, 1, visited))
         mod_edges: Set[str] = set()
         for path, depth in files:
             raw = path.read_text(encoding="utf-8")
             code = strip_cfg_test_items(strip_comments_and_strings(raw))
-            has_super_glob = bool(_SUPER_GLOB_RE.search(code))
+            targets, has_super_glob = _collect_code_targets(
+                code, depth, all_mods, root_aliases
+            )
             if has_super_glob:
                 super_glob_count += 1
-            targets = extract_use_targets(code, _CRATE_PREFIX_RE)
-            if depth == 1:
-                targets |= extract_use_targets(code, _SUPER_PREFIX_RE)
-                if has_super_glob:
-                    # With `use super::*;` at crate root depth, unqualified
-                    # `<mod>::item` paths resolve to sibling top-level modules.
-                    for seg in _UNQUALIFIED_MOD_PATH_RE.findall(code):
-                        if seg in all_mods:
-                            targets.add(seg)
-            elif depth == 2:
-                targets |= extract_use_targets(code, _SUPER_SUPER_PREFIX_RE)
             for target in targets:
                 if target in all_mods and target != mod and target not in test_mods:
                     mod_edges.add(target)

@@ -48,7 +48,7 @@ The checker resolves unqualified `<module>::item` paths inside depth-1 productio
 
 ## Declared Baseline Exceptions (`main` @ `5f3c0fe`)
 
-These 86 exact `(source, target)` edges already exist on `main` and are frozen here so Slice 1 does not bundle a wide refactor. When removing an edge, delete its entry from `DECLARED_EXCEPTIONS` in `scripts/check_server_layers.py` and from this list in the same PR.
+These 87 exact `(source, target)` edges already exist on `main` and are frozen here so Slice 1 does not bundle a wide refactor. When removing an edge, delete its entry from `DECLARED_EXCEPTIONS` in `scripts/check_server_layers.py` and from this list in the same PR.
 
 ### `core -> adapter` (26)
 
@@ -65,9 +65,9 @@ These 86 exact `(source, target)` edges already exist on `main` and are frozen h
 - `user_schedules` -> `automation_mcp`, `personal`
 - `work` -> `bots`
 
-### `adapter -> adapter` (60)
+### `adapter -> adapter` (61)
 
-- `automation_mcp` -> `external_sessions`, `multica_feed`, `notification`, `personal`, `plugins`, `surface_bridge`
+- `automation_mcp` -> `external_sessions`, `external_wakes`, `multica_feed`, `notification`, `personal`, `plugins`, `surface_bridge`
 - `codex_app_server` -> `automation_mcp`, `plugins`
 - `coding_run` -> `codex_app_server`, `model_api`
 - `execution_nodes` -> `plugins`, `relay`
