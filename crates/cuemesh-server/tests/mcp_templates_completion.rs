@@ -51,11 +51,7 @@ async fn build_app(token: Option<&str>) -> (axum::Router, tempfile::TempDir) {
         "---\nname: demo-skill\ndescription: Demo local skill for completion tests.\n---\n\n# Demo\n",
     )
     .unwrap();
-    fs::write(
-        skills_dir.join("references").join("guide.md"),
-        "# Guide\n",
-    )
-    .unwrap();
+    fs::write(skills_dir.join("references").join("guide.md"), "# Guide\n").unwrap();
     fs::write(
         skills_dir.join("references").join("checklist.md"),
         "# Checklist\n",
@@ -135,12 +131,7 @@ async fn rpc_ok(
     body["result"].clone()
 }
 
-async fn publish_artifact(
-    app: &axum::Router,
-    auth: Option<&str>,
-    id: &str,
-    title: &str,
-) {
+async fn publish_artifact(app: &axum::Router, auth: Option<&str>, id: &str, title: &str) {
     let res = rpc_ok(
         app,
         "/mcp/super-agent",
@@ -318,7 +309,14 @@ async fn completion_supports_skills_paths_100_cap_and_rejects_invalid_refs() {
         json!({}),
     ];
     for params in bad_cases {
-        let err = send_rpc(&app, "/mcp/super-agent", None, "completion/complete", params).await;
+        let err = send_rpc(
+            &app,
+            "/mcp/super-agent",
+            None,
+            "completion/complete",
+            params,
+        )
+        .await;
         assert_eq!(
             err["error"]["code"],
             json!(-32602),

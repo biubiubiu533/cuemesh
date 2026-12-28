@@ -426,10 +426,10 @@ pub(crate) async fn handle_completion_complete(
         .get("ref")
         .and_then(Value::as_object)
         .ok_or((-32602, "completion/complete requires params.ref".into()))?;
-    let ref_type = reference
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or((-32602, "completion/complete requires params.ref.type".into()))?;
+    let ref_type = reference.get("type").and_then(Value::as_str).ok_or((
+        -32602,
+        "completion/complete requires params.ref.type".into(),
+    ))?;
     if ref_type != "ref/resource" {
         return Err((
             -32602,
@@ -442,10 +442,10 @@ pub(crate) async fn handle_completion_complete(
         .filter(|s| !s.is_empty())
         .ok_or((-32602, "completion/complete requires params.ref.uri".into()))?;
 
-    let argument = params
-        .get("argument")
-        .and_then(Value::as_object)
-        .ok_or((-32602, "completion/complete requires params.argument".into()))?;
+    let argument = params.get("argument").and_then(Value::as_object).ok_or((
+        -32602,
+        "completion/complete requires params.argument".into(),
+    ))?;
     let arg_name = argument.get("name").and_then(Value::as_str).ok_or((
         -32602,
         "completion/complete requires params.argument.name".into(),
@@ -465,11 +465,11 @@ pub(crate) async fn handle_completion_complete(
             }
             let store = state
                 .artifact_store()
-                .map_err(|e| (-32000, e.to_string()))?;
+                .map_err(|_| (-32000, "Failed to access artifact store".into()))?;
             let base_url = format!("http://{}", state.bind);
             let items = store
                 .list(None, 200, &base_url)
-                .map_err(|e| (-32000, e.to_string()))?;
+                .map_err(|_| (-32000, "Failed to list artifacts".into()))?;
             let candidates: Vec<String> = items.into_iter().map(|art| art.id).collect();
             Ok(build_completion_response(candidates, arg_value))
         }
