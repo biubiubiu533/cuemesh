@@ -31,9 +31,21 @@ fn label(value: &Value) -> Option<&str> {
 }
 
 fn project(app: &str, query: &Query, reply: &Value) -> Result<Value, ServerError> {
+    if reply["isError"] == true || reply["result"]["isError"] == true {
+        return Err(ServerError::BadGateway(
+            "DCC returned an error instead of a scene inventory".into(),
+        ));
+    }
     // Core may wrap a legacy 3ds Max data result, a Python skill context,
-    // or a native UE4 receipt with the actors directly in its output.
+    // or a native UE4 MCP receipt. UE4.18 sends the actor list below
+    // `result.structuredContent.data`, while newer adapters may expose the
+    // structured content directly. Keep the accepted envelopes explicit so
+    // arbitrary nested payloads are never treated as a scene inventory.
     let (data, rows) = [
+        &reply["result"]["structuredContent"]["data"],
+        &reply["result"]["structuredContent"],
+        &reply["structuredContent"]["data"],
+        &reply["structuredContent"],
         &reply["context"]["data"],
         &reply["context"],
         &reply["data"],
@@ -250,5 +262,89 @@ mod tests {
         )
         .is_err());
         assert!(project("unreal", &query("unreal").unwrap(), &json!({"nodes":[]})).is_err());
+    }
+
+    #[test]
+    fn unreal_418_mcp_structured_content_envelope_is_projected() {
+        let result = read(
+            "unreal",
+            json!({
+                "request_id":"ue418-read",
+                "result": {
+                    "structuredContent": {
+                        "data": {
+                            "count": 2,
+                            "actors": [
+                                {"name":"Block","class":"StaticMeshActor"},
+                                {"name":"Camera","class":"CameraActor"}
+                            ]
+                        }
+                    }
+                }
+            }),
+        );
+        assert_eq!(result["request_id"], "ue418-read");
+        assert_eq!(result["count"], 2);
+        assert_eq!(
+            result["objects"],
+            json!([
+                {"name":"Block","type":"StaticMeshActor"},
+                {"name":"Camera","type":"CameraActor"}
+            ])
+        );
+        assert_eq!(result["truncated"], false);
+    }
+
+    #[test]
+    fn structured_content_data_keeps_truncation_metadata() {
+        let result = read(
+            "unreal",
+            json!({
+                "structuredContent": {
+                    "data": {
+                        "count": 201,
+                        "truncated": true,
+                        "actors": [{"name":"Block","class":"Actor"}]
+                    }
+                }
+            }),
+        );
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["objects"][0]["name"], "Block");
+    }
+
+    #[test]
+    fn structured_content_direct_actors_are_supported_without_legacy_fallback() {
+        let result = read(
+            "unreal",
+            json!({
+                "context": {"actors": []},
+                "result": {
+                    "structuredContent": {
+                        "actors": ["Block", "Camera"],
+                        "count": 2
+                    }
+                }
+            }),
+        );
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["objects"][0]["name"], "Block");
+        assert_eq!(result["objects"][1]["name"], "Camera");
+    }
+
+    #[test]
+    fn structured_content_error_receipt_cannot_become_a_scene_inventory() {
+        let result = project(
+            "unreal",
+            &query("unreal").unwrap(),
+            &json!({
+                "result": {
+                    "isError": true,
+                    "structuredContent": {"data": {"actors": [{"name":"forged"}]}}
+                }
+            }),
+        );
+        assert!(result.is_err());
     }
 }
