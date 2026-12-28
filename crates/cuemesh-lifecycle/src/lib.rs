@@ -13,7 +13,9 @@ mod tree;
 mod windows;
 
 pub use lock::{is_held, InstanceLock, LockError};
-pub use process::{force_exit, is_alive, request_exit, Owner};
+pub use process::{
+    force_exit, is_alive, is_same_process_alive, process_start_time, request_exit, Owner,
+};
 pub use signal::shutdown_requested;
 pub use tree::{kill_all, ContainedChild};
 
