@@ -339,6 +339,7 @@ agents:
         &user_a,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -414,6 +415,7 @@ agents:
         &user_b,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -477,6 +479,7 @@ agents:
         },
         &user_c,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
         None,
     )
     .await
@@ -549,6 +552,7 @@ agents:
         &user_d,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -618,6 +622,7 @@ agents:
         &user_d2,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         Some(resume_plan),
+        None,
     )
     .await
     .unwrap_err();
@@ -666,6 +671,7 @@ agents:
         &user_d2,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         Some(stale_fresh_plan),
+        None,
     )
     .await
     .unwrap_err();
@@ -1816,6 +1822,7 @@ agents:
         0,
         &SessionPolicyRecord {
             revision: 1,
+            foreground_agent_id: None,
             session_id: s_xprov.id.clone(),
             account_id: accounts::DEFAULT_ACCOUNT_ID.to_owned(),
             provider: PolicyProvider::CodexAppServer,
@@ -2076,4 +2083,119 @@ agents:
     assert_eq!(rev_after.revision, 1);
     assert!(rev_after.revoked);
     assert_eq!(rev_after.sync_state, PolicySyncState::Revoked);
+}
+
+#[tokio::test]
+async fn cross_provider_fallback_preserves_saved_read_only_without_override() {
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+
+    // 1. Saved Claude `plan` (read-only) falling back to Codex manifest with `workspace-write`.
+    let claude_session = "ses_claude_plan_to_codex";
+    let claude_record = SessionPolicyRecord {
+        foreground_agent_id: None,
+        revision: 1,
+        session_id: claude_session.into(),
+        account_id: accounts::DEFAULT_ACCOUNT_ID.into(),
+        provider: PolicyProvider::ClaudeCli,
+        sync_state: PolicySyncState::Effective,
+        desired: Some(NormalizedPolicy {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        }),
+        configured: Some(NormalizedPolicy {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        }),
+        effective: Some(NormalizedPolicy {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        }),
+        proven_callable: true,
+        revoked: false,
+        last_actor: None,
+        last_source: None,
+        last_receipt: None,
+        last_error: None,
+        updated_at: now(),
+        verified_at: Some(now()),
+    };
+    save_record(store.as_ref(), claude_session, 0, &claude_record)
+        .await
+        .unwrap();
+    let codex_write_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": ["nonexistent"],
+        "protocol": "codex-app-server",
+        "sandbox": "workspace-write",
+        "approval_policy": "on-request"
+    }))
+    .unwrap();
+    let codex_plan = resolve_codex_turn_policy(
+        store.as_ref(),
+        claude_session,
+        accounts::DEFAULT_ACCOUNT_ID,
+        &codex_write_entry,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(codex_plan.expected_sandbox.as_deref(), Some("read-only"));
+    assert_eq!(
+        codex_plan.expected_approval_policy.as_deref(),
+        Some("on-request")
+    );
+
+    // 2. Saved Codex `read-only` (without `permission_mode`) falling back to Claude `acceptEdits`.
+    let codex_session = "ses_codex_ro_to_claude";
+    let codex_record = SessionPolicyRecord {
+        foreground_agent_id: None,
+        revision: 1,
+        session_id: codex_session.into(),
+        account_id: accounts::DEFAULT_ACCOUNT_ID.into(),
+        provider: PolicyProvider::CodexAppServer,
+        sync_state: PolicySyncState::Effective,
+        desired: Some(NormalizedPolicy {
+            sandbox: Some("read-only".into()),
+            approval_policy: Some("on-request".into()),
+            ..Default::default()
+        }),
+        configured: Some(NormalizedPolicy {
+            sandbox: Some("read-only".into()),
+            approval_policy: Some("on-request".into()),
+            ..Default::default()
+        }),
+        effective: Some(NormalizedPolicy {
+            sandbox: Some("read-only".into()),
+            approval_policy: Some("on-request".into()),
+            ..Default::default()
+        }),
+        proven_callable: true,
+        revoked: false,
+        last_actor: None,
+        last_source: None,
+        last_receipt: None,
+        last_error: None,
+        updated_at: now(),
+        verified_at: Some(now()),
+    };
+    save_record(store.as_ref(), codex_session, 0, &codex_record)
+        .await
+        .unwrap();
+    let claude_write_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": ["nonexistent"],
+        "protocol": "claude-cli",
+        "permission_mode": "acceptEdits"
+    }))
+    .unwrap();
+    let claude_plan = resolve_claude_turn_policy(
+        store.as_ref(),
+        codex_session,
+        accounts::DEFAULT_ACCOUNT_ID,
+        &claude_write_entry,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(claude_plan.expected_claude_mode.as_deref(), Some("plan"));
 }
