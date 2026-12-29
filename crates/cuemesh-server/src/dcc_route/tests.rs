@@ -682,7 +682,7 @@ async fn scoped_launch_replaces_ambient_servers_for_codex_and_claude_only_on_thi
     assert!(!connection.confirms_codex(&unknown));
     let mut claude = state.directory.agent("worker").unwrap().entrypoints["acp"].clone();
     claude.extra.insert("tools".into(), json!("Bash,Write"));
-    let restricted = super::claude_entry(&claude);
+    let restricted = super::claude_entry(&state, &claude);
     assert_eq!(restricted.extra["tools"], "");
     assert!(restricted
         .command
@@ -690,6 +690,91 @@ async fn scoped_launch_replaces_ambient_servers_for_codex_and_claude_only_on_thi
         .iter()
         .any(|item| item == "--disable-slash-commands"));
     assert_eq!(claude.extra["tools"], "Bash,Write");
+}
+
+#[tokio::test]
+async fn bound_catalog_uses_only_the_local_owners_provider_settings() {
+    let f = Fixture::new("claude-cli").await;
+    let task = f.claim(true).await;
+    let mut state = deployment::for_attempt(&f.state, &task).await.unwrap();
+    let mut entry = state.directory.agent("worker").unwrap().entrypoints["acp"].clone();
+    entry.command = Some(vec!["claude".into()]);
+    entry.extra.insert("discover_models".into(), json!(true));
+    let settings = |app: &AppState, entry: &cuemesh_manifest::Entrypoint| {
+        let restricted = super::claude_entry(app, entry);
+        assert_eq!(restricted.extra["tools"], "");
+        assert_eq!(restricted.extra["disable_all_hooks"], true);
+        let args = restricted.command.unwrap();
+        assert_eq!(args[args.len() - 2], "--setting-sources");
+        args.last().unwrap().clone()
+    };
+    assert_eq!(settings(&state, &entry), "");
+    state.local_discovery = Some(crate::runtime_discovery::Discovery::new(
+        f._root.path().to_owned(),
+        &state,
+    ));
+    assert_eq!(settings(&state, &entry), "user");
+    assert_eq!(settings(&state.relay_ingress(), &entry), "");
+    for (key, value) in [
+        ("discover_models", json!(false)),
+        ("models", json!(["custom"])),
+        ("claude_config_dir", json!("other")),
+        ("env", json!({"HOME":"other"})),
+    ] {
+        let mut other = entry.clone();
+        other.extra.insert(key.into(), value);
+        assert_eq!(settings(&state, &other), "");
+    }
+    let mut other = entry.clone();
+    other.command.as_mut().unwrap().push("--settings".into());
+    assert_eq!(settings(&state, &other), "");
+    let mut remote = state.clone();
+    remote.mode = "remote".into();
+    assert_eq!(settings(&remote, &entry), "");
+    remote.mode = "local".into();
+    remote.bind = "0.0.0.0:1111".into();
+    assert_eq!(settings(&remote, &entry), "");
+    state.deployment = None;
+    assert_eq!(settings(&state, &entry), "");
+}
+
+#[test]
+fn scoped_hook_policy_and_tier_share_one_argument() {
+    for (tier, restricted, expected) in [
+        (None, false, None),
+        (None, true, Some(json!({"disableAllHooks":true}))),
+        (Some("fast"), false, Some(json!({"fastMode":true}))),
+        (
+            Some("standard"),
+            true,
+            Some(json!({"disableAllHooks":true,"fastMode":false})),
+        ),
+        (
+            Some("fast"),
+            true,
+            Some(json!({"disableAllHooks":true,"fastMode":true})),
+        ),
+    ] {
+        let mut cmd = tokio::process::Command::new("never-launch");
+        crate::run_options::RunOptions {
+            tier: tier.map(str::to_owned),
+            ..Default::default()
+        }
+        .apply(&mut cmd, restricted);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        match expected {
+            None => assert!(args.is_empty()),
+            Some(settings) => {
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], "--settings");
+                assert_eq!(serde_json::from_str::<Value>(args[1]).unwrap(), settings);
+            }
+        }
+    }
 }
 
 #[tokio::test]

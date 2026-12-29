@@ -207,16 +207,53 @@ pub(super) async fn require_scoped_runtime(
     Ok(())
 }
 
-/// Claude's --strict-mcp-config controls only MCP. Disable built-in tools,
-/// including the shell, separately for this invocation.
-pub(super) fn claude_entry(entry: &cuemesh_manifest::Entrypoint) -> cuemesh_manifest::Entrypoint {
+/// Only an owner-local runtime that already discovers the user's model catalog
+/// can use the provider settings behind that catalog. Never read credentials in
+/// CueMesh or project them into argv, manifests, events or the panel.
+fn owner_model_settings(state: &AppState, entry: &cuemesh_manifest::Entrypoint) -> bool {
+    state.mode == "local"
+        && state
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        && state.allows_anonymous_owner()
+        && state.scope.account_id == accounts::DEFAULT_ACCOUNT_ID
+        && state.isolation.is_none()
+        && state.deployment.as_ref().is_some_and(|contract| {
+            let servers = &contract.accessible_resources.mcp_servers;
+            contract.read_only() && servers.len() == 1 && servers.contains_key("dcc")
+        })
+        && !state.resource_policy.configured()
+        && state.local_discovery.is_some()
+        && is_claude_cli(entry)
+        && entry.extra.get("discover_models").and_then(Value::as_bool) == Some(true)
+        && !entry.extra.contains_key("models")
+        && !entry.extra.contains_key("claude_config_dir")
+        && !entry.extra.contains_key("env")
+        && entry.command.as_deref().is_some_and(
+            |args| matches!(args, [program] if program == "claude" || program == "claude.exe"),
+        )
+}
+
+/// Keep the instance's isolated MCP connection, no shell, no project or local
+/// settings, no user hooks, and no slash commands. Never retry on auth failure.
+pub(super) fn claude_entry(
+    state: &AppState,
+    entry: &cuemesh_manifest::Entrypoint,
+) -> cuemesh_manifest::Entrypoint {
+    let user_settings = owner_model_settings(state, entry);
     let mut entry = entry.clone();
     entry.extra.insert("tools".into(), json!(""));
+    entry.extra.insert("disable_all_hooks".into(), json!(true));
     if let Some(command) = &mut entry.command {
         command.extend([
             "--disable-slash-commands".into(),
             "--setting-sources".into(),
-            String::new(),
+            if user_settings {
+                "user".into()
+            } else {
+                String::new()
+            },
         ]);
     }
     entry

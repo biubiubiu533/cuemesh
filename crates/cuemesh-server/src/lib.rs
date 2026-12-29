@@ -4134,7 +4134,7 @@ async fn acp_request_inner(
         };
         let restricted;
         let entrypoint = if panel {
-            restricted = dcc_route::claude_entry(entrypoint);
+            restricted = dcc_route::claude_entry(state, entrypoint);
             &restricted
         } else {
             entrypoint
@@ -4898,9 +4898,10 @@ async fn spawn_agent_process_with_resume(
         process.args(["--mcp-config", config]);
     }
     if is_claude_cli(entrypoint) {
-        if let Some(options) = run_options {
-            options.apply(&mut process);
-        }
+        let disable_hooks = entrypoint.extra.get("disable_all_hooks") == Some(&Value::Bool(true));
+        run_options
+            .unwrap_or(&run_options::RunOptions::default())
+            .apply(&mut process, disable_hooks);
         process.args([
             "--print",
             "--verbose",
