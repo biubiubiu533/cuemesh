@@ -8,6 +8,7 @@
   "packages": {
     ".": {
       "component": "cuemesh",
+      "bump-minor-pre-major": true,
       "version-file": "version.txt",
       "extra-files": [
         {
