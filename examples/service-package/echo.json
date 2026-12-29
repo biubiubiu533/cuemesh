@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "source": "https://packages.example.invalid/echo/1.0.0.json",
   "host_min": "0.12.0",
-  "host_before": "1.0.0",
+  "host_before": "2.0.0",
   "platforms": ["windows-x86_64", "windows-aarch64", "macos-x86_64", "macos-aarch64", "linux-x86_64", "linux-aarch64"],
   "launch": "remote",
   "connection": {
