@@ -1840,13 +1840,20 @@ fn classify_interrupted_receipt(
     }
 }
 
+// Only a runtime with an active interrupt handler subscribes. This is scoped
+// to one execution, never a process-wide registry of runs or sessions.
+tokio::task_local! {
+    pub(super) static STOP: tokio::sync::watch::Sender<()>;
+}
+
 async fn run_execution_with_receipt_finalization<T>(
     state: &AppState,
     task: &TaskRecord,
     session_id: &str,
     execution: impl std::future::Future<Output = Result<T, ServerError>>,
 ) -> Result<T, ServerError> {
-    let mut execution = Box::pin(execution);
+    let (stop, _) = tokio::sync::watch::channel(());
+    let mut execution = Box::pin(STOP.scope(stop.clone(), execution));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
@@ -1874,8 +1881,14 @@ async fn run_execution_with_receipt_finalization<T>(
                 let current = state.store.get_task(&task.id).await?;
                 let (final_state, final_reason) =
                     classify_interrupted_receipt(current.as_ref(), None);
-                if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
-                    || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
+                let owned = current.as_ref().filter(|run| run.lease_generation == task.lease_generation
+                    && run.lease_owner == task.lease_owner && run.attempts == task.attempts);
+                if owned.is_none_or(|run| run.status != "running") {
+                    // A revoked lease still drops immediately. A stop can wait
+                    // briefly for a provider receipt, never for new work.
+                    if owned.is_some_and(|run| run.status == "cancel_requested") && stop.send(()).is_ok() {
+                        let _ = timeout(Duration::from_secs(2), &mut execution).await;
+                    }
                     drop(execution);
                     command_receipts::finalize_open_receipts(
                         state,

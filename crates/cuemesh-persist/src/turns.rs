@@ -535,7 +535,23 @@ pub(super) fn append_delta(
     event: &EventRecord,
     at: &str,
 ) -> Result<bool, PersistError> {
-    if active_task(transaction, task, at)?.as_deref() != Some("running") {
+    let active = active_task(transaction, task, at)?;
+    if event.event_type == "prompt.provider_cancelled" {
+        // This receipt is the sole write admitted after a stop. It must
+        // belong to the current lease and cannot authorize a later attempt.
+        if active.as_deref() != Some("cancel_requested")
+            || task.kind != "prompt"
+            || task.session_id.as_deref() != Some(event.session_id.as_str())
+            || event.data["run_id"] != task.id
+            || event.data["attempt"] != task.attempts
+            || event.data["status"] != "interrupted"
+        {
+            return Ok(false);
+        }
+        write_event(transaction, event)?;
+        return Ok(true);
+    }
+    if active.as_deref() != Some("running") {
         return Ok(false);
     }
     write_runtime_event(transaction, task, event)?;
@@ -634,7 +650,13 @@ pub(super) fn finish(
     if matches!(task.status.as_str(), "retry_wait" | "failed" | "cancelled")
         && started(&transaction, &task)?
         && (task.needs_reconciliation()
-            || !(task.status == "failed" && confirmed_provider_failure(&transaction, &task)?))
+            || !match task.status.as_str() {
+                "failed" => confirmed_provider_failure(&transaction, &task)?,
+                "cancelled" if current == "cancel_requested" => {
+                    confirmed_provider_cancel(&transaction, &task)?
+                }
+                _ => false,
+            })
     {
         mark_uncertain(&mut task);
     }
@@ -852,6 +874,18 @@ pub(super) fn started(connection: &Connection, task: &TaskRecord) -> db::Result<
                )
          )",
         params![task.session_id, task.id],
+        |row| row.get(0),
+    )
+}
+
+fn confirmed_provider_cancel(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1
+           AND event_type='prompt.provider_cancelled'
+           AND json_extract(data_json,'$.run_id')=?2
+           AND CAST(json_extract(data_json,'$.attempt') AS TEXT)=?3
+           AND json_extract(data_json,'$.status')='interrupted')",
+        params![task.session_id, task.id, task.attempts.to_string()],
         |row| row.get(0),
     )
 }

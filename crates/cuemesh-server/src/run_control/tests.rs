@@ -38,6 +38,54 @@ async fn begin(f: &Fixture, scenario: &str) -> (TaskRecord, tokio::task::JoinHan
     (task, execution)
 }
 
+#[tokio::test]
+async fn codex_stop_requires_the_matching_terminal_receipt_before_resend() {
+    for (case, confirmed) in [
+        ("approval-fixture", true),
+        ("stream-fixture", true),
+        ("gateway-fixture", true),
+        ("wrong-request gateway-fixture", false),
+        ("wrong-args gateway-fixture", false),
+        ("parallel gateway-fixture", false),
+        ("notify-first approval-fixture", true),
+        ("wrong-turn approval-fixture", false),
+        ("wrong-thread approval-fixture", false),
+        ("no-ack approval-fixture", false),
+        ("ack-only approval-fixture", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fixture::open(dir.path()).await;
+        let (task, execution) = begin(&f, &format!("confirmed-stop {case}")).await;
+        let waiting = if case == "stream-fixture" {
+            "prompt.delta"
+        } else {
+            "prompt.approval.requested"
+        };
+        f.wait_event(&task, waiting).await;
+        f.api(&format!("runs/{}/cancel", task.id), json!({})).await;
+        timeout(Duration::from_secs(8), execution)
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = f.state.store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, "cancelled");
+        assert_eq!(stopped.needs_reconciliation(), !confirmed, "{case}");
+        let (status, _) = f
+            .request(
+                "personal/codex/runs",
+                json!({"content":"continue","lane":"worker"}),
+            )
+            .await;
+        if confirmed {
+            assert!(status.is_success(), "{case}: {status}");
+            assert_eq!(f.state.store.list_tasks().await.unwrap().len(), 2);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{case}");
+            assert_eq!(f.state.store.list_tasks().await.unwrap().len(), 1);
+        }
+    }
+}
+
 fn answer(id: &str) -> Value {
     json!({"kind":"answer","idempotency_key":"respond",
     "payload":{"request_id":id,"content":{

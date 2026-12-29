@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 #[cfg(test)]
 mod gateway_guard_tests;
+mod interrupt;
 mod steering;
 
 const DEFAULT_WARM_IDLE_SECS: u64 = 300;
@@ -1290,6 +1291,11 @@ pub(super) async fn prompt<'a>(
     let mut active_commands = command_receipts::CommandTracker::default();
     let agent_id_owned = sink.task.agent_id.clone();
     let mut reusable = !direct;
+    let mut stop = conversations::STOP
+        .try_with(|sender| sender.subscribe())
+        .ok();
+    let mut tool_calls = steering::Calls::default();
+    let mut awaiting_approval = None;
     let turn_result = {
         let active_commands = &mut active_commands;
         let turn_future = async {
@@ -1300,7 +1306,6 @@ pub(super) async fn prompt<'a>(
             let mut inbox = steer::Inbox::new(account_id);
             let mut pending: Option<(u32, String)> = None;
             let mut rejected = None;
-            let mut tool_calls = steering::Calls::default();
             let mut active_mcp_calls =
                 ActiveMcpCalls::for_turn(&thread_id, &turn_id, sink.task.context.as_ref());
             let continuation = steering::Continuation {
@@ -1346,6 +1351,7 @@ pub(super) async fn prompt<'a>(
                     && value["params"]["turnId"]
                         .as_str()
                         .is_none_or(|id| id == turn_id);
+                awaiting_approval = interrupt::pending_gateway_request(&value, &active_mcp_calls);
                 handle_approval(
                     &mut process,
                     &value,
@@ -1355,6 +1361,7 @@ pub(super) async fn prompt<'a>(
                     request_matches.then_some(&mut active_mcp_calls),
                 )
                 .await?;
+                awaiting_approval = None;
                 // Form defaults and examples can contain credentials. Only the
                 // projected question belongs in the durable event ledger.
                 if !session_id_owned.is_empty()
@@ -1715,6 +1722,8 @@ pub(super) async fn prompt<'a>(
                 })
         };
         tokio::select! {
+            biased;
+            _ = interrupt::requested(&mut stop) => Err(ServerError::InvalidRequest("run stopped".into())),
             result = turn_future => result,
             error = watchdog => Err(error),
         }
@@ -1745,6 +1754,20 @@ pub(super) async fn prompt<'a>(
             Ok(output)
         }
         Err(err) => {
+            // Cancelling a pending approval also wakes its receiver, which
+            // can win the race with the worker's cancellation poll.
+            if !direct && matches!(err, ServerError::InvalidRequest(_)) {
+                interrupt::confirm(
+                    &mut process,
+                    sink,
+                    &thread_id,
+                    &turn_id,
+                    next_rpc_id,
+                    &mut tool_calls,
+                    awaiting_approval.as_ref(),
+                )
+                .await;
+            }
             // Stop the contained process tree before any store write so a stalled
             // receipt flush cannot keep timed-out or failed commands running.
             process.terminate().await;

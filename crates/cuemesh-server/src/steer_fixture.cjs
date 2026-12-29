@@ -47,11 +47,45 @@ createInterface({input:process.stdin}).on('line', line => {
       }
     })
   }
+  if (method === 'turn/interrupt') {
+    assert.deepEqual(msg.params, params)
+    if (!scenario.includes('confirmed-stop')) return process.exit(0)
+    // The RPC acknowledgement and the terminal notification are independent.
+    const result = {method:'turn/completed',params:{threadId:'thread',turn:{id:'turn',status:'interrupted'}}}
+    if (scenario.includes('wrong-turn')) result.params.turn.id = 'other'
+    if (scenario.includes('wrong-thread')) result.params.threadId = 'other'
+    if (scenario.includes('no-ack')) return send(result)
+    if (scenario.includes('notify-first')) send(result)
+    send({id,result:{}})
+    if (scenario.includes('ack-only')) return process.exit(0)
+    if (!scenario.includes('notify-first')) setTimeout(() => {
+      send(result)
+      if (scenario.includes('gateway-fixture')) {
+        send({method:'serverRequest/resolved',params:{threadId:'thread',requestId:scenario.includes('wrong-request') ? 91 : 92}})
+      }
+    }, 300)
+    return
+  }
   if (method === 'turn/start') {
     assert(!started)
     started = true
     scenario = JSON.stringify(msg.params.input)
     send({id,result:{turn:{id:'turn'}}})
+    if (scenario.includes('stream-fixture')) {
+      send({method:'item/agentMessage/delta',params:{...params,delta:'working'}})
+      return
+    }
+    if (scenario.includes('gateway-fixture')) {
+      const tool = {type:'mcpToolCall',id:'call',server:'dcc-mcp-gateway',tool:'call',arguments:{}}
+      send({method:'item/started',params:{...params,item:tool}})
+      if (scenario.includes('parallel gateway-fixture')) send({method:'item/started',params:{...params,item}})
+      send({id:92,method:'mcpServer/elicitation/request',params:{
+        ...params,mode:'form',serverName:tool.server,message:'Allow DCC operation?',
+        requestedSchema:{type:'object',properties:{}},
+        _meta:{codex_approval_kind:'mcp_tool_call',tool_name:'call',tool_params:scenario.includes('wrong-args') ? {other:true} : {}}
+      }})
+      return
+    }
     if (scenario.includes('form-fixture')) {
       send({id:81,method:'mcpServer/elicitation/request',params:{
         ...params,mode:'form',serverName:'fixture',message:'Where should the result go?',
