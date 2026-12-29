@@ -37,3 +37,5 @@ The gate requires native IDs, ordered bidirectional turns, attachment
 digests, reconnect recovery with zero duplicate effects and all owner
 sign-offs. It rejects raw transcripts, credentials, tokens, and authorization
 data.
+
+The ledger records exactly one row per provider, with nonempty native session and turn IDs and both canonical directions, `cuemesh_to_native` and `native_to_cuemesh`. Attachment digests are SHA-256 hex strings; an empty list is valid when no attachments were involved. Successful validation reports `external_session_ledger_schema_validated` and `native_effects_verified: false`: this checks the sanitized ledger contract only. The trusted producer must still execute and independently verify native client effects before claiming real federation.
