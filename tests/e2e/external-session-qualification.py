@@ -1,11 +1,13 @@
-"""Fail-closed evidence gate for real Codex/Claude federation qualification."""
+"""Validate the sanitized federation evidence ledger schema, not native effects."""
 from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 REQUIRED_BINARY_ENV = ("CUE_CODEX_BIN", "CUE_CLAUDE_BIN")
+REQUIRED_DIRECTIONS = {"cuemesh_to_native", "native_to_cuemesh"}
 FORBIDDEN_EVIDENCE_KEYS = {
     "raw_transcript",
     "raw_transcripts",
@@ -74,17 +76,53 @@ def main() -> int:
     reject_default_home("CLAUDE_CONFIG_DIR", claude_home, ".claude")
     for env_name in REQUIRED_BINARY_ENV:
         require_existing_absolute_file(env_name)
-    evidence = json.loads(raw_path.read_text(encoding="utf-8"))
+    try:
+        evidence = json.loads(raw_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit("invalid evidence JSON") from exc
+    if not isinstance(evidence, dict):
+        raise SystemExit("evidence must be an object")
     if evidence.get("evidence_level") != "real_client_verified":
         raise SystemExit("evidence_level must be real_client_verified")
     providers = evidence.get("providers")
-    if not isinstance(providers, list) or {row.get("provider") for row in providers} != {"codex", "claude"}:
-        raise SystemExit("evidence must contain both Codex and Claude rows")
+    if (
+        not isinstance(providers, list)
+        or len(providers) != 2
+        or not all(isinstance(row, dict) for row in providers)
+        or not all(row.get("provider") in ("codex", "claude") for row in providers)
+        or providers[0]["provider"] == providers[1]["provider"]
+    ):
+        raise SystemExit("evidence must contain exactly one Codex and one Claude row")
     for row in providers:
-        for field in ("native_session_id", "native_turn_ids", "directions", "attachment_digests"):
-            if field not in row:
-                raise SystemExit(f"missing provider evidence field {field}")
-        if row.get("duplicate_effects", 1) != 0 or row.get("ordered_after_reconnect") is not True:
+        session_id = row.get("native_session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise SystemExit("native_session_id must be a nonempty string")
+        turn_ids = row.get("native_turn_ids")
+        if (
+            not isinstance(turn_ids, list)
+            or len(turn_ids) < 2
+            or not all(isinstance(turn_id, str) and turn_id.strip() for turn_id in turn_ids)
+            or len(set(turn_ids)) != len(turn_ids)
+        ):
+            raise SystemExit("native_turn_ids must contain at least two unique nonempty strings")
+        directions = row.get("directions")
+        if (
+            not isinstance(directions, list)
+            or len(directions) != len(REQUIRED_DIRECTIONS)
+            or not all(isinstance(direction, str) for direction in directions)
+            or set(directions) != REQUIRED_DIRECTIONS
+        ):
+            raise SystemExit("directions must contain cuemesh_to_native and native_to_cuemesh")
+        attachment_digests = row.get("attachment_digests")
+        # Empty is a valid no-attachment ledger; an attachment exercise still needs
+        # the trusted harness to demonstrate the expected attachment and digest.
+        if not isinstance(attachment_digests, list) or not all(
+            isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+            for digest in attachment_digests
+        ):
+            raise SystemExit("attachment_digests must be a list of SHA-256 hex strings")
+        duplicate_effects = row.get("duplicate_effects")
+        if type(duplicate_effects) is not int or duplicate_effects != 0 or row.get("ordered_after_reconnect") is not True:
             raise SystemExit("provider evidence contains duplicates or unordered reconnect history")
     if evidence.get("owner_signoffs") != ["#120", "#162", "#174", "#160", "#190"]:
         raise SystemExit("owner sign-offs are incomplete")
@@ -92,7 +130,8 @@ def main() -> int:
         raise SystemExit(
             "raw transcripts, credentials, tokens, and authorization data must not be stored"
         )
-    print(json.dumps({"status":"real_client_federation_evidence_validated",
+    print(json.dumps({"status":"external_session_ledger_schema_validated",
+                      "native_effects_verified":False,
                       "providers":["codex","claude"], "ordered_after_reconnect":True,
                       "duplicate_effects":0}, sort_keys=True))
     return 0
