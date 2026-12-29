@@ -123,8 +123,9 @@ fn rejects_incompatible_unsafe_or_ambiguous_packages() {
         ),
         ("secret_ref", "env:OTHER", "invalid descriptor"),
     ] {
-        let bytes =
-            modified_from(&package, &base_trust, &policy, |p| p["connection"][key] = json!(val));
+        let bytes = modified_from(&package, &base_trust, &policy, |p| {
+            p["connection"][key] = json!(val)
+        });
         let pin = Trust::load(&policy).unwrap().pins.remove(0);
         assert_eq!(store.stage(&pin, &bytes), Err(expected));
         assert_eq!(pin.verify_for_host(&bytes, "1.0.0"), Err(expected));
