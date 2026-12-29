@@ -239,24 +239,38 @@ impl From<PersistError> for LiveCallError {
     }
 }
 
+fn default_approval_mode_on_deserialize() -> String {
+    "ui".into()
+}
+
+fn default_voice_max_risk() -> String {
+    "read".into()
+}
+
+fn default_always_ui() -> Vec<String> {
+    DEFAULT_ALWAYS_UI.iter().map(|s| (*s).to_owned()).collect()
+}
+
 /// Global live-call approval configuration stored in `live:config`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
 pub struct LiveApprovalConfig {
     /// `ui` | `voice` | `auto`
+    #[serde(default = "default_approval_mode_on_deserialize")]
     pub mode: String,
     /// `none` | `read` | `write`
+    #[serde(default = "default_voice_max_risk")]
     pub voice_max_risk: String,
     /// Operations that can never be approved by voice.
+    #[serde(default = "default_always_ui")]
     pub always_ui: Vec<String>,
 }
 
 impl Default for LiveApprovalConfig {
     fn default() -> Self {
         Self {
-            mode: "ui".into(),
-            voice_max_risk: "read".into(),
-            always_ui: DEFAULT_ALWAYS_UI.iter().map(|s| (*s).to_owned()).collect(),
+            mode: "voice".into(),
+            voice_max_risk: default_voice_max_risk(),
+            always_ui: default_always_ui(),
         }
     }
 }
@@ -362,34 +376,66 @@ impl ApprovalRisk {
     }
 }
 
-pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -> ApprovalRisk {
-    let combined = format!("{title} {detail}").to_lowercase();
+fn has_always_ui_marker(combined: &str, always_ui: &[String]) -> bool {
     if always_ui
         .iter()
         .any(|kw| !kw.trim().is_empty() && combined.contains(&kw.trim().to_lowercase()))
     {
-        return ApprovalRisk::AlwaysUi;
+        return true;
     }
     const ELEVATED_UI_ONLY_MARKERS: &[&str] = &[
         "elevated permissions",
         "permissions:",
         "open url:",
         "confirm external url",
+        "transmit",
+        "send",
+        "upload",
+        "export",
     ];
-    if ELEVATED_UI_ONLY_MARKERS
+    ELEVATED_UI_ONLY_MARKERS
         .iter()
         .any(|marker| combined.contains(marker))
-    {
-        return ApprovalRisk::AlwaysUi;
-    }
+}
+
+fn has_write_keyword(combined: &str) -> bool {
     const WRITE_KEYWORDS: &[&str] = &[
         "write", "edit", "modify", "create", "save", "exec", "command", "bash", "shell", "install",
         "commit", "push", "patch", "apply", "update", "move", "rename",
     ];
-    if WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+    WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -> ApprovalRisk {
+    let combined = format!("{title} {detail}").to_lowercase();
+    if has_always_ui_marker(&combined, always_ui) {
+        return ApprovalRisk::AlwaysUi;
+    }
+    if has_write_keyword(&combined) {
         return ApprovalRisk::Write;
     }
-    ApprovalRisk::Read
+    // A presentation title alone is never an authoritative capability risk;
+    // untyped, ambiguous, or mixed requests require explicit UI confirmation.
+    ApprovalRisk::AlwaysUi
+}
+
+pub fn classify_pending_approval_risk(
+    title: &str,
+    detail: &str,
+    verified_read_only: bool,
+    always_ui: &[String],
+) -> ApprovalRisk {
+    let combined = format!("{title} {detail}").to_lowercase();
+    if has_always_ui_marker(&combined, always_ui) {
+        return ApprovalRisk::AlwaysUi;
+    }
+    if has_write_keyword(&combined) {
+        return ApprovalRisk::Write;
+    }
+    if verified_read_only {
+        return ApprovalRisk::Read;
+    }
+    ApprovalRisk::AlwaysUi
 }
 
 pub fn voice_may_approve(config: &LiveApprovalConfig, risk: ApprovalRisk) -> bool {
@@ -643,7 +689,7 @@ pub trait LiveUpstreamHandle: Send + Sync {
         None
     }
 
-    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
     fn append_text(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -1290,7 +1336,7 @@ struct CodexLiveWriter {
 }
 
 impl CodexLiveWriter {
-    async fn send_request(&mut self, session_id: &str, method: &str, params: Value) {
+    async fn send_request(&mut self, session_id: &str, method: &str, params: Value) -> bool {
         let id = self.next_id;
         self.next_id += 1;
         if let Ok(payload) =
@@ -1311,12 +1357,13 @@ impl CodexLiveWriter {
             context_budget::append_wire_frame(session_id, "tx-live", &wire_meta);
             let mut line = payload.into_bytes();
             line.push(b'\n');
-            let _ = timeout(Duration::from_secs(2), async {
-                let _ = self.stdin.write_all(&line).await;
-                let _ = self.stdin.flush().await;
+            return timeout(Duration::from_secs(2), async {
+                self.stdin.write_all(&line).await.is_ok() && self.stdin.flush().await.is_ok()
             })
-            .await;
+            .await
+            .unwrap_or(false);
         }
+        false
     }
 }
 
@@ -1333,11 +1380,11 @@ impl LiveUpstreamHandle for CodexLiveHandle {
         self.transcript_ids.take()
     }
 
-    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
             let mut guard = self.writer.lock().await;
             if let Some(writer) = guard.as_mut() {
-                writer
+                return writer
                     .send_request(
                         &self.session_id,
                         "thread/realtime/appendSpeech",
@@ -1348,6 +1395,7 @@ impl LiveUpstreamHandle for CodexLiveHandle {
                     )
                     .await;
             }
+            false
         })
     }
 
@@ -1406,8 +1454,8 @@ impl LiveUpstreamHandle for CodexLiveHandle {
 struct NoopUpstreamHandle;
 
 impl LiveUpstreamHandle for NoopUpstreamHandle {
-    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
     }
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
@@ -1464,6 +1512,9 @@ struct ActiveCall {
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
     /// follower cancellation events do not speak a duplicate announcement.
     announced_cancelled: Mutex<std::collections::HashSet<String>>,
+    /// Approval IDs announced on this call so an unrelated "yes" spoken before
+    /// the card is presented cannot approve it.
+    announced_approvals: Mutex<std::collections::HashSet<String>>,
     /// Tracks the optional `liveVideoV1` share binding and fenced closed generations.
     video: Mutex<video::LiveVideoShareTracker>,
     closed: std::sync::atomic::AtomicBool,
@@ -2154,6 +2205,7 @@ pub(super) async fn create_session(
         #[cfg(test)]
         before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
+        announced_approvals: Mutex::new(std::collections::HashSet::new()),
         video: Mutex::new(video::LiveVideoShareTracker::new(accepted_video.clone())),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2801,18 +2853,27 @@ async fn submit_live_input(
                 .await?;
         }
         let config = load_live_config(&state).await?;
-        let risk =
-            classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
+        let risk = classify_pending_approval_risk(
+            &pending.title,
+            &pending.detail,
+            pending.verified_read_only,
+            &config.approval.always_ui,
+        );
         match intent {
             VoiceApprovalIntent::Approve => {
                 let actor = crate::artifacts::mcp_provider::require_scoped_approver(
                     &state,
                     Some(principal),
                 )?;
+                let announced = call
+                    .announced_approvals
+                    .lock()
+                    .await
+                    .contains(&pending.approval_id);
                 if let Some(opt_id) = pending
                     .allow_option_id
                     .as_deref()
-                    .filter(|_| voice_may_approve(&config.approval, risk))
+                    .filter(|_| announced && voice_may_approve(&config.approval, risk))
                 {
                     call.decide(&state, &pending, opt_id, "allow", &actor)
                         .await?;
@@ -3966,7 +4027,17 @@ fn spawn_reply_follower(
                                 )
                             };
                             let cfg = load_live_config(&state).await.unwrap_or_default();
-                            let risk = classify_approval_risk(title, detail, &cfg.approval.always_ui);
+                            let verified_read_only = ev
+                                .data
+                                .get("verified_read_only")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let risk = classify_pending_approval_risk(
+                                title,
+                                detail,
+                                verified_read_only,
+                                &cfg.approval.always_ui,
+                            );
                             let has_allow_option = run_approvals::has_allow_option(&ev.data);
                             let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
                             call.upstream
@@ -3983,7 +4054,17 @@ fn spawn_reply_follower(
                                     "[CueMesh Approval Needed — tell the user right now that permission is required and they need to click Allow or Decline in the approval card inside the app UI]: {summary}"
                                 )
                             };
-                            call.upstream.append_speech(spoken_prompt).await;
+                            let delivered = call.upstream.append_speech(spoken_prompt).await;
+                            if delivered {
+                                if let Some(approval_id) =
+                                    ev.data.get("approval_id").and_then(Value::as_str)
+                                {
+                                    call.announced_approvals
+                                        .lock()
+                                        .await
+                                        .insert(approval_id.to_owned());
+                                }
+                            }
                         }
                         "prompt.completed" => {
                             if !model_reported {
@@ -4181,9 +4262,10 @@ mod tests {
     }
 
     impl LiveUpstreamHandle for StubUpstream {
-        fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
             Box::pin(async move {
                 self.spoken.lock().await.push(text);
+                true
             })
         }
         fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -4426,10 +4508,39 @@ agents:
         };
         assert_eq!(
             classify_approval_risk("List scene objects", "inspect camera", &cfg.always_ui),
+            ApprovalRisk::AlwaysUi
+        );
+        assert_eq!(
+            classify_pending_approval_risk(
+                "List scene objects",
+                "inspect camera",
+                true,
+                &cfg.always_ui
+            ),
             ApprovalRisk::Read
         );
         assert!(voice_may_approve(&cfg, ApprovalRisk::Read));
         assert!(!voice_may_approve(&cfg, ApprovalRisk::Write));
+
+        // Mixed read + egress titles must never be classified as Read, with or without read scope.
+        assert_eq!(
+            classify_pending_approval_risk(
+                "Read and transmit private records",
+                "Send records to a remote recipient",
+                false,
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
+        assert_eq!(
+            classify_pending_approval_risk(
+                "Read and transmit private records",
+                "Send records to a remote recipient",
+                true,
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
 
         let delete_risk =
             classify_approval_risk("Delete material", "remove shader", &cfg.always_ui);
@@ -4444,6 +4555,32 @@ agents:
         };
         assert!(!voice_may_approve(&auto_cfg, ApprovalRisk::AlwaysUi));
         assert!(voice_may_approve(&auto_cfg, ApprovalRisk::Write));
+
+        // Unknown-risk confirmations without positive read markers require UI.
+        assert_eq!(
+            classify_approval_risk(
+                "Clear session?",
+                "All messages will be lost.",
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
+        assert!(!voice_may_approve(&cfg, ApprovalRisk::AlwaysUi));
+        assert!(!voice_may_approve(&auto_cfg, ApprovalRisk::AlwaysUi));
+        // Substrings like "thread" must not match the "read" keyword.
+        assert_eq!(
+            classify_approval_risk("Reset thread state", "", &cfg.always_ui),
+            ApprovalRisk::AlwaysUi
+        );
+        // Incidental read words in the description must not downgrade an unclassified title.
+        assert_eq!(
+            classify_approval_risk(
+                "Clear session?",
+                "View messages before continuing; all messages will be lost.",
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
     }
 
     #[tokio::test]
@@ -4765,7 +4902,7 @@ agents:
         let (backend, _, _) = StubBackend::ok("v=0\r\n");
         let app = router(test_state(backend).await);
 
-        // Default live config is ui + read
+        // Default live config is voice + read
         let get_cfg = app
             .clone()
             .oneshot(
@@ -4784,8 +4921,52 @@ agents:
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(cfg.approval.mode, "ui");
+        assert_eq!(cfg.approval.mode, "voice");
         assert_eq!(cfg.approval.voice_max_risk, "read");
+
+        // Store UI-only mode, then PATCH approval without `mode`: mode stays `ui`.
+        let ui_cfg = LiveConfig {
+            approval: LiveApprovalConfig {
+                mode: "ui".into(),
+                voice_max_risk: "read".into(),
+                always_ui: vec!["delete".into()],
+            },
+            ..Default::default()
+        };
+        let set_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&ui_cfg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_ui.status(), StatusCode::OK);
+
+        let partial_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"approval":{"always_ui":["delete"]}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial_patch.status(), StatusCode::OK);
+        let after_partial: LiveConfig = serde_json::from_slice(
+            &axum::body::to_bytes(partial_patch.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_partial.approval.mode, "ui");
 
         // Update live config to voice + write
         let updated = LiveConfig {

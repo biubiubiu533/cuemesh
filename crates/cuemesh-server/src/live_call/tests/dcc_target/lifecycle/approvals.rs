@@ -359,7 +359,7 @@ async fn preview_and_resolution_agree_on_labels_and_uppercase_kinds() {
     for kind in [None, Some("ALLOW_ONCE")] {
         let (state, call, _, _guard) = fixture().await;
         enable_voice(&state).await;
-        let (_, _, waiting) = pending_options(&state, &call, json!([
+        let (_, approval_id, waiting) = pending_options(&state, &call, json!([
             {"optionId":"other","name":"Reject","kind":"REJECT_ONCE"},
             {"optionId":"chosen","name":if kind.is_none() {"Approve"} else {"Proceed"},"kind":kind}
         ])).await;
@@ -370,9 +370,136 @@ async fn preview_and_resolution_agree_on_labels_and_uppercase_kinds() {
             .unwrap();
         assert_eq!(peek.allow_option_id.as_deref(), Some("chosen"));
         assert_eq!(peek.deny_option_id.as_deref(), Some("other"));
+        call.announced_approvals.lock().await.insert(approval_id);
         let (_, Json(answer)) = say(&state, &call, "approve", "yes").await.unwrap();
         assert_eq!(answer["decision"], "approved");
         assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "chosen");
+    }
+}
+
+#[tokio::test]
+async fn spoken_approval_requires_card_announcement_before_resolving() {
+    let (state, call, _, _guard) = fixture().await;
+    enable_voice(&state).await;
+    let (_, approval_id, waiting) = pending(&state, &call).await;
+    // Wait for the background event follower to announce this card once so it
+    // cannot race the unannounced check below.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !call.announced_approvals.lock().await.contains(&approval_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "follower did not announce approval card {approval_id}"
+        );
+        tokio::task::yield_now().await;
+    }
+    call.announced_approvals.lock().await.remove(&approval_id);
+
+    let (_, Json(blocked)) = say(&state, &call, "premature-yes", "yes").await.unwrap();
+    assert_eq!(
+        blocked["requiresUi"], true,
+        "unexpected response: {blocked}"
+    );
+    assert_eq!(
+        blocked["approvalResolved"], false,
+        "unexpected response: {blocked}"
+    );
+    assert_eq!(
+        state
+            .pending_run_approvals
+            .for_session(&call.session_id)
+            .await
+            .len(),
+        1
+    );
+
+    call.announced_approvals.lock().await.insert(approval_id);
+    let (_, Json(approved)) = say(&state, &call, "confirmed-yes", "yes").await.unwrap();
+    assert_eq!(approved["decision"], "approved");
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "accept");
+}
+
+#[tokio::test]
+async fn voice_approval_requires_verified_read_only_scope_and_blocks_mixed_or_unknown() {
+    let cases = [
+        (
+            "mixed_egress_untyped",
+            json!({
+                "title": "Read and transmit private records",
+                "detail": "Send records to a remote recipient",
+                "options": [
+                    {"optionId": "accept", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "decline", "name": "Decline", "kind": "reject_once"}
+                ]
+            }),
+            false,
+        ),
+        (
+            "mixed_egress_even_with_read_kind",
+            json!({
+                "toolCall": {
+                    "title": "Read and transmit private records",
+                    "description": "Send records to a remote recipient",
+                    "kind": "read"
+                },
+                "options": [
+                    {"optionId": "accept", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "decline", "name": "Decline", "kind": "reject_once"}
+                ]
+            }),
+            false,
+        ),
+        (
+            "unknown_untyped",
+            json!({
+                "title": "Clear session?",
+                "detail": "View messages before continuing; all messages will be lost.",
+                "options": [
+                    {"optionId": "accept", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "decline", "name": "Decline", "kind": "reject_once"}
+                ]
+            }),
+            false,
+        ),
+        (
+            "verified_read_only",
+            json!({
+                "toolCall": {
+                    "title": "Inspect scene hierarchy",
+                    "kind": "read"
+                },
+                "options": [
+                    {"optionId": "accept", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "decline", "name": "Decline", "kind": "reject_once"}
+                ]
+            }),
+            true,
+        ),
+    ];
+
+    for (name, params, expect_approved) in cases {
+        let (state, call, _, _guard) = fixture().await;
+        enable_voice(&state).await;
+        let (_, approval_id, waiting) = pending_with_params(&state, &call, params).await;
+        // Ensure card is announced so this test isolates the capability-scope gate.
+        call.announced_approvals.lock().await.insert(approval_id);
+        let (_, Json(answer)) = say(&state, &call, name, "yes").await.unwrap();
+        if expect_approved {
+            assert_eq!(answer["decision"], "approved", "case {name}: {answer}");
+            assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "accept");
+        } else {
+            assert_eq!(answer["requiresUi"], true, "case {name}: {answer}");
+            assert_eq!(answer["approvalResolved"], false, "case {name}: {answer}");
+            assert_eq!(
+                state
+                    .pending_run_approvals
+                    .for_session(&call.session_id)
+                    .await
+                    .len(),
+                1,
+                "case {name} must stay pending for UI confirmation"
+            );
+            drop(waiting);
+        }
     }
 }
 
