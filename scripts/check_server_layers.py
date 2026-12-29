@@ -30,7 +30,7 @@ VALID_LAYERS: FrozenSet[str] = frozenset(
 )
 
 # Explicit classification of every top-level `mod` in crates/cuemesh-server/src/lib.rs.
-# Total: 102 modules (27 core, 40 adapter, 32 shared/assembly, 3 test).
+# Total: 103 modules (27 core, 40 adapter, 33 shared/assembly, 3 test).
 MODULE_LAYERS: Dict[str, str] = {
     # Test-only top-level modules (3)
     "node_contract_tests": "test",
@@ -105,7 +105,7 @@ MODULE_LAYERS: Dict[str, str] = {
     "surface_bridge": "adapter",
     "web_chat": "adapter",
     "work_trackers": "adapter",
-    # Shared infrastructure and assembly-support modules (32)
+    # Shared infrastructure and assembly-support modules (33)
     "accounts": "shared",
     "agent_env": "shared",
     "artifacts": "shared",
@@ -117,6 +117,7 @@ MODULE_LAYERS: Dict[str, str] = {
     "context_recall": "shared",
     "conversations": "shared",
     "custom_agents": "shared",
+    "dcc_route": "shared",
     "deployment": "shared",
     "evolution_engine": "shared",
     "federation": "shared",
