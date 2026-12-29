@@ -10,7 +10,7 @@ const ID: &str = "example-echo";
 fn compatible_host_range() -> (String, String) {
     let host = env!("CARGO_PKG_VERSION");
     let major: u64 = host.split('.').next().unwrap().parse().unwrap();
-    (host.to_string(), format!("{}.0.0", major + 1))
+    (host.to_string(), format!("{}.0.0", major.max(1) + 1))
 }
 
 fn pin_for(base_trust: &[u8], bytes: &[u8], package: &Value) -> Value {
@@ -79,37 +79,69 @@ fn modified(policy: &Path, update: impl FnOnce(&mut Value)) -> Vec<u8> {
 
 #[test]
 fn rejects_incompatible_unsafe_or_ambiguous_packages() {
-    let (_dir, path, policy) = fixture();
+    let (_dir, path, policy, package, base_trust) = compatible_fixture();
     let store = Store::open(&path).unwrap();
+    let base_pin = &Trust::load(&policy).unwrap().pins[0];
+    assert!(base_pin.verify(&package).is_ok());
+    assert!(base_pin.verify_for_host(&package, "1.0.0").is_ok());
+
     for (key, val) in [
         ("host_min", json!("99.0.0")),
         ("host_before", json!(env!("CARGO_PKG_VERSION"))),
         ("host_before", json!("0.12.0")),
-        ("platforms", json!(["unknown"])),
-        ("launch", json!("shell")),
-        ("command", json!("execute")),
     ] {
-        let bytes = modified(&policy, |p| p[key] = val);
-        assert!(store
-            .stage(&Trust::load(&policy).unwrap().pins[0], &bytes)
-            .is_err());
+        let bytes = modified_from(&package, &base_trust, &policy, |p| p[key] = val);
+        assert_eq!(
+            store.stage(&Trust::load(&policy).unwrap().pins[0], &bytes),
+            Err("incompatible host version")
+        );
     }
-    for (key, val) in [
-        ("protocol", "github"),
-        ("origin", "https://example.invalid"),
-        ("secret_ref", "env:OTHER"),
+    for (key, val, expected) in [
+        (
+            "platforms",
+            json!(["unknown"]),
+            "incompatible platform or architecture",
+        ),
+        (
+            "launch",
+            json!("shell"),
+            "incompatible protocol or launch mode",
+        ),
+        ("command", json!("execute"), "invalid descriptor"),
     ] {
-        let bytes = modified(&policy, |p| p["connection"][key] = json!(val));
-        assert!(store
-            .stage(&Trust::load(&policy).unwrap().pins[0], &bytes)
-            .is_err());
+        let bytes = modified_from(&package, &base_trust, &policy, |p| p[key] = val);
+        let pin = Trust::load(&policy).unwrap().pins.remove(0);
+        assert_eq!(store.stage(&pin, &bytes), Err(expected));
+        assert_eq!(pin.verify_for_host(&bytes, "1.0.0"), Err(expected));
     }
-    let bytes = modified(&policy, |p| {
+    for (key, val, expected) in [
+        ("protocol", "github", "incompatible protocol or launch mode"),
+        (
+            "origin",
+            "https://example.invalid",
+            "descriptor differs from operator pin",
+        ),
+        ("secret_ref", "env:OTHER", "invalid descriptor"),
+    ] {
+        let bytes = modified_from(&package, &base_trust, &policy, |p| {
+            p["connection"][key] = json!(val)
+        });
+        let pin = Trust::load(&policy).unwrap().pins.remove(0);
+        assert_eq!(store.stage(&pin, &bytes), Err(expected));
+        assert_eq!(pin.verify_for_host(&bytes, "1.0.0"), Err(expected));
+    }
+    let bytes = modified_from(&package, &base_trust, &policy, |p| {
         p["connection"]["writes"] = json!(["echo.read"])
     });
-    assert!(store
-        .stage(&Trust::load(&policy).unwrap().pins[0], &bytes)
-        .is_err());
+    let pin = Trust::load(&policy).unwrap().pins.remove(0);
+    assert_eq!(
+        store.stage(&pin, &bytes),
+        Err("invalid or ambiguous permission")
+    );
+    assert_eq!(
+        pin.verify_for_host(&bytes, "1.0.0"),
+        Err("invalid or ambiguous permission")
+    );
     for url in [
         "http://example.org/plugin",
         "https://host/x?token=secret",
@@ -130,16 +162,34 @@ fn host_version_bounds_are_half_open_including_1_0_0() {
     let raw_pin = &raw_trust.pins[0];
     assert!(raw_pin.verify_for_host(PACKAGE, "0.12.0").is_ok());
     assert!(raw_pin.verify_for_host(PACKAGE, "0.17.0").is_ok());
+    assert!(raw_pin.verify_for_host(PACKAGE, "1.0.0").is_ok());
     assert_eq!(
         raw_pin.verify_for_host(PACKAGE, "0.11.9"),
         Err("incompatible host version")
     );
     assert_eq!(
-        raw_pin.verify_for_host(PACKAGE, "1.0.0"),
+        raw_pin.verify_for_host(PACKAGE, "2.0.0"),
+        Err("incompatible host version")
+    );
+
+    let legacy_bytes = modified(&policy, |p| {
+        p["host_min"] = json!("0.12.0");
+        p["host_before"] = json!("1.0.0");
+    });
+    let legacy_trust = Trust::load(&policy).unwrap();
+    let legacy_pin = &legacy_trust.pins[0];
+    assert!(legacy_pin.verify_for_host(&legacy_bytes, "0.12.0").is_ok());
+    assert!(legacy_pin.verify_for_host(&legacy_bytes, "0.17.0").is_ok());
+    assert_eq!(
+        legacy_pin.verify_for_host(&legacy_bytes, "0.11.9"),
         Err("incompatible host version")
     );
     assert_eq!(
-        raw_pin.verify_for_host(PACKAGE, "1.0.1"),
+        legacy_pin.verify_for_host(&legacy_bytes, "1.0.0"),
+        Err("incompatible host version")
+    );
+    assert_eq!(
+        legacy_pin.verify_for_host(&legacy_bytes, "1.0.1"),
         Err("incompatible host version")
     );
 
