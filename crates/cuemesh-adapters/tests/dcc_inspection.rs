@@ -430,3 +430,72 @@ async fn accepts_a_verified_legacy_fallback_but_rejects_its_wrapped_pid_conflict
     gateway.scene.1["output"]["dcc_pid"] = json!(456);
     assert!(gateway.inspect(&[DIAGNOSTICS, SCENE]).await.is_err());
 }
+
+#[tokio::test]
+async fn read_bound_instance_maps_missing_or_mismatched_host_to_target_changed() {
+    for rows in [
+        vec![],
+        vec![{
+            let mut row = registration();
+            row["host_pid"] = json!(456);
+            row
+        }],
+    ] {
+        let router = Router::new().route(
+            "/v1/instances",
+            get({
+                let rows = rows.clone();
+                move || {
+                    let rows = rows.clone();
+                    async move { Json(json!({ "instances": rows })) }
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter =
+            DccMcpAdapter::new(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let err = adapter
+            .read_bound_instance(
+                "maya",
+                ID,
+                123,
+                "maya_scene__get_session_info",
+                &json!({}),
+                |_| true,
+            )
+            .await
+            .unwrap_err();
+        server.abort();
+        let _ = server.await;
+        assert!(
+            matches!(err, AdapterError::TargetChanged(_)),
+            "expected TargetChanged, got {err:?}"
+        );
+    }
+
+    let router = Router::new().route(
+        "/v1/instances",
+        get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adapter = DccMcpAdapter::new(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let err = adapter
+        .read_bound_instance(
+            "maya",
+            ID,
+            123,
+            "maya_scene__get_session_info",
+            &json!({}),
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        matches!(err, AdapterError::Failed(_)),
+        "expected Failed for gateway error, got {err:?}"
+    );
+}

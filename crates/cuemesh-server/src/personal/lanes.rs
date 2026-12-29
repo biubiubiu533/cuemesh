@@ -252,7 +252,7 @@ pub(crate) async fn start_personal_run(
         if req
             .dcc_lock
             .as_deref()
-            .is_some_and(|lock| lock != target.id)
+            .is_some_and(|lock| lock.trim().to_lowercase() != target.id)
             || (req.source != "desktop" && req.source != target.app)
         {
             return Err(ServerError::DccTargetChanged);

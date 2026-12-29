@@ -725,3 +725,17 @@ async fn a_reference_in_the_same_session_cannot_read_another_runs_output() {
     }
     assert!(f.registry.lock().unwrap().calls.is_empty());
 }
+
+#[tokio::test]
+async fn normalized_explicit_dcc_lock_is_accepted_and_foreign_lock_is_rejected() {
+    let f = Fixture::new("claude-cli").await;
+    let mut foreign = submission();
+    foreign["dcc_lock"] = json!(B);
+    let (status, rejected) = f.submit(true, foreign).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+
+    let mut normalized = submission();
+    normalized["dcc_lock"] = json!(format!("  {}  ", A.to_ascii_uppercase()));
+    let (status, accepted) = f.submit(true, normalized).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+}

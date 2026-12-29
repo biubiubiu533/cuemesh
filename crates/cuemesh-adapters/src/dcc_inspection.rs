@@ -387,7 +387,12 @@ impl DccMcpAdapter {
             return Err(changed());
         }
         let rows = self.live_instances().await?;
-        let target = Inspection::resolve(&rows, app, id, Some(pid))?.exact()?;
+        let target = Inspection::resolve(&rows, app, id, Some(pid))
+            .map_err(|err| match err {
+                AdapterError::TargetChanged(_) => err,
+                _ => changed(),
+            })?
+            .exact()?;
         target.check_binding(self, check)?;
         if action == "dcc_diagnostics__get_instance_info" {
             return self.inspect_resolved(target, app, id).await;

@@ -1336,6 +1336,13 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         if let Some(id) = task.session_id.as_deref() {
             engine_selection::require_legacy_session(state, id).await?;
         }
+        let rewound = task_checkpoints::is_rewind(&task);
+        if rewound {
+            state
+                .runtime_sessions
+                .bind_task(&lane_key, &task, task.execution_dir.clone())
+                .await;
+        }
         task_checkpoints::prepare_prompt(state, &task, &directory, agent).await?;
         match agent
             .entrypoints
@@ -1384,7 +1391,12 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 .await;
             (prepared_worktree, work_attempt(state, &task).await)
         }
-        Err(error) => (false, Err(error)),
+        Err(error) => {
+            if task_checkpoints::is_rewind(&task) {
+                state.runtime_sessions.unbind_task(&lane_key).await;
+            }
+            (false, Err(error))
+        }
     };
     let timestamp = now();
     task.updated_at = timestamp.clone();
