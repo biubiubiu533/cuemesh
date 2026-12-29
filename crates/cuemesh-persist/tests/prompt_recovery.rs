@@ -403,6 +403,48 @@ async fn prepared_single_attempt_reclaims_once_and_fences_previous_generation() 
 }
 
 #[tokio::test]
+async fn interrupt_receipt_is_scoped_to_the_cancelled_claim() {
+    let db = SqliteStore::open_memory().unwrap();
+    db.migrate().await.unwrap();
+    session(&db, "s").await;
+    db.enqueue_task(&task("run", "s"), None).await.unwrap();
+    let mut run = claim(&db, START, EXPIRE).await;
+    assert!(db
+        .start_prompt_attempt(&run, &msg(&run, START))
+        .await
+        .unwrap());
+    let receipt = cuemesh_core::EventRecord {
+        id: "receipt".into(),
+        session_id: "s".into(),
+        seq: 0,
+        event_type: "prompt.provider_cancelled".into(),
+        data: json!({"run_id":run.id,"attempt":run.attempts,"provider":"codex-app-server","status":"interrupted"}),
+        created_at: LIVE.into(),
+    };
+    assert!(!db.append_prompt_delta(&run, &receipt).await.unwrap());
+    db.cancel_task(&run.id, LIVE).await.unwrap();
+    let mut stale = run.clone();
+    stale.lease_generation += 1;
+    assert!(!db.append_prompt_delta(&stale, &receipt).await.unwrap());
+    for (field, bad) in [
+        ("run_id", json!("other")),
+        ("attempt", json!(0)),
+        ("status", json!("running")),
+    ] {
+        let mut wrong = receipt.clone();
+        wrong.data[field] = bad;
+        assert!(!db.append_prompt_delta(&run, &wrong).await.unwrap());
+    }
+    assert!(db.append_prompt_delta(&run, &receipt).await.unwrap());
+    run.updated_at = LIVE.into();
+    assert!(db.finish_claimed_task(&run, None, None).await.unwrap());
+    let stopped = db.get_task("run").await.unwrap().unwrap();
+    assert_eq!(stopped.status, "cancelled");
+    assert!(!stopped.needs_reconciliation());
+    assert!(!db.append_prompt_delta(&run, &receipt).await.unwrap());
+}
+
+#[tokio::test]
 async fn only_known_preflight_errors_retry_and_cancellation_is_not_remote_confirmation() {
     for cancel in [false, true] {
         let db = SqliteStore::open_memory().unwrap();

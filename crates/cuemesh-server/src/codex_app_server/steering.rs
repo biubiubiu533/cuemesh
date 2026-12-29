@@ -9,6 +9,10 @@ pub(super) struct Calls {
 }
 
 impl Calls {
+    pub(super) fn settled(&self, withheld: Option<&str>) -> bool {
+        self.anonymous == 0 && self.ids.iter().all(|id| Some(id.as_str()) == withheld)
+    }
+
     /// A duplicate result cannot close a different call. Dynamic and delegated
     /// tools also block input, even without their own presentation metadata.
     pub(super) fn observe(&mut self, item: &Value, started: bool) -> usize {
