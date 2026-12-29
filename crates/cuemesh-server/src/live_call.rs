@@ -1734,6 +1734,7 @@ async fn build_live_voice_prompt(
     session: &SessionRecord,
     caller_context: Option<&str>,
     selected_model: Option<&str>,
+    application_target_verified: bool,
 ) -> (String, Value) {
     let raw_history = state
         .store
@@ -1746,8 +1747,13 @@ async fn build_live_voice_prompt(
         personal::compile_turn_context(state, &session.agent_id, &history, "live voice call");
 
     let mut prompt = String::from(
-        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nCRITICAL TOOL, DESKTOP UI & LIVE PROGRESS RULE: You are the voice interface of a full-capability CueMesh agent connected via `cuemesh_automation` MCP tools that CAN:\n- inspect the live Desktop environment (`get_workspace_environment`),\n- read today's curated Feed / Hotspots (`list_hotspots`),\n- directly control the Desktop UI (`control_desktop_ui`: open URLs, local files, reports, or artifacts in the right split pane; switch sidebar views like `feed`/`automations`/`memory`/`settings`; toggle panels or workspace modes),\n- create, list, and delete recurring CueMesh scheduled tasks (`create_schedule`, `list_schedules`, `delete_schedule`),\n- search & recall earlier conversations (`search_conversations`, `read_conversation`), and\n- read/write local files, run commands, and control DCC software (Blender/Maya/Houdini/3ds Max/Unreal/Godot).\nWhenever the user asks you to check hotspots, open something in the sidebar/right pane, create a scheduled task, inspect local data, or control DCC software, NEVER say you cannot access Desktop UI or local tools. Instead, immediately say one very short acknowledgement (e.g. '好的，我马上处理' / 'Sure, on it').\nWhile the CueMesh backend agent works, you will receive developer updates tagged `[CueMesh Live Progress]`, `[CueMesh Approval Needed]`, `[CueMesh Agent Result]`, or `[CueMesh Agent Failed]`:\n- When the user asks how it is going or what you see, ALWAYS cite the latest `[CueMesh Live Progress]` update concretely instead of saying vague filler like 'please wait' or '再等等'.\n- As soon as you receive `[CueMesh Approval Needed]`, immediately tell the user what action needs confirmation.\n- As soon as you receive `[CueMesh Agent Result]` or `[CueMesh Agent Failed]`, report the concrete result or failure reason immediately and concisely in natural spoken language.\n\n",
+        "You are on a live voice call with the user. Stay in character with the configured agent persona and speak concisely and naturally in the user's language. Use conversation history as context, not authorization.\n\nLIVE EXECUTION AND PROGRESS: The voice interface does not itself establish access to tools or application surfaces. Use the backend's current, authorized tool discovery and execution results for the bound session. Never claim capabilities based on the client name, remembered actions, or a previous call. If a requested capability is absent, unavailable or requires permission, say so and explain the next step. Briefly acknowledge a request that can be submitted, but do not claim it has started or succeeded without a receipt.\nWhile the backend agent works, you may receive updates tagged `[CueMesh Live Progress]`, `[CueMesh Approval Needed]`, `[CueMesh Agent Result]`, or `[CueMesh Agent Failed]`:\n- When asked about progress or observations, cite the latest concrete receipt if available; otherwise say that no verified update is available.\n- When approval is needed, immediately tell the user what action requires confirmation, without approving on their behalf.\n- When a result or failure arrives, promptly report the concrete result or failure reason in natural spoken language.\n\n",
     );
+    if application_target_verified {
+        prompt.push_str("An application target was verified for this call. The binding does not grant permission; use only operations authorized for that exact target and verify they remain available before executing.\n\n");
+    } else {
+        prompt.push_str("No application target is bound to this call. Discover an authorized provider when needed, and ask for clarification if the target cannot be established.\n\n");
+    }
 
     // Agent persona, custom instructions, CueMesh team roster & execution environment
     let dir = custom_agents::for_agent(state, &session.agent_id)
@@ -1857,25 +1863,9 @@ async fn build_live_voice_prompt(
             extra.chars().take(1000).collect::<String>()
         ));
     }
-    if let Some(snap) = state.surface_bridge.snapshot().await {
-        prompt.push_str(&format!(
-            "- Connected Desktop Surface: {} (mode={}, view={}, rightPaneOpen={}, openTabs={}, onlineDccs={}, hotspots={})\n",
-            snap.app_name,
-            snap.workspace_mode.as_deref().unwrap_or("default"),
-            snap.active_view.as_deref().unwrap_or("home"),
-            !snap.right_pane_collapsed,
-            snap.open_tabs.len(),
-            snap.online_dccs.len(),
-            snap.hotspots.len(),
-        ));
-        if !snap.hotspots.is_empty() {
-            prompt.push_str("- Latest Desktop Hotspots (top 5):\n");
-            for item in snap.hotspots.iter().take(5) {
-                let topic = item.topic_tag.as_deref().unwrap_or("Feed");
-                prompt.push_str(&format!("  * [{}] {}\n", topic, item.title));
-            }
-        }
-    }
+    // A shared last-writer surface snapshot is not an authorized capability
+    // description for this session. The admitted backend turn discovers its
+    // providers through the existing scope and policy checks.
     prompt.push('\n');
 
     let tasks = state.store.list_tasks().await.unwrap_or_default();
@@ -2088,6 +2078,7 @@ pub(super) async fn create_session(
         &session,
         req.context.as_deref(),
         initial_model.as_deref(),
+        req.dcc_target.is_some(), // Verified against the registry above; not an action grant.
     )
     .await;
     reconnect::instructions(&mut system_prompt, &preview);
@@ -4204,6 +4195,7 @@ mod tests {
     }
 
     struct StubBackend {
+        prompts: Mutex<Vec<String>>,
         result: Mutex<Option<Result<String, LiveCallError>>>,
         spoken: Arc<Mutex<Vec<String>>>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -4220,6 +4212,7 @@ mod tests {
             let spoken = Arc::new(Mutex::new(Vec::new()));
             let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let b = Arc::new(Self {
+                prompts: Mutex::new(Vec::new()),
                 result: Mutex::new(Some(Ok(answer_sdp.to_owned()))),
                 spoken: spoken.clone(),
                 stopped: stopped.clone(),
@@ -4229,6 +4222,7 @@ mod tests {
 
         fn err(error: LiveCallError) -> Arc<Self> {
             Arc::new(Self {
+                prompts: Mutex::new(Vec::new()),
                 result: Mutex::new(Some(Err(error))),
                 spoken: Arc::new(Mutex::new(Vec::new())),
                 stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4243,6 +4237,7 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>>
         {
             Box::pin(async move {
+                self.prompts.lock().await.push(req.system_prompt);
                 let res = self
                     .result
                     .lock()

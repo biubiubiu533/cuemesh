@@ -87,6 +87,84 @@ fn offer(session: &str) -> Value {
 }
 
 #[tokio::test]
+async fn voice_prompt_uses_verified_binding_not_product_or_global_surface_claims() {
+    let (backend, _, _) = StubBackend::ok("v=0\r\n");
+    let mut state = test_state(backend.clone()).await;
+    let room = open_session_for_agent(&state, "voxy").await.unwrap().id;
+    let headless = json!({"sdp":"v=0\r\n","sessionId":room});
+    let (status, first) = request(&state, "POST", "/api/v1/live/sessions", headless.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let first_prompt = backend.prompts.lock().await[0].clone();
+    assert!(first_prompt.contains("No application target is bound to this call."));
+    assert!(!first_prompt.contains("full-capability"));
+    assert!(!first_prompt.contains("control_desktop_ui"));
+
+    state
+        .surface_bridge
+        .update_snapshot(crate::surface_bridge::SurfaceSnapshot {
+            app_name: "foreign-surface-sentinel".into(),
+            client_id: "another-client".into(),
+            active_agent_id: Some("another-agent".into()),
+            active_session_id: Some("another-session".into()),
+            supported_actions: vec!["control_desktop_ui".into()],
+            hotspots: vec![crate::surface_bridge::SurfaceHotspotItem {
+                title: "foreign-private-hotspot".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await;
+    let mut reconnect_offer = headless;
+    reconnect_offer["replaceExisting"] = json!(true);
+    let (status, replaced) =
+        request(&state, "POST", "/api/v1/live/sessions", reconnect_offer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(replaced["callId"], first["callId"]);
+    let reconnect_prompt = backend.prompts.lock().await[1].clone();
+    assert!(reconnect_prompt.contains("No application target is bound to this call."));
+    assert!(!reconnect_prompt.contains("foreign-surface-sentinel"));
+    assert!(!reconnect_prompt.contains("foreign-private-hotspot"));
+    assert!(reconnect_prompt.contains("Do not retry completed or uncertain work."));
+    assert!(reconnect_prompt.contains("Report any unavailable capability"));
+    let path = format!(
+        "/api/v1/live/sessions/{}",
+        replaced["callId"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&state, "DELETE", &path, Value::Null).await.0,
+        StatusCode::OK
+    );
+
+    let (_pid, worker) = registry(&mut state).await;
+    let bound_room = open_session_for_agent(&state, "voxy").await.unwrap().id;
+    let (status, bound) = request(&state, "POST", BOUND, offer(&bound_room)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bound["dccTarget"], offer(&bound_room)["dccTarget"]);
+    let bound_prompt = backend.prompts.lock().await[2].clone();
+    assert!(bound_prompt.contains("An application target was verified for this call."));
+    assert!(bound_prompt.contains("The binding does not grant permission"));
+    assert!(!bound_prompt.contains("foreign-private-hotspot"));
+    assert!(!bound_prompt.contains("control_desktop_ui"));
+    for tag in [
+        "[CueMesh Live Progress]",
+        "[CueMesh Approval Needed]",
+        "[CueMesh Agent Result]",
+        "[CueMesh Agent Failed]",
+    ] {
+        assert!(bound_prompt.contains(tag), "missing {tag}");
+    }
+    let path = format!(
+        "/api/v1/live/sessions/{}",
+        bound["callId"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&state, "DELETE", &path, Value::Null).await.0,
+        StatusCode::OK
+    );
+    worker.abort();
+}
+
+#[tokio::test]
 async fn a_bound_offer_requires_the_exact_host_before_replacing_a_call() {
     let (backend, _, stopped) = StubBackend::ok("v=0\r\n");
     let mut state = test_state(backend).await;
