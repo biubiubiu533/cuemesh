@@ -80,6 +80,9 @@ impl<'a> Caller<'a> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
+    // Only the authenticated, session-bound card handler can set this field.
+    #[serde(skip)]
+    pub(crate) card_session: Option<String>,
     pub approval_id: String,
     pub decision: Option<String>,
     pub option_id: Option<String>,

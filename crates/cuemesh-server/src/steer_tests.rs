@@ -605,6 +605,44 @@ async fn ambiguous_write_is_never_replayed_but_later_inputs_recover() {
 
 #[tokio::test]
 async fn native_session_approval_survives_a_second_turn_but_not_a_policy_save() {
+    exercise_session_approval(
+        "session-scope-probe",
+        "native_thread",
+        &[
+            (true, "", Some("acceptForSession"), "granted"),
+            (false, "", None, "reused"),
+            (true, "", Some("decline"), "declined"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_session_approval_only_reuses_an_exact_command_from_the_owner_card() {
+    let grant = Some(run_approvals::SESSION_COMMAND_OPTION);
+    exercise_session_approval(
+        "command-memory-probe",
+        "cuemesh_command",
+        &[
+            (true, "", grant, "accept"),
+            (false, "", None, "accept"),
+            (false, "alternate", Some("decline"), "decline"),
+            (false, "", grant, "accept"),
+            (false, "directory", Some("decline"), "decline"),
+            (false, "", grant, "accept"),
+            (true, "", Some("decline"), "decline"),
+            (false, "", Some("accept"), "accept"),
+            (false, "", Some("decline"), "decline"),
+        ],
+    )
+    .await;
+}
+
+async fn exercise_session_approval(
+    probe: &str,
+    scope: &str,
+    cases: &[(bool, &str, Option<&str>, &str)],
+) {
     let dir = tempfile::tempdir().unwrap();
     let f = Fixture::open(dir.path()).await;
     let session = f.api("sessions", json!({"agent_id":"codex"})).await;
@@ -627,18 +665,14 @@ async fn native_session_approval_survives_a_second_turn_but_not_a_policy_save() 
             StatusCode::OK
         );
     };
-    for (decision, expected) in [
-        (Some("acceptForSession"), "granted"),
-        (None, "reused"),
-        (Some("decline"), "declined"),
-    ] {
-        if decision.is_some() {
+    for &(reset, variant, decision, expected) in cases {
+        if reset {
             save().await;
         }
         let queued = f
             .api(
                 &format!("{base}/runs"),
-                json!({"content":"session-scope-probe"}),
+                json!({"content":format!("{probe} {variant}")}),
             )
             .await;
         let task = f.claim().await;
@@ -650,17 +684,28 @@ async fn native_session_approval_survives_a_second_turn_but_not_a_policy_save() 
             let event = wait_for_runtime_event(&f.state, &task, "prompt.approval.requested").await;
             let snapshot = f.api(&format!("{base}/approvals"), Value::Null).await;
             let card = &snapshot["approvals"][0];
-            assert_eq!(card["command_execution"]["session_scope"], "native_thread");
+            assert_eq!(card["command_execution"]["session_scope"], scope);
             assert_eq!(card["approval_id"], event["approval_id"]);
             let callback = card["approval_id"].as_str().unwrap();
             let path = format!("runs/{}/approvals/{callback}", task.id);
-            if option == "acceptForSession" {
+            if option == "acceptForSession" || option == run_approvals::SESSION_COMMAND_OPTION {
                 for invalid in [
                     json!({"option_id":option}),
                     json!({"session_id":"wrong","option_id":option}),
                 ] {
                     assert_eq!(f.request(&path, invalid).await.0, StatusCode::CONFLICT);
                 }
+            }
+            if option == run_approvals::SESSION_COMMAND_OPTION {
+                let control = format!("runs/{}/control", task.id);
+                let mut attempt = json!({"kind":"approval_decision","source":"http","idempotency_key":"wrong-route",
+                    "payload":{"approval_id":callback,"option_id":option}});
+                assert_eq!(
+                    f.request(&control, attempt.clone()).await.0,
+                    StatusCode::FORBIDDEN
+                );
+                attempt["payload"]["card_session"] = json!(sid);
+                assert!(!f.request(&control, attempt).await.0.is_success());
             }
             let receipt = f
                 .api(&path, json!({"session_id":sid,"option_id":option}))
@@ -680,6 +725,14 @@ async fn native_session_approval_survives_a_second_turn_but_not_a_policy_save() 
             Some(expected)
         );
         let events = f.state.store.list_events(sid, -1).await.unwrap();
+        let reused = events
+            .iter()
+            .filter(|e| e.event_type == "prompt.approval.reused" && e.data["run_id"] == task.id)
+            .count();
+        assert_eq!(
+            reused,
+            usize::from(scope == "cuemesh_command" && decision.is_none())
+        );
         assert_eq!(
             events
                 .iter()

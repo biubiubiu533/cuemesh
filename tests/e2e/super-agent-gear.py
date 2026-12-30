@@ -20,6 +20,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def worker_main(journal: Path) -> None:
     """Mock Claude CLI stream-json worker verifying env guards and Hyra retry behavior."""
+    # Report the actual bounded launch option before emitting any tool results.
+    # A terminal success alone cannot prove that the requested mode was applied.
+    mode = sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else "default"
+    assert mode in {"default", "plan", "acceptEdits"}, mode
+    print(json.dumps({
+        "type": "system", "subtype": "init", "session_id": "worker-" + secrets.token_hex(8),
+        "permissionMode": mode, "cwd": os.getcwd(),
+    }), flush=True)
     prompt = ""
     for raw in sys.stdin:
         raw = raw.strip()

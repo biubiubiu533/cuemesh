@@ -31,6 +31,7 @@ pub(super) async fn apply(
             d.option_id.as_deref(),
             d.decision.as_deref(),
             d.value.as_deref(),
+            d.card_session.as_deref(),
             &control.source,
             &control.actor,
         )
@@ -111,6 +112,7 @@ pub(crate) async fn decide_durable(
             caller,
             key,
             Signal::ApprovalDecision(Decision {
+                card_session: None,
                 approval_id: id.into(),
                 decision: Some(decision.into()),
                 option_id: None,

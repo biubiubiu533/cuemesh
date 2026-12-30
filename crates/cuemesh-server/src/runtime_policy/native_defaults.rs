@@ -147,16 +147,7 @@ pub(super) async fn inspect(
     if principal.auth_method == AuthMethod::StaticToken {
         owner.auth_method = AuthMethod::StaticToken;
     }
-    if principal != &owner
-        || state.mode != "local"
-        || state.account_id != crate::accounts::DEFAULT_ACCOUNT_ID
-        || state.device.is_some()
-        || state.isolation.is_some()
-        || !state
-            .bind
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|addr| addr.ip().is_loopback())
-    {
+    if principal != &owner || !super::local_policy_environment(state) {
         return None;
     }
     let (variable, subdir) = match provider {

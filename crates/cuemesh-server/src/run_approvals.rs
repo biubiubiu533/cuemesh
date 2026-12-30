@@ -2,6 +2,8 @@ use super::*;
 
 const APPROVAL_TTL_SECS: i64 = 300;
 const MAX_APPROVAL_TEXT_BYTES: usize = 64 * 1024;
+pub(super) const SESSION_COMMAND_OPTION: &str = "allowCommandForSession";
+pub(super) const SESSION_COMMAND_SCOPE: &str = "cuemesh_command";
 
 type PendingMap = HashMap<(String, String), PendingApprovalEntry>;
 
@@ -217,6 +219,7 @@ fn verified_read_only_scope(params: &Value) -> bool {
 
 const COMMAND_EXECUTION_FIELDS: &[&str] = &[
     "session_scope",
+    "network_target",
     "thread_id",
     "turn_id",
     "item_id",
@@ -237,7 +240,12 @@ fn sanitize_command_execution(params: &Value) -> Option<Value> {
             continue;
         };
         let value = match val {
-            Value::String(text) if key == "session_scope" && text != "native_thread" => continue,
+            Value::String(text)
+                if key == "session_scope"
+                    && !matches!(text.as_str(), "native_thread" | SESSION_COMMAND_SCOPE) =>
+            {
+                continue
+            }
             Value::String(text) if matches!(key, "command" | "cwd" | "reason") => {
                 json!(redact_secrets(text))
             }
@@ -386,6 +394,7 @@ impl PendingRunApprovals {
                 option_id,
                 decision,
                 value,
+                None,
                 source,
                 actor,
             )
@@ -414,6 +423,7 @@ impl PendingRunApprovals {
             option_id,
             decision,
             None,
+            None,
             source,
             actor,
         )
@@ -429,6 +439,7 @@ impl PendingRunApprovals {
         option_id: Option<&str>,
         decision: Option<&str>,
         value: Option<&str>,
+        card_session: Option<&str>,
         source: &str,
         actor: &str,
     ) -> Result<Option<PreparedApproval>, ServerError> {
@@ -473,6 +484,17 @@ impl PendingRunApprovals {
             ));
         };
 
+        if chosen == SESSION_COMMAND_OPTION
+            && (card_session != Some(existing.session_id.as_str())
+                || actor != "local-owner"
+                || !runtime_policy::local_policy_environment(state)
+                || !existing
+                    .command_execution
+                    .as_ref()
+                    .is_some_and(|identity| identity["session_scope"] == SESSION_COMMAND_SCOPE))
+        {
+            return Err(ServerError::Forbidden);
+        }
         let accepted_value = match value {
             Some(_) if !existing.text_option_ids.contains(&chosen) => {
                 return Err(ServerError::InvalidRequest(format!(
@@ -590,6 +612,7 @@ impl PendingRunApprovals {
     ) -> Result<String, ServerError> {
         let chosen = prepared.chosen.clone();
         let decision = run_control::Decision {
+            card_session: None,
             approval_id: prepared.slot.key.1.clone(),
             option_id: chosen.clone(),
             value: prepared.value.clone(),
@@ -828,6 +851,7 @@ async fn request_permission(
     if !native_codex {
         if let Some(Value::Object(identity)) = &mut command_execution {
             identity.remove("session_scope");
+            identity.remove("network_target");
         }
     }
     let (sender, receiver) = tokio::sync::oneshot::channel::<ApprovalReply>();
@@ -1336,6 +1360,11 @@ pub(super) async fn decide(
     {
         return Err(ServerError::Conflict("Approval session changed".into()));
     }
+    if input.session_id.is_none() && input.option_id == SESSION_COMMAND_OPTION {
+        return Err(ServerError::Conflict(
+            "Session approval requires the current session".into(),
+        ));
+    }
     if input.session_id.is_none() && input.option_id == "acceptForSession" {
         let pending = target.pending_run_approvals.0.lock().await;
         if pending
@@ -1359,6 +1388,7 @@ pub(super) async fn decide(
         run_control::Caller::new(&principal, "http"),
         key,
         run_control::Signal::ApprovalDecision(run_control::Decision {
+            card_session: input.session_id,
             approval_id: approval_id.clone(),
             option_id: Some(input.option_id.clone()),
             value: input.value,

@@ -16,6 +16,17 @@ use super::*;
 use axum::extract::{Path, Query};
 mod native_defaults;
 
+pub(crate) fn local_policy_environment(state: &AppState) -> bool {
+    state.mode == "local"
+        && state.account_id == accounts::DEFAULT_ACCOUNT_ID
+        && state.device.is_none()
+        && state.isolation.is_none()
+        && state
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
 pub(crate) const CODEX_SANDBOX_MODES: &[&str] =
     &["read-only", "workspace-write", "danger-full-access"];
 pub(crate) const SCOPED_NON_INTERACTIVE_SANDBOXES: &[&str] = &["read-only", "workspace-write"];

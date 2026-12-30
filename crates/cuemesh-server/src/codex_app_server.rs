@@ -8,6 +8,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 mod gateway_guard_tests;
 mod interrupt;
+mod session_commands;
 mod steering;
 
 const DEFAULT_WARM_IDLE_SECS: u64 = 300;
@@ -32,6 +33,7 @@ impl WarmLane {
 
 struct WarmCodexEntry {
     process: AcpProcess,
+    command_consent: session_commands::Consent,
     thread_id: String,
     thread_model: Value,
     thread_effort: Value,
@@ -792,6 +794,7 @@ pub(super) fn session_approvals(
     plan: &runtime_policy::EffectivePolicyPlan,
 ) -> bool {
     task.source == "web"
+        && task.run_after == task.created_at
         && task.session_id.as_deref().is_some_and(|s| !s.is_empty())
         && task
             .context
@@ -978,6 +981,7 @@ pub(super) async fn prompt<'a>(
     let contract_hash = digest(&json!([
         contract_hash,
         runtime.contract.as_deref(),
+        sink.task.agent_id,
         specs,
         session_scope
     ]));
@@ -1027,6 +1031,9 @@ pub(super) async fn prompt<'a>(
         }
     }
 
+    let previous_consent = warm_candidate
+        .as_mut()
+        .map(|entry| std::mem::take(&mut entry.command_consent));
     let (
         mut process,
         thread_id,
@@ -1473,6 +1480,23 @@ pub(super) async fn prompt<'a>(
         .ok();
     let mut tool_calls = steering::Calls::default();
     let mut awaiting_approval = None;
+    let mut active_command_calls = ActiveCommandCalls::for_turn(&thread_id, &turn_id);
+    let reusable_approvals = warm.is_some()
+        && policy_readback_committed
+        && session_scope
+        && (native.is_some() || !automation_mcp::enabled(entry))
+        && !was_resumed
+        && approval_policy == "on-request";
+    active_command_calls.session_decisions = reusable_approvals;
+    active_command_calls.consent = previous_consent.unwrap_or_default();
+    let local_chat = reusable_approvals
+        && host.is_some_and(runtime_policy::local_policy_environment)
+        && sink.task.context.as_ref().is_none_or(|context| {
+            !matches!(context["kind"].as_str(), Some("channel" | "voice" | "dcc"))
+        });
+    active_command_calls
+        .consent
+        .begin(effective_policy_rev.filter(|_| local_chat));
     let turn_result = {
         let active_commands = &mut active_commands;
         let turn_future = async {
@@ -1485,14 +1509,6 @@ pub(super) async fn prompt<'a>(
             let mut rejected = None;
             let mut active_mcp_calls =
                 ActiveMcpCalls::for_turn(&thread_id, &turn_id, sink.task.context.as_ref());
-            let reusable_approvals = warm.is_some()
-                && policy_readback_committed
-                && session_scope
-                && (native.is_some() || !automation_mcp::enabled(entry))
-                && !was_resumed
-                && approval_policy == "on-request";
-            let mut active_command_calls = ActiveCommandCalls::for_turn(&thread_id, &turn_id);
-            active_command_calls.session_decisions = reusable_approvals;
             let continuation = steering::Continuation {
                 account: account_id,
                 policy_revision: effective_policy_rev,
@@ -1552,7 +1568,7 @@ pub(super) async fn prompt<'a>(
                     Some(&open_tools),
                     Some(&progress),
                     request_matches.then_some(&mut active_mcp_calls),
-                    request_matches.then_some(&active_command_calls),
+                    request_matches.then_some(&mut active_command_calls),
                 )
                 .await?;
                 awaiting_approval = None;
@@ -1851,9 +1867,8 @@ pub(super) async fn prompt<'a>(
                                         &turn_id,
                                         sink.task.context.as_ref(),
                                     );
-                                    active_command_calls =
-                                        ActiveCommandCalls::for_turn(&thread_id, &turn_id);
-                                    active_command_calls.session_decisions = reusable_approvals;
+                                    active_command_calls.turn = turn_id.clone();
+                                    active_command_calls.calls.clear();
                                     progress.notify_one();
                                     continue;
                                 }
@@ -1938,6 +1953,7 @@ pub(super) async fn prompt<'a>(
                     lane,
                     WarmCodexEntry {
                         process,
+                        command_consent: active_command_calls.consent,
                         thread_id,
                         thread_model,
                         thread_effort,
@@ -2651,6 +2667,7 @@ struct CommandApprovalIdentity {
 
 struct ActiveCommandCalls {
     session_decisions: bool,
+    consent: session_commands::Consent,
     thread: String,
     turn: String,
     // Completed or duplicate item IDs stay ineligible (None) until the turn ends.
@@ -2663,6 +2680,7 @@ impl ActiveCommandCalls {
     fn for_turn(thread: &str, turn: &str) -> Self {
         Self {
             session_decisions: false,
+            consent: session_commands::Consent::default(),
             thread: thread.to_owned(),
             turn: turn.to_owned(),
             calls: Default::default(),
@@ -2911,6 +2929,22 @@ fn build_codex_approval_request_with_calls(
     build_codex_approval_request_with_trackers(method, params, active_calls, None)
 }
 
+fn network_target(params: &Value) -> Option<String> {
+    let network = &params["networkApprovalContext"];
+    let host = network["host"].as_str()?;
+    let protocol = network["protocol"].as_str()?;
+    if !matches!(protocol, "http" | "https" | "socks5Tcp" | "socks5Udp")
+        || host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))
+    {
+        return None;
+    }
+    Some(format!("{protocol}://{host}"))
+}
+
 fn build_codex_approval_request_with_trackers(
     method: &str,
     params: &Value,
@@ -2945,12 +2979,14 @@ fn build_codex_approval_request_with_trackers(
             if let Some(dir) = ident.cwd.as_deref() {
                 details.push(format!("cwd: {dir}"));
             }
-            let identified = ident.command.is_some()
+            let target = network_target(params);
+            let identified = (params["networkApprovalContext"].is_null() || target.is_some())
+                && ident.command.is_some()
                 && matches!(ident.identity_source, "correlated_item" | "request_params");
             // Newer peers can restrict the exact decisions for this callback.
             // No policy amendment is inferred from a one-shot or session grant.
             let offered = |id: &str| {
-                params["availableDecisions"].is_null()
+                (params["availableDecisions"].is_null() && id == "accept")
                     || params["availableDecisions"]
                         .as_array()
                         .is_some_and(|values| values.iter().any(|value| value == id))
@@ -2958,7 +2994,13 @@ fn build_codex_approval_request_with_trackers(
             let session_decision = identified
                 && reusable
                 && ident.kind == Some("command")
+                && params["additionalPermissions"].is_null()
                 && offered("acceptForSession");
+            let local_decision = !session_decision
+                && identified
+                && reusable
+                && ident.kind == Some("command")
+                && active_commands.is_some_and(|tracker| tracker.consent.available(params));
             let mut options = Vec::new();
             if identified && offered("accept") {
                 options.push(
@@ -2967,6 +3009,8 @@ fn build_codex_approval_request_with_trackers(
             }
             if session_decision {
                 options.push(json!({ "optionId": "acceptForSession", "name": "Allow for session", "kind": "allow_always" }));
+            } else if local_decision {
+                options.push(json!({"optionId":run_approvals::SESSION_COMMAND_OPTION, "name":"Allow this command for this session", "kind":"allow_always"}));
             }
             options
                 .push(json!({ "optionId": "decline", "name": "Decline", "kind": "reject_once" }));
@@ -2975,7 +3019,8 @@ fn build_codex_approval_request_with_trackers(
                 "detail": details.join(" · "),
                 "approval_kind": "command_execution",
                 "command_execution": {
-                    "session_scope":session_decision.then_some("native_thread"),
+                    "session_scope": if local_decision {Some(run_approvals::SESSION_COMMAND_SCOPE)} else {session_decision.then_some("native_thread")},
+                    "network_target":target,
                     "thread_id": ident.thread_id,
                     "turn_id": ident.turn_id,
                     "item_id": ident.item_id,
@@ -3134,15 +3179,8 @@ fn format_codex_approval_reply(
             let decision = match selected_option {
                 Some("accept") => "accept",
                 Some("acceptForSession") => "acceptForSession",
-                _ if params["availableDecisions"]
-                    .as_array()
-                    .is_some_and(|values| {
-                        !values.iter().any(|value| value == "decline")
-                            && values.iter().any(|value| value == "cancel")
-                    }) =>
-                {
-                    "cancel"
-                }
+                // Decline the tool only. Aborting the entire turn belongs to
+                // the separate Stop control and its interruption receipt.
                 _ => "decline",
             };
             json!({ "id": id, "result": { "decision": decision } })
@@ -3213,7 +3251,7 @@ async fn handle_approval(
     open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
     progress: Option<&Arc<tokio::sync::Notify>>,
     active_calls: Option<&mut ActiveMcpCalls>,
-    active_commands: Option<&ActiveCommandCalls>,
+    mut active_commands: Option<&mut ActiveCommandCalls>,
 ) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
@@ -3222,7 +3260,7 @@ async fn handle_approval(
             method,
             params,
             active_calls,
-            active_commands,
+            active_commands.as_deref(),
         );
         let reply = if let Some(delta_sink) = sink.filter(|_| form || approval.is_some()) {
             if let Some(open) = open_tools {
@@ -3232,16 +3270,27 @@ async fn handle_approval(
                 p.notify_one();
             }
             let reply = if let Some(request) = approval {
-                let outcome = run_approvals::request_codex_permission(delta_sink, &request).await?;
-                let selected = outcome
-                    .as_ref()
-                    .filter(|v| v["outcome"] == "selected")
-                    .and_then(|v| v["optionId"].as_str());
-                format_codex_approval_reply(id, method, params, selected)
+                let selected = match active_commands.as_deref_mut() {
+                    Some(tracker) if method == "item/commandExecution/requestApproval" => {
+                        tracker.consent.decide(delta_sink, params, &request).await?
+                    }
+                    _ => run_approvals::request_codex_permission(delta_sink, &request)
+                        .await?
+                        .filter(|v| v["outcome"] == "selected")
+                        .and_then(|v| v["optionId"].as_str().map(str::to_owned)),
+                };
+                format_codex_approval_reply(id, method, params, selected.as_deref())
             } else {
                 json!({"id":id,"result":run_control::request_form(delta_sink, params).await?})
             };
             run_control::wait_for_runtime(delta_sink.store, delta_sink.task).await?;
+            if method == "item/commandExecution/requestApproval"
+                && reply["result"]["decision"] == "accept"
+            {
+                if let Some(tracker) = active_commands {
+                    tracker.consent.check_before_send(delta_sink).await?;
+                }
+            }
             if let Some(open) = open_tools {
                 let _ = open.fetch_update(
                     std::sync::atomic::Ordering::SeqCst,
@@ -3665,6 +3714,7 @@ mod warm_steer_tests {
                 WarmLane::new(account, session, lane),
                 WarmCodexEntry {
                     process,
+                    command_consent: session_commands::Consent::default(),
                     thread_id: "thread".into(),
                     thread_model: Value::Null,
                     thread_effort: Value::Null,
@@ -3969,15 +4019,43 @@ mod image_tests {
         active.session_decisions = true;
         let identified = build_codex_approval_request_with_trackers(
             "item/commandExecution/requestApproval",
-            &json!({"threadId":"thread", "turnId":"turn", "itemId":"item", "command":"Get-Volume"}),
+            &json!({"threadId":"thread", "turnId":"turn", "itemId":"item", "command":"Get-Volume",
+                "availableDecisions":["accept","acceptForSession","cancel"]}),
             None,
             Some(&active),
         )
         .unwrap();
         assert_eq!(identified["options"].as_array().unwrap().len(), 3);
         assert_eq!(identified["options"][1]["optionId"], "acceptForSession");
+        for (network, count) in [
+            (json!({"host":"example.invalid","protocol":"https"}), 3),
+            (
+                json!({"host":"example.invalid/private","protocol":"https"}),
+                1,
+            ),
+            (json!({"host":"example.invalid","protocol":"unknown"}), 1),
+        ] {
+            let params = json!({"threadId":"thread","turnId":"turn","itemId":"item","command":"fixture",
+                "networkApprovalContext":network,"availableDecisions":["accept","acceptForSession","cancel"]});
+            let request = build_codex_approval_request_with_trackers(
+                "item/commandExecution/requestApproval",
+                &params,
+                None,
+                Some(&active),
+            )
+            .unwrap();
+            assert_eq!(request["options"].as_array().unwrap().len(), count);
+            if count == 3 {
+                assert_eq!(
+                    request["command_execution"]["network_target"],
+                    "https://example.invalid"
+                );
+            }
+        }
         for allowed in [
+            Value::Null,
             json!(["accept", "decline"]),
+            json!(["accept", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["fixture"]}}, "cancel"]),
             json!(["cancel"]),
             json!(false),
         ] {
@@ -3993,7 +4071,11 @@ mod image_tests {
             assert!(limited["command_execution"]["session_scope"].is_null());
             assert_eq!(
                 limited["options"].as_array().unwrap().len(),
-                if allowed[0] == "accept" { 2 } else { 1 }
+                if allowed.is_null() || allowed[0] == "accept" {
+                    2
+                } else {
+                    1
+                }
             );
             let reply = format_codex_approval_reply(
                 &json!(7),
@@ -4001,14 +4083,7 @@ mod image_tests {
                 &params,
                 Some("decline"),
             );
-            assert_eq!(
-                reply["result"]["decision"],
-                if allowed[0] == "cancel" {
-                    "cancel"
-                } else {
-                    "decline"
-                }
-            );
+            assert_eq!(reply["result"]["decision"], "decline");
         }
 
         let reply = format_codex_approval_reply(

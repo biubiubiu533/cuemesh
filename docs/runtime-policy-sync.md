@@ -63,6 +63,16 @@ approval. Reusable interactive threads register the tool catalog through
 the app-server dynamic tool protocol. Each invocation still checks the
 current thread, turn, call ID, tool and active run lease.
 
+When the provider offers a single approval without a native session choice,
+a verified local chat can offer `allowCommandForSession` with
+`session_scope = cuemesh_command`. Only a session-bound owner decision can
+create this grant. The adapter keeps an in-memory fingerprint of the exact
+command, directory, environment and request parameters. It sends a one-shot
+approval each time and records `prompt.approval.reused` on a match. It never
+applies a persistent policy amendment. Changes of command, directory, policy
+or native thread invalidate the grant. Network requests, additional
+permissions, retries, live calls and scheduled work are ineligible.
+
 ## Endpoints and invariants
 
 All routes sit behind the existing authentication middleware and reuse

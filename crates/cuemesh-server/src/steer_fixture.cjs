@@ -70,6 +70,16 @@ createInterface({input:process.stdin}).on('line', line => {
     return
   }
   if (method === 'turn/start') {
+    const prompt = JSON.stringify(msg.params.input.at(-1))
+    if (prompt.includes('command-memory-probe')) {
+      assert.equal(registered, true)
+      send({id,result:{turn:{id:'turn'}}})
+      return send({id:94,method:'item/commandExecution/requestApproval',params:{
+        ...params,kind:'command',command:prompt.includes('alternate')?'fixture other':'fixture read',
+        cwd:prompt.includes('directory')?require('node:path').join(__dirname,'manifests'):__dirname,
+        itemId:'current-command',availableDecisions:['accept',{acceptWithExecpolicyAmendment:{execpolicy_amendment:['fixture']}},'cancel']
+      }})
+    }
     if (JSON.stringify(msg.params.input).includes('session-scope-probe')) {
       assert.equal(registered, true)
       const turnId = granted ? 'next' : 'turn'
@@ -128,6 +138,11 @@ createInterface({input:process.stdin}).on('line', line => {
       send({method:'item/completed',params:{...params,item}})
     }, 350)
     return
+  }
+  if (id === 94) {
+    assert(['accept','decline'].includes(msg.result.decision))
+    send({method:'item/agentMessage/delta',params:{...params,delta:msg.result.decision}})
+    return finish()
   }
   if (id === 93) {
     assert(['acceptForSession','decline'].includes(msg.result.decision))
