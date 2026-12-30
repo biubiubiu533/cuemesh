@@ -108,7 +108,10 @@ text prompt. Reading historical image metadata does not transfer image bytes.
 ### HTTP Endpoints
 
 - `GET /api/v1/external-sessions/providers` — catalog of all registered providers,
-  data-root presence, icon IDs, and capabilities.
+  data-root presence, icon IDs, capabilities, and per-`(provider, origin, transport)`
+  `capability_matrix` rows (distinguishing `cli_acp` from `app_ide`, where app/IDE-origin
+  conversations return `-32002` and are explicitly reported as `blocked` rather than
+  silently forked or switched to another transport).
 - `GET /api/v1/external-sessions?source=&q=&space=&limit=` — searchable list
   of bounded session summaries. Check `truncated` for a capped result.
 - `GET /api/v1/external-sessions/{source}/{external_id}?file_path=` — normalized

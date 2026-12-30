@@ -282,6 +282,10 @@ async fn check_provider(app: &Router, provider: &Value, source: &str, alias: &st
     }
     assert_eq!(caps["can_native_resume"], native, "{source}");
     assert_eq!(caps["native_resume_mode"], mode, "{source}");
+    let matrix = provider["capability_matrix"]
+        .as_array()
+        .expect("capability_matrix array");
+    assert!(!matrix.is_empty(), "{source} must expose capability_matrix");
     let listed = get(app, &format!("{ROOT}?source={alias}&q=audit")).await;
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 1, "{source}");
     let path = format!("{ROOT}/{alias}/shared");
