@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) mod coding_thread;
 mod desktop_actions;
 pub(crate) mod management;
+pub(crate) mod native_turn;
 mod project_registry;
 mod project_scope;
 pub(super) mod tracker_connections;
@@ -319,9 +320,8 @@ pub(super) fn enabled(entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
         .unwrap_or(true)
 }
 
-impl Connection {
-    /// Open the endpoint for `task`, or `None` when this entrypoint opted out.
-    pub(super) async fn open(
+impl Scope {
+    fn for_task(
         state: &AppState,
         task: &TaskRecord,
         entrypoint: &cuemesh_manifest::Entrypoint,
@@ -333,6 +333,28 @@ impl Connection {
             return Ok(None);
         }
         state.require_mcp(SERVER_KEY, None)?;
+        Ok(Some(Self {
+            state: state.clone(),
+            agent: task.agent_id.clone(),
+            run: task.id.clone(),
+            lease_generation: task.lease_generation,
+            session_id: task.session_id.clone(),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        }))
+    }
+}
+
+impl Connection {
+    /// Open the endpoint for this run only, or none when the client opted out.
+    pub(super) async fn open(
+        state: &AppState,
+        task: &TaskRecord,
+        entrypoint: &cuemesh_manifest::Entrypoint,
+    ) -> Result<Option<Self>, ServerError> {
+        let Some(scope) = Scope::for_task(state, task, entrypoint)? else {
+            return Ok(None);
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|_| {
@@ -342,16 +364,8 @@ impl Connection {
             ServerError::InvalidRequest("Could not resolve the automation connection".into())
         })?;
         let path = format!("/mcp/{}", Uuid::new_v4().simple());
-        let active = Arc::new(AtomicBool::new(true));
-        let router = Router::new().route(&path, post(rpc)).with_state(Scope {
-            state: state.clone(),
-            agent: task.agent_id.clone(),
-            run: task.id.clone(),
-            lease_generation: task.lease_generation,
-            session_id: task.session_id.clone(),
-            active: active.clone(),
-            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
-        });
+        let active = scope.active.clone();
+        let router = Router::new().route(&path, post(rpc)).with_state(scope);
         let listener = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });

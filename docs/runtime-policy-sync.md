@@ -33,6 +33,36 @@ policies across runtimes.
 - **Generic ACP / Model API**:
   - Report `can_apply_sandbox: false`, `can_readback_native: false`, and `sync_state: "unsupported"` so clients never treat a generic setting as verified runtime enforcement.
 
+## Local preferences and session decisions
+
+An eligible local owner can read `native_default` on the session policy route.
+It projects only permission values from the active Codex profile or Claude CLI
+user settings. The states are `configured`, `unset`, `unsupported` and
+`unavailable`. An absent projection gives no evidence about local settings.
+Only `unset` indicates that no explicit preference was found. Clients may
+initialize a fresh local chat after checking the revision and provider
+capabilities. A saved session policy takes precedence over the preference.
+
+Hosts enroll the exact native provider and executable for elevated turns.
+Only the private foreground route can configure unrestricted access or submit
+an individually confirmed text request on a guarded host. A preference,
+public HTTP request, scheduled job or resumed thread cannot supply the proof.
+
+Read pending actions from `GET /api/v1/sessions/{session_id}/approvals`.
+Use the outer callback ID in `POST /api/v1/runs/{run_id}/approvals/{approval_id}`
+with `session_id` and the advertised `option_id`. The nested native approval
+ID identifies a provider callback and may be absent. Verify all four IDs,
+`status = resolved` and `control.outcome = resolved` before clearing the card.
+On an uncertain result, refresh the original session before another decision.
+
+For native commands, offer `acceptForSession` only when the command is
+identified, the option is present and `command_execution.session_scope` is
+`native_thread`. A grant lasts only for that active native thread. A policy
+save, idle eviction, restart or changed launch contract can require fresh
+approval. Reusable interactive threads register the tool catalog through
+the app-server dynamic tool protocol. Each invocation still checks the
+current thread, turn, call ID, tool and active run lease.
+
 ## Endpoints and invariants
 
 All routes sit behind the existing authentication middleware and reuse

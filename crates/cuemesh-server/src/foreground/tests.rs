@@ -223,6 +223,105 @@ async fn bounded_compatibility_and_no_implicit_or_public_opt_in() {
 }
 
 #[tokio::test]
+async fn claude_requires_an_explicit_native_registration_and_one_matching_direct_turn() {
+    let base = Fixture::new().await;
+    let program = std::env::current_exe().unwrap();
+    let (state, host) = base
+        .state
+        .with_desktop_foreground_providers(&[("other", CLAUDE, &program)])
+        .unwrap();
+    let f = Fixture {
+        state,
+        host,
+        current: base.current,
+    };
+    let policy = "/api/v1/sessions/unsupported/policy";
+    let runs = "/api/v1/sessions/unsupported/runs";
+    let (_, public) = send(&f.state, request("GET", policy, Value::Null)).await;
+    assert_ne!(public["capabilities"]["full_access_per_run"], true);
+    let (_, private) = send(&f.state, f.private("GET", policy, Value::Null)).await;
+    assert_eq!(private["capabilities"]["full_access_per_run"], true);
+    let update = json!({"expected_revision":0,"permission_mode":CLAUDE_FULL});
+    assert!(!send(&f.state, request("PUT", policy, update.clone()))
+        .await
+        .0
+        .is_success());
+    for mode in ["auto", FULL] {
+        let invalid = f.private(
+            "PUT",
+            policy,
+            json!({"expected_revision":0,"permission_mode":mode}),
+        );
+        assert!(!send(&f.state, invalid).await.0.is_success());
+    }
+    let mut put = request("PUT", policy, update);
+    f.host.bind(&mut put, |scope, action| {
+        scope.provider == CLAUDE
+            && scope.agent_id == "other"
+            && scope.session_id == "unsupported"
+            && scope.expected_revision == 0
+            && matches!(action, DesktopPolicyAction::Configure)
+    });
+    let (status, configured) = send(&f.state, put).await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    assert_eq!(
+        configured["configured"],
+        json!({"permission_mode":CLAUDE_FULL})
+    );
+    assert_eq!(configured["execution_class"], "elevated_bypass");
+    assert!(!send(
+        &f.state,
+        request("POST", runs, json!({"content":"ordinary"}))
+    )
+    .await
+    .0
+    .is_success());
+
+    let mut input = direct();
+    input["full_access"]["agent_id"] = json!("other");
+    input["full_access"]["session_id"] = json!("unsupported");
+    assert!(!send(&f.state, f.private("POST", runs, input.clone()))
+        .await
+        .0
+        .is_success());
+    input["full_access"]["provider"] = json!(CLAUDE);
+    let call = send(&f.state, f.private("POST", runs, input.clone()));
+    tokio::pin!(call);
+    tokio::select! {
+        result = &mut call => panic!("unexpected early receipt {result:?}"),
+        _ = f.state.scheduler_notify.notified() => {}
+    }
+    let task = f.claim().await;
+    let _claim = claim(&f.state, &task).await.unwrap().unwrap();
+    let entry = &f.state.directory.agent("other").unwrap().entrypoints["acp"];
+    assert_eq!(
+        launch_entry(&f.state, Some(&task), entry)
+            .unwrap()
+            .command
+            .as_ref()
+            .unwrap(),
+        &[program.to_str().unwrap()]
+    );
+    assert_ne!(
+        launch_entry(&f.state, None, entry)
+            .unwrap()
+            .command
+            .as_ref()
+            .unwrap(),
+        &[program.to_str().unwrap()]
+    );
+    assert!(claude_plan(&f.state, &task, true, false).await.is_err());
+    let plan = claude_plan(&f.state, &task, false, false).await.unwrap();
+    assert_eq!(plan.expected_claude_mode.as_deref(), Some(CLAUDE_FULL));
+    assert!(codex(&f.state, &task, &plan, true).await.is_err());
+    claude_plan(&f.state, &task, false, true).await.unwrap();
+    assert!(claude_plan(&f.state, &task, false, true).await.is_err());
+    let (status, receipt) = call.await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(receipt["full_access"], input["full_access"]);
+}
+
+#[tokio::test]
 async fn authorized_direct_receipt_requires_a_live_single_worker_and_matching_native_plan() {
     let f = Fixture::configured().await;
     let call = send(&f.state, f.private("POST", RUNS, direct()));

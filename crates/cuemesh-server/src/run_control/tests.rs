@@ -189,12 +189,31 @@ async fn all_six_signals_share_one_inbox_across_http_mcp_and_restart() {
         .api("sessions/personal_codex/approvals", Value::Null)
         .await;
     let approval = cards["approvals"][0]["approval_id"].as_str().unwrap();
-    let result = f
-        .api(
-            &format!("runs/{id}/approvals/{approval}"),
-            json!({"option_id":"accept","idempotency_key":"choice"}),
+    let decision_path = format!("runs/{id}/approvals/{approval}");
+    let wrong = f
+        .request(
+            &decision_path,
+            json!({
+                "session_id":"foreign", "option_id":"accept", "idempotency_key":"choice"
+            }),
         )
         .await;
+    assert_eq!(wrong.0, StatusCode::CONFLICT);
+    assert_eq!(
+        f.api("sessions/personal_codex/approvals", Value::Null)
+            .await["approvals"][0]["approval_id"],
+        approval
+    );
+    let result = f
+        .api(
+            &decision_path,
+            json!({"session_id":"personal_codex","option_id":"accept","idempotency_key":"choice"}),
+        )
+        .await;
+    assert_eq!(result["session_id"], "personal_codex");
+    assert_eq!(result["run_id"], *id);
+    assert_eq!(result["approval_id"], approval);
+    assert_eq!(result["option_id"], "accept");
     assert_eq!(result["status"], "resolved");
     assert_eq!(result["control"]["actor"], "local-owner");
     assert!(timeout(

@@ -38,6 +38,7 @@ sha2.workspace = true
 subtle = "2"
 thiserror.workspace = true
 tokio.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }

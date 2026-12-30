@@ -10,6 +10,8 @@ let busy = false
 let started = false
 let scenario
 let delivered = false
+let registered = false
+let granted = false
 createInterface({input:process.stdin}).on('line', line => {
   const msg = JSON.parse(line)
   const {id, method} = msg
@@ -38,6 +40,7 @@ createInterface({input:process.stdin}).on('line', line => {
   if (method === 'initialized') return
   if (method === 'thread/start') {
     const params = msg.params || {}
+    registered = params.dynamicTools?.some(tool => tool.name === 'cuemesh_automation__list_schedules')
     return send({
       id,
       result: {
@@ -67,6 +70,18 @@ createInterface({input:process.stdin}).on('line', line => {
     return
   }
   if (method === 'turn/start') {
+    if (JSON.stringify(msg.params.input).includes('session-scope-probe')) {
+      assert.equal(registered, true)
+      const turnId = granted ? 'next' : 'turn'
+      send({id,result:{turn:{id:turnId}}})
+      if (granted) {
+        send({method:'item/agentMessage/delta',params:{...params,turnId,delta:'reused'}})
+        return send({method:'turn/completed',params:{...params,turnId,turn:{id:turnId,status:'completed'}}})
+      }
+      return send({id:93,method:'item/commandExecution/requestApproval',params:{
+        ...params,kind:'command',command:'fixture',itemId:'permission',availableDecisions:['accept','acceptForSession','decline']
+      }})
+    }
     assert(!started)
     started = true
     scenario = JSON.stringify(msg.params.input)
@@ -114,6 +129,12 @@ createInterface({input:process.stdin}).on('line', line => {
     }, 350)
     return
   }
+  if (id === 93) {
+    assert(['acceptForSession','decline'].includes(msg.result.decision))
+    granted = msg.result.decision === 'acceptForSession'
+    send({method:'item/agentMessage/delta',params:{...params,delta:granted ? 'granted' : 'declined'}})
+    return finish()
+  }
   if (id === 81) {
     if (scenario.includes('expire')) {
       assert.deepEqual(msg.result,{action:'decline',content:null,_meta:null})
@@ -125,7 +146,7 @@ createInterface({input:process.stdin}).on('line', line => {
       project:'private-project',frames:4,overwrite:false,quality:'high',views:['left','right']
     },_meta:null})
     if (scenario.includes('chain')) {
-      send({id:82,method:'item/commandExecution/requestApproval',params:{...params,command:'fixture'}})
+      send({id:82,method:'item/commandExecution/requestApproval',params:{...params,itemId:'after-form',kind:'command',command:'fixture'}})
       return
     }
     send({method:'item/agentMessage/delta',params:{...params,delta:'form accepted'}})

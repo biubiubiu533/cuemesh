@@ -3362,8 +3362,7 @@ async fn prompt_acp_session(
         dcc_route::require_scoped_runtime(state, &directory, agent).await?;
     }
     if task.source == foreground::SOURCE
-        && runtime_policy::PolicyProvider::for_agent(agent)
-            != runtime_policy::PolicyProvider::CodexAppServer
+        && foreground::full_mode(runtime_policy::PolicyProvider::for_agent(agent)).is_none()
     {
         return Err(ServerError::Forbidden);
     }
@@ -3636,24 +3635,38 @@ async fn prompt_acp_session(
         };
         let projection = &mounts.projection;
         let mut codex_mcp_args = projection.codex_config_args()?;
-        let _automation = if binding.is_some() || task.source == foreground::SOURCE {
+        // A random per-run MCP URL would force a new app-server process and
+        // silently discard the user's native session approval between turns.
+        let callbacks = binding.is_none()
+            && codex_policy_plan
+                .as_ref()
+                .is_some_and(|plan| codex_app_server::session_approvals(task, plan));
+        let native = if callbacks {
+            automation_mcp::native_turn::NativeTurn::open(state, task, entrypoint).await?
+        } else {
+            None
+        };
+        let _automation = if callbacks || binding.is_some() || task.source == foreground::SOURCE {
             None
         } else {
             automation_mcp::Connection::open(state, task, entrypoint).await?
         };
         if let Some(conn) = &_automation {
             codex_mcp_args.extend(conn.codex_args()?);
+        }
+        if _automation.is_some() || native.is_some() {
             instructions = Some(automation_mcp::append_instructions(
                 instructions.as_deref(),
                 automation_mcp::allows_external_sessions(state),
             ));
         }
         let launch = state.runtime_launch()?;
+        let pinned = foreground::launch_entry(state, Some(task), entrypoint)?;
         let output = codex_app_server::prompt(
             &launch,
             selection.as_ref(),
             agent_default_model.as_deref(),
-            projection.env.launch(entrypoint),
+            projection.env.launch(&pinned),
             instructions.as_deref(),
             &codex_mcp_args,
             &prompt,
@@ -3661,7 +3674,7 @@ async fn prompt_acp_session(
             user,
             Some((&state.codex_warm, state.scope.account_id.as_str())),
             codex_policy_plan,
-            Some(state),
+            Some((state, native)),
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
@@ -4165,9 +4178,10 @@ async fn acp_request_inner(
         } else {
             entrypoint
         };
+        let pinned = foreground::launch_entry(state, delta_sink.map(|sink| sink.task), entrypoint)?;
         return claude_cli_request(
             state,
-            projection.env.launch(entrypoint),
+            projection.env.launch(&pinned),
             instructions.as_deref(),
             mcp_config.as_deref(),
             strict_mcp,
@@ -4570,14 +4584,22 @@ async fn claude_cli_request<'a>(
             let session_id_for_policy = delta_sink
                 .and_then(|sink| sink.task.session_id.as_deref())
                 .unwrap_or("");
-            let mut policy_plan = runtime_policy::resolve_claude_turn_policy(
-                state.store.as_ref(),
-                session_id_for_policy,
-                &state.scope.account_id,
-                entrypoint,
-                run_options,
-            )
-            .await?;
+            let direct = task.filter(|task| task.source == foreground::SOURCE);
+            let mut policy_plan = if let Some(task) = direct {
+                if run_options.is_some_and(|options| options.permission_mode.is_some()) {
+                    return Err(ServerError::Forbidden);
+                }
+                foreground::claude_plan(state, task, resume_session_id.is_some(), false).await?
+            } else {
+                runtime_policy::resolve_claude_turn_policy(
+                    state.store.as_ref(),
+                    session_id_for_policy,
+                    &state.scope.account_id,
+                    entrypoint,
+                    run_options,
+                )
+                .await?
+            };
             if let Some(sink) = delta_sink {
                 coding_run::constrain(sink.task, &mut policy_plan)?;
                 task_workspace::verify_native_workspace(
@@ -4588,7 +4610,12 @@ async fn claude_cli_request<'a>(
                 )
                 .await?;
             }
-            if foreground::protected(state) {
+            if foreground::protected(state) && direct.is_none() {
+                // Without an explicit bounded mode the CLI could inherit a local bypass.
+                if policy_plan.expected_claude_mode.is_none() {
+                    policy_plan.expected_claude_mode = Some("default".into());
+                    policy_plan.explicit_claude_mode = true;
+                }
                 foreground::bounded_plan(&policy_plan)?;
             }
             let effective_run_options = if run_options
@@ -4631,6 +4658,17 @@ async fn claude_cli_request<'a>(
                     {
                         let _ = process.child.kill().await;
                         return Err(sink.provider_failure("claude-cli", &err.to_string()).await);
+                    }
+                    if let Some(task) = direct {
+                        if let Err(err) =
+                            foreground::claude_plan(state, task, resume_session_id.is_some(), true)
+                                .await
+                        {
+                            process.terminate().await;
+                            return Err(sink
+                                .provider_failure("claude-cli", &err.to_string())
+                                .await);
+                        }
                     }
                 }
             }
