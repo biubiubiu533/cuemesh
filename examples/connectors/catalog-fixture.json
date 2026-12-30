@@ -1,0 +1,41 @@
+{
+  "contract": "cuemesh.connector-provider.v1",
+  "provider": "example.repo-connector",
+  "revision": 1,
+  "capabilities": [
+    {
+      "id": "example.repo-connector/list_items",
+      "requestedAccess": "read",
+      "requiresApproval": false,
+      "available": true,
+      "eventTypes": [
+        "item.created",
+        "item.updated"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

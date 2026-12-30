@@ -1,0 +1,175 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CueMesh Connector Provider Contract v1",
+  "description": "Transport-neutral wire envelopes for optional out-of-process cloud connector providers. No raw credentials cross this boundary.",
+  "oneOf": [
+    { "$ref": "#/definitions/catalog" },
+    { "$ref": "#/definitions/invocationRequest" },
+    { "$ref": "#/definitions/invocationReceipt" },
+    { "$ref": "#/definitions/eventEnvelope" }
+  ],
+  "definitions": {
+    "contractVersion": {
+      "const": "cuemesh.connector-provider.v1"
+    },
+    "requestedAccess": {
+      "enum": ["read", "change"]
+    },
+    "receiptStatus": {
+      "enum": ["succeeded", "denied", "failed", "revoked"]
+    },
+    "errorCode": {
+      "enum": [
+        "contract_mismatch",
+        "invalid_envelope",
+        "secret_forbidden",
+        "provider_unavailable",
+        "provider_disabled",
+        "consent_required",
+        "credential_expired",
+        "credential_invalid",
+        "account_mismatch",
+        "binding_stale",
+        "connection_revoked",
+        "capability_unavailable",
+        "idempotency_conflict",
+        "signature_invalid",
+        "rate_limited",
+        "upstream_failed"
+      ]
+    },
+    "sanitizedError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": { "$ref": "#/definitions/errorCode" },
+        "message": { "type": "string", "maxLength": 256 },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "capabilityDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "requestedAccess",
+        "requiresApproval",
+        "available",
+        "inputSchema",
+        "outputSchema"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "requestedAccess": { "$ref": "#/definitions/requestedAccess" },
+        "requiresApproval": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "eventTypes": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "minLength": 1, "maxLength": 96 }
+        },
+        "inputSchema": { "type": "object" },
+        "outputSchema": { "type": "object" }
+      }
+    },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract", "provider", "revision", "capabilities"],
+      "properties": {
+        "contract": { "$ref": "#/definitions/contractVersion" },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/definitions/capabilityDescriptor" }
+        }
+      }
+    },
+    "invocationRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "provider",
+        "capability",
+        "catalogRevision",
+        "connectionId",
+        "idempotencyKey",
+        "input"
+      ],
+      "properties": {
+        "contract": { "$ref": "#/definitions/contractVersion" },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "capability": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "catalogRevision": { "type": "integer", "minimum": 1 },
+        "connectionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "credentialRef": {
+          "type": "string",
+          "pattern": "^(vault|env|ref):\\S+$",
+          "maxLength": 128
+        },
+        "input": { "type": "object" }
+      }
+    },
+    "invocationReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "provider",
+        "capability",
+        "catalogRevision",
+        "connectionId",
+        "idempotencyKey",
+        "receiptId",
+        "bindingRevision",
+        "status",
+        "payloadFingerprint",
+        "replayed"
+      ],
+      "properties": {
+        "contract": { "$ref": "#/definitions/contractVersion" },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "capability": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "catalogRevision": { "type": "integer", "minimum": 1 },
+        "connectionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "receiptId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bindingRevision": { "type": "integer", "minimum": 1 },
+        "status": { "$ref": "#/definitions/receiptStatus" },
+        "payloadFingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "replayed": { "type": "boolean" },
+        "output": { "type": "object" },
+        "error": { "$ref": "#/definitions/sanitizedError" }
+      }
+    },
+    "eventEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract",
+        "provider",
+        "connectionId",
+        "eventId",
+        "eventType",
+        "timestamp",
+        "signature",
+        "payload"
+      ],
+      "properties": {
+        "contract": { "$ref": "#/definitions/contractVersion" },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "connectionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "eventType": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "timestamp": { "type": "integer" },
+        "signature": { "type": "string", "pattern": "^v1,[a-f0-9]{64}$" },
+        "payload": { "type": "object" }
+      }
+    }
+  }
+}
