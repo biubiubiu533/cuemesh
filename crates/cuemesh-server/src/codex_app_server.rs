@@ -713,6 +713,41 @@ fn resume_cwd_override(entry: &cuemesh_manifest::Entrypoint, task: &TaskRecord) 
     Some(task_dir.to_owned())
 }
 
+fn build_thread_config(effective_effort: Option<&str>, strict_scoped: bool) -> Option<Value> {
+    let mut cfg = serde_json::Map::new();
+    if let Some(effort) = effective_effort {
+        cfg.insert("model_reasoning_effort".into(), json!(effort));
+    }
+    if strict_scoped {
+        cfg.insert(
+            "sandbox_workspace_write".into(),
+            json!({
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            }),
+        );
+    }
+    (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+fn scoped_sandbox_policy_value(sandbox_mode: &str) -> Option<Value> {
+    match sandbox_mode {
+        "read-only" => Some(json!({
+            "type": "readOnly",
+            "networkAccess": false,
+        })),
+        "workspace-write" => Some(json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true,
+        })),
+        _ => None,
+    }
+}
+
 fn build_thread_resume_params(
     resume_id: &str,
     explicit_cwd: Option<&str>,
@@ -721,6 +756,7 @@ fn build_thread_resume_params(
     instructions: Option<&str>,
     effective_model: Option<&str>,
     effective_effort: Option<&str>,
+    strict_scoped: bool,
 ) -> Value {
     let mut resume_params = json!({
         "threadId": resume_id,
@@ -743,8 +779,8 @@ fn build_thread_resume_params(
     if let Some(model) = effective_model {
         resume_params["model"] = json!(model);
     }
-    if let Some(effort) = effective_effort {
-        resume_params["config"] = json!({"model_reasoning_effort": effort});
+    if let Some(cfg) = build_thread_config(effective_effort, strict_scoped) {
+        resume_params["config"] = cfg;
     }
     resume_params
 }
@@ -888,6 +924,10 @@ pub(super) async fn prompt<'a>(
         .expected_approval_policy
         .as_deref()
         .unwrap_or(runtime_policy::CODEX_DEFAULT_APPROVAL_POLICY);
+    let strict_scoped = matches!(
+        policy_plan.expected_sandbox.as_deref(),
+        Some("read-only" | "workspace-write")
+    ) && policy_plan.expected_approval_policy.as_deref() == Some("never");
 
     let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
     let contract_hash = launch.reuse_key(compute_contract_hash(
@@ -978,6 +1018,7 @@ pub(super) async fn prompt<'a>(
                 instructions,
                 effective_model,
                 effective_effort,
+                strict_scoped,
             );
             if let Some(connection) = &dcc {
                 connection.restrict_thread(&mut resume_params);
@@ -991,8 +1032,8 @@ pub(super) async fn prompt<'a>(
             if let Some(model) = effective_model {
                 thread_params["model"] = json!(model);
             }
-            if let Some(effort) = effective_effort {
-                thread_params["config"] = json!({"model_reasoning_effort": effort});
+            if let Some(cfg) = build_thread_config(effective_effort, strict_scoped) {
+                thread_params["config"] = cfg;
             }
             if let Some(connection) = &dcc {
                 connection.restrict_thread(&mut thread_params);
@@ -1097,19 +1138,52 @@ pub(super) async fn prompt<'a>(
 
     let verify_sandbox = !was_resumed || policy_plan.explicit_sandbox;
     let verify_approval = !was_resumed || policy_plan.explicit_approval_policy;
-    let verified_policy = match runtime_policy::verify_codex_readback(
-        &thread_sandbox,
-        &thread_approval,
-        &thread_model,
-        &thread_effort,
-        policy_plan.expected_sandbox.as_deref(),
-        verify_sandbox,
-        policy_plan.expected_approval_policy.as_deref(),
-        verify_approval,
+    let expected_workspace = if strict_scoped {
+        effective_cwd.as_deref()
+    } else {
+        effective_cwd.as_deref().or_else(|| thread_cwd.as_str())
+    };
+    let cwd_mismatch = if strict_scoped {
+        match (effective_cwd.as_deref(), thread_cwd.as_str()) {
+            (Some(expected), Some(actual)) if runtime_policy::same_scope_path(actual, expected) => {
+                None
+            }
+            _ => Some((
+                runtime_policy::PolicySyncState::Rejected,
+                "Codex thread cwd did not match the verified session workspace".to_owned(),
+            )),
+        }
+    } else {
+        None
+    };
+    let verified_policy = match cwd_mismatch.map_or_else(
+        || {
+            runtime_policy::verify_codex_readback_with_workspace(
+                &thread_sandbox,
+                &thread_approval,
+                &thread_model,
+                &thread_effort,
+                policy_plan.expected_sandbox.as_deref(),
+                verify_sandbox,
+                policy_plan.expected_approval_policy.as_deref(),
+                verify_approval,
+                expected_workspace,
+            )
+        },
+        Err,
     ) {
         Ok(policy) => policy,
         Err((sync_state, reason)) => {
             process.terminate().await;
+            let redacted_reason = crate::redact_secrets(&reason);
+            let sanitized_sandbox = runtime_policy::sanitize_sandbox_readback(&thread_sandbox);
+            let sanitized_approval = thread_approval
+                .as_str()
+                .map(|raw| {
+                    runtime_policy::validate_codex_approval_policy(raw).unwrap_or("unrecognized")
+                })
+                .map(|s| json!(s))
+                .unwrap_or(Value::Null);
             let _ = runtime_policy::record_policy_failure(
                 sink.store,
                 &session_id_owned,
@@ -1118,7 +1192,7 @@ pub(super) async fn prompt<'a>(
                 policy_plan.revision,
                 Some(&sink.task.id),
                 sync_state,
-                &reason,
+                &redacted_reason,
                 None,
             )
             .await;
@@ -1134,14 +1208,14 @@ pub(super) async fn prompt<'a>(
                         "policy_revision": policy_plan.revision,
                         "expected_sandbox": &policy_plan.expected_sandbox,
                         "expected_approval_policy": &policy_plan.expected_approval_policy,
-                        "actual_sandbox": &thread_sandbox,
-                        "actual_approval_policy": &thread_approval,
-                        "reason": &reason,
+                        "actual_sandbox": sanitized_sandbox,
+                        "actual_approval_policy": sanitized_approval,
+                        "reason": &redacted_reason,
                     }),
                 );
                 let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
             }
-            return Err(ServerError::InvalidRequest(reason));
+            return Err(ServerError::InvalidRequest(redacted_reason));
         }
     };
 
@@ -1189,6 +1263,12 @@ pub(super) async fn prompt<'a>(
             return Err(ServerError::AccessDenied(
                 "Codex did not confirm the isolated DCC tool connection".into(),
             ));
+        }
+    } else if strict_scoped {
+        if let Some(sandbox_policy) =
+            scoped_sandbox_policy_value(policy_plan.expected_sandbox.as_deref().unwrap_or_default())
+        {
+            turn_params["sandboxPolicy"] = sandbox_policy;
         }
     }
     let turn_options = turn_params.clone();
@@ -1350,6 +1430,7 @@ pub(super) async fn prompt<'a>(
             let mut rejected = None;
             let mut active_mcp_calls =
                 ActiveMcpCalls::for_turn(&thread_id, &turn_id, sink.task.context.as_ref());
+            let mut active_command_calls = ActiveCommandCalls::for_turn(&thread_id, &turn_id);
             let continuation = steering::Continuation {
                 account: account_id,
                 policy_revision: effective_policy_rev,
@@ -1401,6 +1482,7 @@ pub(super) async fn prompt<'a>(
                     Some(&open_tools),
                     Some(&progress),
                     request_matches.then_some(&mut active_mcp_calls),
+                    request_matches.then_some(&active_command_calls),
                 )
                 .await?;
                 awaiting_approval = None;
@@ -1461,6 +1543,7 @@ pub(super) async fn prompt<'a>(
                     let started = value["method"] == "item/started";
                     let count = tool_calls.observe(&event["item"], started);
                     active_mcp_calls.observe(&event["item"], started);
+                    active_command_calls.observe(&event["item"], started);
                     open_tools.store(count, std::sync::atomic::Ordering::SeqCst);
                 }
                 match value["method"].as_str() {
@@ -1698,6 +1781,8 @@ pub(super) async fn prompt<'a>(
                                         &turn_id,
                                         sink.task.context.as_ref(),
                                     );
+                                    active_command_calls =
+                                        ActiveCommandCalls::for_turn(&thread_id, &turn_id);
                                     progress.notify_one();
                                     continue;
                                 }
@@ -2468,6 +2553,275 @@ impl ActiveMcpCalls {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ActiveCommandCall {
+    command: Option<String>,
+    cwd: Option<String>,
+    environment: Value,
+}
+
+#[derive(Clone, Debug)]
+struct CommandApprovalIdentity {
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    item_id: Option<String>,
+    approval_id: Option<String>,
+    kind: Option<&'static str>,
+    environment_id: Option<String>,
+    command: Option<String>,
+    cwd: Option<String>,
+    reason: Option<String>,
+    identity_source: &'static str,
+}
+
+struct ActiveCommandCalls {
+    thread: String,
+    turn: String,
+    // Completed or duplicate item IDs stay ineligible (None) until the turn ends.
+    // Active entries are retained across approval callbacks so sandbox retries
+    // with the same itemId and distinct approvalId remain correlated.
+    calls: std::collections::HashMap<String, Option<ActiveCommandCall>>,
+}
+
+impl ActiveCommandCalls {
+    fn for_turn(thread: &str, turn: &str) -> Self {
+        Self {
+            thread: thread.to_owned(),
+            turn: turn.to_owned(),
+            calls: Default::default(),
+        }
+    }
+
+    fn observe(&mut self, item: &Value, started: bool) {
+        if item["type"] != "commandExecution" {
+            return;
+        }
+        let Some(id) = item["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+        else {
+            return;
+        };
+        if !started {
+            self.calls.insert(id.to_owned(), None);
+            return;
+        }
+        if self.calls.contains_key(id) {
+            self.calls.insert(id.to_owned(), None);
+            return;
+        }
+        if self.calls.len() >= 256 {
+            return;
+        }
+        let command = item
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cwd = item
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let environment = item.get("environmentId").cloned().unwrap_or(Value::Null);
+        let valid_env = environment.is_null()
+            || environment
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 128);
+        let entry = valid_env.then_some(ActiveCommandCall {
+            command,
+            cwd,
+            environment,
+        });
+        self.calls.insert(id.to_owned(), entry);
+    }
+
+    fn correlate(&self, params: &Value) -> CommandApprovalIdentity {
+        let non_empty = |key: &str, max_len: usize| -> Option<String> {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= max_len)
+                .map(str::to_owned)
+        };
+        let thread_id = non_empty("threadId", 128);
+        let turn_id = non_empty("turnId", 128);
+        let item_id = non_empty("itemId", 128);
+        let approval_id = non_empty("approvalId", 128);
+        let environment_id = non_empty("environmentId", 128);
+        let raw_kind = params.get("kind").and_then(Value::as_str);
+        let kind = match raw_kind {
+            None => Some("command"),
+            Some("command") => Some("command"),
+            Some("writeStdin") => Some("writeStdin"),
+            Some("humanCommand") => Some("humanCommand"),
+            Some(_) => None,
+        };
+        let req_command = params
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let req_cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let scope_ok = !self.thread.is_empty()
+            && !self.turn.is_empty()
+            && thread_id.as_deref() == Some(self.thread.as_str())
+            && turn_id.as_deref() == Some(self.turn.as_str())
+            && item_id.is_some()
+            && kind.is_some();
+
+        if !scope_ok {
+            return CommandApprovalIdentity {
+                thread_id,
+                turn_id,
+                item_id,
+                approval_id,
+                kind,
+                environment_id,
+                command: req_command,
+                cwd: req_cwd,
+                reason,
+                identity_source: "unidentified",
+            };
+        }
+
+        let matched = item_id
+            .as_deref()
+            .and_then(|id| self.calls.get(id))
+            .and_then(Option::as_ref)
+            .filter(|entry| {
+                let req_env = params.get("environmentId").unwrap_or(&Value::Null);
+                entry.environment == *req_env || (entry.environment.is_null() && req_env.is_null())
+            });
+
+        if let Some(entry) = matched {
+            CommandApprovalIdentity {
+                thread_id,
+                turn_id,
+                item_id,
+                approval_id,
+                kind,
+                environment_id: environment_id.or_else(|| {
+                    entry
+                        .environment
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }),
+                command: req_command.or_else(|| entry.command.clone()),
+                cwd: req_cwd.or_else(|| entry.cwd.clone()),
+                reason,
+                identity_source: "correlated_item",
+            }
+        } else {
+            let identity_source = if req_command.is_some() {
+                "request_params"
+            } else {
+                "uncorrelated"
+            };
+            CommandApprovalIdentity {
+                thread_id,
+                turn_id,
+                item_id,
+                approval_id,
+                kind,
+                environment_id,
+                command: req_command,
+                cwd: req_cwd,
+                reason,
+                identity_source,
+            }
+        }
+    }
+}
+
+fn resolve_command_approval_identity(
+    params: &Value,
+    active_commands: Option<&ActiveCommandCalls>,
+) -> CommandApprovalIdentity {
+    if let Some(tracker) = active_commands {
+        return tracker.correlate(params);
+    }
+    let non_empty = |key: &str, max_len: usize| -> Option<String> {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= max_len)
+            .map(str::to_owned)
+    };
+    let thread_id = non_empty("threadId", 128);
+    let turn_id = non_empty("turnId", 128);
+    let item_id = non_empty("itemId", 128);
+    let approval_id = non_empty("approvalId", 128);
+    let environment_id = non_empty("environmentId", 128);
+    let kind = match params.get("kind").and_then(Value::as_str) {
+        None => Some("command"),
+        Some("command") => Some("command"),
+        Some("writeStdin") => Some("writeStdin"),
+        Some("humanCommand") => Some("humanCommand"),
+        Some(_) => None,
+    };
+    let command = params
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let cwd = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let reason = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let identity_source = if command.is_some()
+        && thread_id.is_some()
+        && turn_id.is_some()
+        && item_id.is_some()
+        && kind.is_some()
+    {
+        "request_params"
+    } else if thread_id.is_some() && turn_id.is_some() && item_id.is_some() && kind.is_some() {
+        "uncorrelated"
+    } else {
+        "unidentified"
+    };
+    CommandApprovalIdentity {
+        thread_id,
+        turn_id,
+        item_id,
+        approval_id,
+        kind,
+        environment_id,
+        command,
+        cwd,
+        reason,
+        identity_source,
+    }
+}
+
 fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
     build_codex_approval_request_with_calls(method, params, None)
 }
@@ -2477,42 +2831,64 @@ fn build_codex_approval_request_with_calls(
     params: &Value,
     active_calls: Option<&mut ActiveMcpCalls>,
 ) -> Option<Value> {
+    build_codex_approval_request_with_trackers(method, params, active_calls, None)
+}
+
+fn build_codex_approval_request_with_trackers(
+    method: &str,
+    params: &Value,
+    active_calls: Option<&mut ActiveMcpCalls>,
+    active_commands: Option<&ActiveCommandCalls>,
+) -> Option<Value> {
     match method {
         "item/commandExecution/requestApproval" => {
-            let cmd = params
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let reason = params
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let cwd = params
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let title = match cmd {
+            let ident = resolve_command_approval_identity(params, active_commands);
+            let title = match ident.command.as_deref() {
                 Some(c) => format!("Run command: {}", c.chars().take(120).collect::<String>()),
+                None if ident.identity_source == "unidentified" => {
+                    "Unidentified command execution".into()
+                }
                 None => "Approve command execution".into(),
             };
             let mut details = Vec::new();
-            if let Some(r) = reason {
+            if ident.identity_source == "unidentified" {
+                details.push("Missing or mismatched command approval identity".to_owned());
+            }
+            if let Some(r) = ident.reason.as_deref() {
                 details.push(r.to_owned());
             }
-            if let Some(dir) = cwd {
+            if let Some(dir) = ident.cwd.as_deref() {
                 details.push(format!("cwd: {dir}"));
             }
-            Some(json!({
-                "title": title,
-                "detail": details.join(" · "),
-                "options": [
+            let options = if ident.kind == Some("humanCommand") {
+                json!([
+                    { "optionId": "accept", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                ])
+            } else {
+                json!([
                     { "optionId": "accept", "name": "Allow once", "kind": "allow_once" },
                     { "optionId": "acceptForSession", "name": "Allow for session", "kind": "allow_always" },
                     { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
-                ]
+                ])
+            };
+            Some(json!({
+                "title": title,
+                "detail": details.join(" · "),
+                "approval_kind": "command_execution",
+                "command_execution": {
+                    "thread_id": ident.thread_id,
+                    "turn_id": ident.turn_id,
+                    "item_id": ident.item_id,
+                    "approval_id": ident.approval_id,
+                    "kind": ident.kind,
+                    "environment_id": ident.environment_id,
+                    "command": ident.command,
+                    "cwd": ident.cwd,
+                    "reason": ident.reason,
+                    "identity_source": ident.identity_source,
+                },
+                "options": options
             }))
         }
         "item/fileChange/requestApproval" => {
@@ -2711,7 +3087,7 @@ async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
         return Err(invalid_response());
     }
     let value: Value = serde_json::from_str(&line)?;
-    handle_approval(process, &value, None, None, None, None).await?;
+    handle_approval(process, &value, None, None, None, None, None).await?;
     Ok(value)
 }
 
@@ -2722,11 +3098,17 @@ async fn handle_approval(
     open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
     progress: Option<&Arc<tokio::sync::Notify>>,
     active_calls: Option<&mut ActiveMcpCalls>,
+    active_commands: Option<&ActiveCommandCalls>,
 ) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
         let form = method == "mcpServer/elicitation/request" && run_control::form_request(params);
-        let approval = build_codex_approval_request_with_calls(method, params, active_calls);
+        let approval = build_codex_approval_request_with_trackers(
+            method,
+            params,
+            active_calls,
+            active_commands,
+        );
         let reply = if let Some(delta_sink) = sink.filter(|_| form || approval.is_some()) {
             if let Some(open) = open_tools {
                 open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3465,6 +3847,11 @@ mod image_tests {
         .expect("command approval request");
         assert!(req["title"].as_str().unwrap().contains("Get-Volume"));
         assert_eq!(req["options"].as_array().unwrap().len(), 3);
+        assert_eq!(req["approval_kind"], "command_execution");
+        assert_eq!(req["command_execution"]["command"], "Get-Volume");
+        assert_eq!(req["command_execution"]["cwd"], "/work");
+        assert_eq!(req["command_execution"]["kind"], "command");
+        assert_eq!(req["command_execution"]["identity_source"], "unidentified");
 
         let reply = format_codex_approval_reply(
             &json!(7),
@@ -3812,7 +4199,8 @@ mod image_tests {
 
     #[test]
     fn thread_resume_params_preserve_defaults_and_reject_provider_mismatch() {
-        let minimal = build_thread_resume_params("thr-ext-42", None, None, None, None, None, None);
+        let minimal =
+            build_thread_resume_params("thr-ext-42", None, None, None, None, None, None, false);
         assert_eq!(minimal, json!({"threadId": "thr-ext-42"}));
         for omitted in [
             "cwd",
@@ -3836,6 +4224,7 @@ mod image_tests {
             Some("Use cuemesh_automation tools."),
             Some("gpt-5.4"),
             Some("high"),
+            false,
         );
         assert_eq!(params["threadId"], "thr-ext-42");
         assert_eq!(params["cwd"], "/repo");
@@ -3847,6 +4236,26 @@ mod image_tests {
         );
         assert_eq!(params["model"], "gpt-5.4");
         assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        assert!(params["config"].get("sandbox_workspace_write").is_none());
+
+        let scoped_params = build_thread_resume_params(
+            "thr-ext-42",
+            Some("/repo"),
+            Some("workspace-write"),
+            Some("never"),
+            None,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            scoped_params["config"]["sandbox_workspace_write"],
+            json!({
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            })
+        );
 
         let mismatch = requested_codex_resume_id(Some(&json!({
             "external_resume": {
@@ -4382,5 +4791,162 @@ for raw in sys.stdin:
             state_after_stale.reset_at.is_some(),
             "reset_at must stay intact when stale conditional save is skipped"
         );
+    }
+
+    #[test]
+    fn command_execution_approval_correlates_trusted_identity_and_preserves_retry_id() {
+        let mut tracker = ActiveCommandCalls::for_turn("thr_1", "turn_1");
+        tracker.observe(
+            &json!({
+                "type": "commandExecution",
+                "id": "item_cmd_1",
+                "command": "rg TODO src/",
+                "cwd": "/workspace",
+                "environmentId": "env_local"
+            }),
+            true,
+        );
+
+        // Initial approval with omitted command/cwd correlates to active item.
+        let initial = build_codex_approval_request_with_trackers(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "itemId": "item_cmd_1",
+                "environmentId": "env_local",
+                "startedAtMs": 1700000000000_i64,
+                "reason": "Inspect workspace"
+            }),
+            None,
+            Some(&tracker),
+        )
+        .expect("initial correlated approval");
+        assert_eq!(initial["approval_kind"], "command_execution");
+        assert_eq!(
+            initial["command_execution"]["identity_source"],
+            "correlated_item"
+        );
+        assert_eq!(initial["command_execution"]["thread_id"], "thr_1");
+        assert_eq!(initial["command_execution"]["turn_id"], "turn_1");
+        assert_eq!(initial["command_execution"]["item_id"], "item_cmd_1");
+        assert_eq!(initial["command_execution"]["approval_id"], Value::Null);
+        assert_eq!(initial["command_execution"]["kind"], "command");
+        assert_eq!(initial["command_execution"]["environment_id"], "env_local");
+        assert_eq!(initial["command_execution"]["command"], "rg TODO src/");
+        assert_eq!(initial["command_execution"]["cwd"], "/workspace");
+        assert!(initial["title"].as_str().unwrap().contains("rg TODO src/"));
+
+        // Sandbox retry keeps same itemId with a distinct opaque approvalId.
+        let retry = build_codex_approval_request_with_trackers(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "itemId": "item_cmd_1",
+                "approvalId": "appr_retry_42",
+                "environmentId": "env_local",
+                "startedAtMs": 1700000000100_i64
+            }),
+            None,
+            Some(&tracker),
+        )
+        .expect("retry correlated approval");
+        assert_eq!(
+            retry["command_execution"]["identity_source"],
+            "correlated_item"
+        );
+        assert_eq!(retry["command_execution"]["approval_id"], "appr_retry_42");
+        assert_eq!(retry["command_execution"]["command"], "rg TODO src/");
+
+        // After item/completed, itemId is invalidated and cannot supply stale command.
+        tracker.observe(
+            &json!({
+                "type": "commandExecution",
+                "id": "item_cmd_1"
+            }),
+            false,
+        );
+        let after_done = build_codex_approval_request_with_trackers(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "itemId": "item_cmd_1",
+                "environmentId": "env_local",
+                "startedAtMs": 1700000000200_i64
+            }),
+            None,
+            Some(&tracker),
+        )
+        .expect("post-completion approval");
+        assert_eq!(
+            after_done["command_execution"]["identity_source"],
+            "uncorrelated"
+        );
+        assert_eq!(after_done["command_execution"]["command"], Value::Null);
+
+        // Mismatched turn/thread or unknown kind fails closed as unidentified.
+        for bad in [
+            json!({
+                "threadId": "thr_other",
+                "turnId": "turn_1",
+                "itemId": "item_cmd_1"
+            }),
+            json!({
+                "threadId": "thr_1",
+                "turnId": "turn_other",
+                "itemId": "item_cmd_1"
+            }),
+            json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "itemId": "item_cmd_1",
+                "kind": "unexpectedKind"
+            }),
+            json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1"
+            }),
+        ] {
+            let unidentified = build_codex_approval_request_with_trackers(
+                "item/commandExecution/requestApproval",
+                &bad,
+                None,
+                Some(&tracker),
+            )
+            .expect("unidentified approval");
+            assert_eq!(
+                unidentified["command_execution"]["identity_source"], "unidentified",
+                "{bad}"
+            );
+            assert_eq!(
+                unidentified["title"], "Unidentified command execution",
+                "{bad}"
+            );
+        }
+
+        // humanCommand checkpoints omit acceptForSession per Codex 0.180 protocol.
+        let human = build_codex_approval_request_with_trackers(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "itemId": "item_human_1",
+                "kind": "humanCommand",
+                "command": "rm -rf build"
+            }),
+            None,
+            Some(&tracker),
+        )
+        .expect("humanCommand approval");
+        assert_eq!(human["command_execution"]["kind"], "humanCommand");
+        assert_eq!(
+            human["command_execution"]["identity_source"],
+            "request_params"
+        );
+        let opts = human["options"].as_array().unwrap();
+        assert_eq!(opts.len(), 2);
+        assert!(opts.iter().all(|o| o["optionId"] != "acceptForSession"));
     }
 }

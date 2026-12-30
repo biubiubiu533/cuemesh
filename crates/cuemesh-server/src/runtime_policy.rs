@@ -17,6 +17,7 @@ use axum::extract::{Path, Query};
 
 pub(crate) const CODEX_SANDBOX_MODES: &[&str] =
     &["read-only", "workspace-write", "danger-full-access"];
+pub(crate) const SCOPED_NON_INTERACTIVE_SANDBOXES: &[&str] = &["read-only", "workspace-write"];
 pub(crate) const CODEX_APPROVAL_POLICIES: &[&str] =
     &["untrusted", "on-failure", "on-request", "never"];
 pub(crate) const CLAUDE_PERMISSION_MODES: &[&str] =
@@ -88,6 +89,10 @@ impl PolicyProvider {
         matches!(self, Self::CodexAppServer | Self::ClaudeCli)
     }
 
+    pub(crate) fn supports_scoped_non_interactive(self) -> bool {
+        matches!(self, Self::CodexAppServer)
+    }
+
     pub(crate) fn capabilities(self) -> Value {
         json!({
             "provider": self.as_str(),
@@ -95,6 +100,12 @@ impl PolicyProvider {
             "can_apply_sandbox": self.supports_sandbox(),
             "can_apply_approval_policy": self.supports_approval_policy(),
             "can_readback_native": self.supports_native_readback(),
+            "can_apply_scoped_non_interactive": self.supports_scoped_non_interactive(),
+            "supported_scoped_non_interactive_sandboxes": if self.supports_scoped_non_interactive() {
+                SCOPED_NON_INTERACTIVE_SANDBOXES
+            } else {
+                &[][..]
+            },
             "supported_permission_modes": match self {
                 Self::CodexAppServer => CODEX_SANDBOX_MODES,
                 Self::ClaudeCli => CLAUDE_PERMISSION_MODES,
@@ -421,6 +432,47 @@ fn claude_mode_rank(mode: &str) -> Option<u8> {
     }
 }
 
+pub(crate) fn classify_policy(provider: PolicyProvider, policy: &NormalizedPolicy) -> &'static str {
+    match provider {
+        PolicyProvider::CodexAppServer => {
+            let elevated_mode = matches!(
+                policy.permission_mode.as_deref().map(str::trim),
+                Some("auto" | "danger-full-access" | "bypassPermissions")
+            );
+            let elevated_sandbox = matches!(
+                policy.sandbox.as_deref().map(validate_codex_sandbox),
+                Some(Ok("danger-full-access"))
+            );
+            if elevated_mode || elevated_sandbox {
+                "elevated_bypass"
+            } else if foreground::is_scoped_non_interactive(policy) {
+                "scoped_non_interactive"
+            } else if matches!(
+                policy
+                    .approval_policy
+                    .as_deref()
+                    .map(validate_codex_approval_policy),
+                Some(Ok("never"))
+            ) {
+                "elevated_bypass"
+            } else {
+                "interactive_bounded"
+            }
+        }
+        PolicyProvider::ClaudeCli => {
+            if matches!(
+                policy.permission_mode.as_deref().map(str::trim),
+                Some("bypassPermissions" | "auto" | "danger-full-access")
+            ) {
+                "elevated_bypass"
+            } else {
+                "interactive_bounded"
+            }
+        }
+        PolicyProvider::GenericAcp | PolicyProvider::ModelApi => "unsupported",
+    }
+}
+
 pub(crate) fn is_broader_codex_sandbox(actual: &str, expected: &str) -> bool {
     match (codex_sandbox_rank(actual), codex_sandbox_rank(expected)) {
         (Some(a), Some(e)) => a > e,
@@ -556,10 +608,281 @@ pub(crate) fn normalize_requested_policy(
     Ok((desired, configured))
 }
 
+fn normalize_path_for_scope(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let p = std::path::Path::new(stripped);
+    let mut out = std::path::PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_scope_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(normalize_path_for_scope(&resolved))
+}
+
+pub(crate) fn path_within_scope(candidate: &std::path::Path, workspace: &std::path::Path) -> bool {
+    let mut cand = candidate.components();
+    for ws_comp in workspace.components() {
+        let Some(c_comp) = cand.next() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let eq = c_comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&ws_comp.as_os_str().to_string_lossy());
+        #[cfg(not(windows))]
+        let eq = c_comp == ws_comp;
+        if !eq {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn same_scope_path(a: &str, b: &str) -> bool {
+    let (Some(pa), Some(pb)) = (canonicalize_scope_path(a), canonicalize_scope_path(b)) else {
+        return false;
+    };
+    path_within_scope(&pa, &pb) && path_within_scope(&pb, &pa)
+}
+
+fn read_optional_bool_pair(
+    obj: &serde_json::Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<bool>, ()> {
+    let c = obj.get(camel).filter(|v| !v.is_null());
+    let s = obj.get(snake).filter(|v| !v.is_null());
+    match (c, s) {
+        (None, None) => Ok(None),
+        (Some(v), None) | (None, Some(v)) => v.as_bool().map(Some).ok_or(()),
+        (Some(vc), Some(vs)) => {
+            let bc = vc.as_bool().ok_or(())?;
+            let bs = vs.as_bool().ok_or(())?;
+            if bc == bs {
+                Ok(Some(bc))
+            } else {
+                Err(())
+            }
+        }
+    }
+}
+
+/// Produce a redacted, allowlisted summary of a Codex `thread["sandbox"]`
+/// readback value for audit events without leaking raw local paths or secrets.
+pub(crate) fn sanitize_sandbox_readback(value: &Value) -> Value {
+    if let Some(s) = value.as_str() {
+        return match validate_codex_sandbox(s) {
+            Ok(valid) => json!({ "type": valid }),
+            Err(_) => json!({ "type": "unrecognized" }),
+        };
+    }
+    let Some(obj) = value.as_object() else {
+        return Value::Null;
+    };
+    let mut out = serde_json::Map::new();
+    let sandbox_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|s| validate_codex_sandbox(s).ok())
+        .unwrap_or("unrecognized");
+    out.insert("type".into(), json!(sandbox_type));
+    if let Ok(Some(v)) = read_optional_bool_pair(obj, "networkAccess", "network_access") {
+        out.insert("network_access".into(), json!(v));
+    }
+    if let Ok(Some(v)) =
+        read_optional_bool_pair(obj, "excludeTmpdirEnvVar", "exclude_tmpdir_env_var")
+    {
+        out.insert("exclude_tmpdir_env_var".into(), json!(v));
+    }
+    if let Ok(Some(v)) = read_optional_bool_pair(obj, "excludeSlashTmp", "exclude_slash_tmp") {
+        out.insert("exclude_slash_tmp".into(), json!(v));
+    }
+    if let Some(roots) = obj
+        .get("writableRoots")
+        .or_else(|| obj.get("writable_roots"))
+        .and_then(Value::as_array)
+    {
+        out.insert("writable_roots_count".into(), json!(roots.len()));
+    }
+    Value::Object(out)
+}
+
+/// Reject extra writable directories (and, for scoped non-interactive turns,
+/// missing/weakened network or temporary-directory restrictions) on a bounded
+/// Codex sandbox object (`readOnly` / `workspaceWrite`).
+pub(crate) fn validate_codex_sandbox_scope(
+    raw_sandbox: &Value,
+    actual_sandbox: &str,
+    expected_workspace: Option<&str>,
+    strict_scoped: bool,
+) -> Result<(), (PolicySyncState, String)> {
+    if actual_sandbox == "danger-full-access" {
+        return Ok(());
+    }
+    let Some(obj) = raw_sandbox.as_object() else {
+        if strict_scoped {
+            return Err((
+                PolicySyncState::Rejected,
+                format!(
+                    "Codex scoped non-interactive sandbox '{actual_sandbox}' requires a full native sandbox object"
+                ),
+            ));
+        }
+        return Ok(());
+    };
+    let workspace = expected_workspace.and_then(canonicalize_scope_path);
+    if strict_scoped && workspace.is_none() {
+        return Err((
+            PolicySyncState::Rejected,
+            format!(
+                "Codex scoped non-interactive sandbox '{actual_sandbox}' requires a verified session workspace"
+            ),
+        ));
+    }
+
+    match read_optional_bool_pair(obj, "networkAccess", "network_access") {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) => {
+            return Err((
+                PolicySyncState::Rejected,
+                format!("Codex broadened sandbox '{actual_sandbox}' with network_access enabled"),
+            ));
+        }
+        Ok(None) if strict_scoped => {
+            return Err((
+                PolicySyncState::Rejected,
+                format!(
+                    "Codex omitted network_access readback for scoped sandbox '{actual_sandbox}'"
+                ),
+            ));
+        }
+        Ok(None) => {}
+        Err(()) => {
+            return Err((
+                PolicySyncState::Rejected,
+                format!(
+                    "Codex returned invalid network_access readback on sandbox '{actual_sandbox}'"
+                ),
+            ));
+        }
+    }
+
+    for (camel, snake) in [
+        ("excludeTmpdirEnvVar", "exclude_tmpdir_env_var"),
+        ("excludeSlashTmp", "exclude_slash_tmp"),
+    ] {
+        match read_optional_bool_pair(obj, camel, snake) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                if strict_scoped || actual_sandbox == "read-only" {
+                    return Err((
+                        PolicySyncState::Rejected,
+                        format!("Codex broadened sandbox '{actual_sandbox}' with {snake} disabled"),
+                    ));
+                }
+            }
+            Ok(None) if strict_scoped && actual_sandbox == "workspace-write" => {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!("Codex omitted {snake} readback for scoped sandbox '{actual_sandbox}'"),
+                ));
+            }
+            Ok(None) => {}
+            Err(()) => {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!(
+                        "Codex returned invalid {snake} readback on sandbox '{actual_sandbox}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut saw_writable_roots = false;
+    for key in ["writableRoots", "writable_roots"] {
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        saw_writable_roots = true;
+        let Some(roots) = val.as_array() else {
+            return Err((
+                PolicySyncState::Rejected,
+                format!("Codex returned invalid {key} readback on sandbox '{actual_sandbox}'"),
+            ));
+        };
+        for entry in roots {
+            let Some(root_str) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!("Codex returned invalid {key} entry on sandbox '{actual_sandbox}'"),
+                ));
+            };
+            if actual_sandbox == "read-only" {
+                return Err((
+                    PolicySyncState::Rejected,
+                    "Codex broadened read-only sandbox with an extra writable root".into(),
+                ));
+            }
+            let Some(root_canon) = canonicalize_scope_path(root_str) else {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!(
+                        "Codex returned an unverifiable writable root on sandbox '{actual_sandbox}'"
+                    ),
+                ));
+            };
+            match &workspace {
+                Some(ws) if path_within_scope(&root_canon, ws) => {}
+                Some(_) => {
+                    return Err((
+                        PolicySyncState::Rejected,
+                        "Codex broadened workspace-write sandbox with an extra writable root outside the session workspace".into(),
+                    ));
+                }
+                None => {
+                    return Err((
+                        PolicySyncState::Rejected,
+                        "Codex returned an extra writable root without a verified session workspace".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if strict_scoped && actual_sandbox == "workspace-write" && !saw_writable_roots {
+        return Err((
+            PolicySyncState::Rejected,
+            "Codex omitted writable_roots readback for scoped sandbox 'workspace-write'".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verify Codex readback from `thread/start` or `thread/resume`.
 /// Returns `Ok(NormalizedPolicy)` when valid, or `Err(reason)` when the
 /// runtime returned an unknown, mismatched, or broadened value for an
 /// explicitly requested policy knob.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_codex_readback(
     raw_sandbox: &Value,
     raw_approval: &Value,
@@ -570,6 +893,33 @@ pub(crate) fn verify_codex_readback(
     expected_approval: Option<&str>,
     verify_approval: bool,
 ) -> Result<NormalizedPolicy, (PolicySyncState, String)> {
+    verify_codex_readback_with_workspace(
+        raw_sandbox,
+        raw_approval,
+        raw_model,
+        raw_effort,
+        expected_sandbox,
+        verify_sandbox,
+        expected_approval,
+        verify_approval,
+        None,
+    )
+}
+
+/// Verify Codex readback including exact writable-root containment checks
+/// against the session's verified workspace path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_codex_readback_with_workspace(
+    raw_sandbox: &Value,
+    raw_approval: &Value,
+    raw_model: &Value,
+    raw_effort: &Value,
+    expected_sandbox: Option<&str>,
+    verify_sandbox: bool,
+    expected_approval: Option<&str>,
+    verify_approval: bool,
+    expected_workspace: Option<&str>,
+) -> Result<NormalizedPolicy, (PolicySyncState, String)> {
     let actual_sandbox = if raw_sandbox.is_null() {
         None
     } else {
@@ -578,7 +928,7 @@ pub(crate) fn verify_codex_readback(
             None => {
                 return Err((
                     PolicySyncState::Rejected,
-                    format!("Codex returned unrecognized sandbox readback: {raw_sandbox}"),
+                    "Codex returned unrecognized sandbox readback".into(),
                 ))
             }
         }
@@ -591,11 +941,23 @@ pub(crate) fn verify_codex_readback(
             None => {
                 return Err((
                     PolicySyncState::Rejected,
-                    format!("Codex returned unrecognized approvalPolicy readback: {raw_approval}"),
+                    "Codex returned unrecognized approvalPolicy readback".into(),
                 ))
             }
         }
     };
+
+    let strict_scoped = matches!(expected_sandbox, Some("read-only" | "workspace-write"))
+        && expected_approval == Some("never");
+    if let Some(actual) = actual_sandbox {
+        validate_codex_sandbox_scope(raw_sandbox, actual, expected_workspace, strict_scoped)?;
+    } else if strict_scoped {
+        return Err((
+            PolicySyncState::Drift,
+            "Codex omitted authoritative sandbox readback for scoped non-interactive execution"
+                .into(),
+        ));
+    }
 
     if verify_sandbox {
         if let Some(expected) = expected_sandbox {
@@ -1299,31 +1661,41 @@ pub(super) async fn get_policy_handler(
         PolicySyncState::Unsupported
     };
     match stored {
-        Some(record) => Ok(Json(json!({
-            "session_id": session.id,
-            "account_id": target.scope.account_id,
-            "provider": provider.as_str(),
-            "revision": record.revision,
-            "sync_state": record.sync_state.as_str(),
-            "desired": record.desired,
-            "configured": record.configured,
-            "effective": record.effective,
-            "proven_callable": record.proven_callable,
-            "revoked": record.revoked,
-            "last_actor": record.last_actor,
-            "last_source": record.last_source,
-            "last_receipt": record.last_receipt,
-            "last_error": record.last_error,
-            "updated_at": record.updated_at,
-            "verified_at": record.verified_at,
-            "capabilities": capabilities,
-        }))),
+        Some(record) => {
+            let execution_class = record
+                .effective
+                .as_ref()
+                .or(record.configured.as_ref())
+                .or(record.desired.as_ref())
+                .map(|p| classify_policy(provider, p));
+            Ok(Json(json!({
+                "session_id": session.id,
+                "account_id": target.scope.account_id,
+                "provider": provider.as_str(),
+                "revision": record.revision,
+                "sync_state": record.sync_state.as_str(),
+                "execution_class": execution_class,
+                "desired": record.desired,
+                "configured": record.configured,
+                "effective": record.effective,
+                "proven_callable": record.proven_callable,
+                "revoked": record.revoked,
+                "last_actor": record.last_actor,
+                "last_source": record.last_source,
+                "last_receipt": record.last_receipt,
+                "last_error": record.last_error,
+                "updated_at": record.updated_at,
+                "verified_at": record.verified_at,
+                "capabilities": capabilities,
+            })))
+        }
         None => Ok(Json(json!({
             "session_id": session.id,
             "account_id": target.scope.account_id,
             "provider": provider.as_str(),
             "revision": 0,
             "sync_state": default_state.as_str(),
+            "execution_class": Value::Null,
             "desired": Value::Null,
             "configured": Value::Null,
             "effective": Value::Null,
@@ -1482,12 +1854,18 @@ pub(super) async fn update_policy_handler(
         serde_json::to_value(&receipt).unwrap_or(Value::Null),
     );
     let _ = target.store.append_event(&ev).await;
+    let execution_class = record
+        .configured
+        .as_ref()
+        .or(record.desired.as_ref())
+        .map(|p| classify_policy(record.provider, p));
     Ok(Json(json!({
         "session_id": record.session_id,
         "account_id": record.account_id,
         "provider": record.provider.as_str(),
         "revision": record.revision,
         "sync_state": record.sync_state.as_str(),
+        "execution_class": execution_class,
         "desired": record.desired,
         "configured": record.configured,
         "effective": record.effective,

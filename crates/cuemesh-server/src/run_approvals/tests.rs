@@ -33,6 +33,8 @@ async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists(
             title: "Read file".into(),
             detail: "Inspect config".into(),
             verified_read_only: true,
+            approval_kind: None,
+            command_execution: None,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options: vec![
@@ -70,6 +72,8 @@ async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists(
             title: "Read file".into(),
             detail: "Inspect config".into(),
             verified_read_only: true,
+            approval_kind: None,
+            command_execution: None,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options: vec![ApprovalOptionView {
@@ -119,6 +123,8 @@ async fn register(
             title: "Run command: ls".into(),
             detail: "Inspect workspace".into(),
             verified_read_only: false,
+            approval_kind: None,
+            command_execution: None,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options,
@@ -693,5 +699,195 @@ async fn pi_input_and_editor_accept_explicit_text_without_persisting_value() {
     assert!(
         !serialized.contains(secret_text),
         "entered text leaked into events: {serialized}"
+    );
+}
+
+#[tokio::test]
+async fn command_execution_approval_preserves_identity_across_summary_inspect_and_resolved_events()
+{
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let task: TaskRecord = serde_json::from_value(json!({
+        "id": "run_cmd_id", "session_id": "ses_1", "agent_id": "agent",
+        "kind": "prompt", "source": "web", "prompt": "test", "status": "running",
+        "attempts": 1, "max_attempts": 1, "lease_owner": "worker",
+        "lease_until": timestamp_after_seconds(120), "run_after": now(),
+        "created_at": now(), "updated_at": now()
+    }))
+    .unwrap();
+    state.store.upsert_task(&task).await.unwrap();
+    let privacy = stream_privacy::Stream::new(&state);
+    let sink = DeltaSink {
+        store: state.store.as_ref(),
+        task: &task,
+        approvals: &state.pending_run_approvals,
+        media: None,
+        privacy: &privacy,
+        receipts: None,
+    };
+    let secret = "secret-value-1234567890abcdef";
+    let params = json!({
+        "title": "Run command: echo ok",
+        "detail": "Inspect repo",
+        "approval_kind": "command_execution",
+        "command_execution": {
+            "thread_id": "thr_cmd_1",
+            "turn_id": "turn_cmd_1",
+            "item_id": "item_cmd_1",
+            "approval_id": "appr_native_retry_7",
+            "kind": "command",
+            "environment_id": "env_local",
+            "command": format!("echo api_key={secret}"),
+            "cwd": "/workspace",
+            "reason": "Inspect workspace",
+            "identity_source": "correlated_item"
+        },
+        "options": [
+            { "optionId": "accept", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+        ]
+    });
+
+    let state_clone = state.clone();
+    let handle = tokio::spawn(async move {
+        for _ in 0..100 {
+            let cards = state_clone.pending_run_approvals.for_session("ses_1").await;
+            if let Some(card) = cards.iter().find(|c| c.run_id == "run_cmd_id") {
+                assert_eq!(card.approval_kind.as_deref(), Some("command_execution"));
+                let ce = card.command_execution.as_ref().expect("summary identity");
+                assert_eq!(ce["thread_id"], "thr_cmd_1");
+                assert_eq!(ce["turn_id"], "turn_cmd_1");
+                assert_eq!(ce["item_id"], "item_cmd_1");
+                assert_eq!(ce["approval_id"], "appr_native_retry_7");
+                assert_eq!(ce["environment_id"], "env_local");
+                assert_eq!(ce["identity_source"], "correlated_item");
+                assert!(!ce["command"].as_str().unwrap().contains(secret));
+
+                let peek = state_clone
+                    .pending_run_approvals
+                    .peek_for_call("ses_1", None)
+                    .await
+                    .expect("inspect pending card");
+                assert_eq!(peek.approval_kind.as_deref(), Some("command_execution"));
+                assert_eq!(
+                    peek.command_execution.as_ref().unwrap()["item_id"],
+                    "item_cmd_1"
+                );
+
+                state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_decision(
+                        &state_clone,
+                        "run_cmd_id",
+                        &card.approval_id,
+                        Some("accept"),
+                        Some("allow"),
+                        "http",
+                        "owner",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("command execution approval card never appeared");
+    });
+
+    let outcome = request_acp_permission(sink, &params, None)
+        .await
+        .unwrap()
+        .unwrap();
+    handle.await.unwrap();
+    assert_eq!(outcome["optionId"], "accept");
+
+    let events = state.store.list_events("ses_1", -1).await.unwrap();
+    let requested = events
+        .iter()
+        .find(|e| e.event_type == "prompt.approval.requested")
+        .expect("requested event");
+    let resolved = events
+        .iter()
+        .find(|e| e.event_type == "prompt.approval.resolved")
+        .expect("resolved event");
+    for ev in [requested, resolved] {
+        assert_eq!(ev.data["approval_kind"], "command_execution");
+        let ce = &ev.data["command_execution"];
+        assert_eq!(ce["thread_id"], "thr_cmd_1");
+        assert_eq!(ce["turn_id"], "turn_cmd_1");
+        assert_eq!(ce["item_id"], "item_cmd_1");
+        assert_eq!(ce["approval_id"], "appr_native_retry_7");
+        assert_eq!(ce["environment_id"], "env_local");
+        assert_eq!(ce["identity_source"], "correlated_item");
+        assert!(!ce["command"].as_str().unwrap().contains(secret));
+    }
+}
+
+#[test]
+fn sanitize_command_execution_allowlists_known_string_fields_and_redacts_quoted_secrets() {
+    let input = json!({
+        "command_execution": {
+            "thread_id": "thr_1",
+            "turn_id": "turn_1",
+            "item_id": "item_1",
+            "approval_id": null,
+            "kind": "command",
+            "environment_id": "env_1",
+            "command": r#"curl api_key="alpha beta \"gamma\"" token='one two three' --ok"#,
+            "cwd": r#"/work/dir password="my secret pass""#,
+            "reason": "Run with API_KEY='spaced secret' && continue",
+            "identity_source": "correlated_item",
+            "extra_secret": "must-be-dropped",
+            "nested": { "token": "must-be-dropped" },
+            "args": ["must-be-dropped"]
+        }
+    });
+    let sanitized = sanitize_command_execution(&input).expect("sanitized object");
+    let obj = sanitized.as_object().expect("object");
+    assert_eq!(obj.len(), 10);
+    for dropped in ["extra_secret", "nested", "args"] {
+        assert!(!obj.contains_key(dropped), "should drop {dropped}");
+    }
+    assert_eq!(obj["approval_id"], Value::Null);
+    assert_eq!(
+        obj["command"],
+        "curl api_key=[REDACTED] token=[REDACTED] --ok"
+    );
+    assert_eq!(obj["cwd"], "/work/dir password=[REDACTED]");
+    assert_eq!(obj["reason"], "Run with API_KEY=[REDACTED] && continue");
+
+    // Non-string/non-null values on known keys are also dropped.
+    let typed = json!({
+        "command_execution": {
+            "thread_id": "thr_1",
+            "command": { "raw": "hidden" },
+            "reason": ["hidden"],
+            "environment_id": 42
+        }
+    });
+    let sanitized_typed = sanitize_command_execution(&typed).unwrap();
+    let typed_obj = sanitized_typed.as_object().unwrap();
+    assert_eq!(typed_obj.len(), 1);
+    assert_eq!(typed_obj["thread_id"], "thr_1");
+}
+
+#[test]
+fn redact_secrets_masks_quoted_and_unquoted_values_safely() {
+    assert_eq!(
+        redact_secrets(r#"api_key="foo bar baz" token='x y z' plain=ok"#),
+        "api_key=[REDACTED] token=[REDACTED] plain=ok"
+    );
+    assert_eq!(
+        redact_secrets(r#"password="a\"b c" next=visible"#),
+        "password=[REDACTED] next=visible"
+    );
+    assert_eq!(
+        redact_secrets("token=\"unterminated secret value"),
+        "token=[REDACTED]"
+    );
+    // Multi-byte UTF-8 after backslash inside quotes must not panic.
+    assert_eq!(
+        redact_secrets("password=\"a\\中 b\" ok"),
+        "password=[REDACTED] ok"
     );
 }
