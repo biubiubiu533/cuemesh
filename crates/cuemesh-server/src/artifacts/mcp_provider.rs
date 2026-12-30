@@ -1543,6 +1543,7 @@ async fn call_super_approve(
                     caller,
                     key,
                     run_control::Signal::ApprovalDecision(run_control::Decision {
+                        card_session: None,
                         approval_id: approval_id.into(),
                         decision: decision.map(str::to_owned),
                         option_id: args["option_id"].as_str().map(str::to_owned),

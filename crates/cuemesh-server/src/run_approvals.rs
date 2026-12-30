@@ -2,6 +2,8 @@ use super::*;
 
 const APPROVAL_TTL_SECS: i64 = 300;
 const MAX_APPROVAL_TEXT_BYTES: usize = 64 * 1024;
+pub(super) const SESSION_COMMAND_OPTION: &str = "allowCommandForSession";
+pub(super) const SESSION_COMMAND_SCOPE: &str = "cuemesh_command";
 
 type PendingMap = HashMap<(String, String), PendingApprovalEntry>;
 
@@ -78,6 +80,8 @@ pub(crate) struct ApprovalOptionView {
 #[serde(deny_unknown_fields)]
 pub(super) struct DecideRunApprovalInput {
     option_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     value: Option<String>,
     #[serde(default)]
@@ -214,6 +218,8 @@ fn verified_read_only_scope(params: &Value) -> bool {
 }
 
 const COMMAND_EXECUTION_FIELDS: &[&str] = &[
+    "session_scope",
+    "network_target",
     "thread_id",
     "turn_id",
     "item_id",
@@ -234,6 +240,12 @@ fn sanitize_command_execution(params: &Value) -> Option<Value> {
             continue;
         };
         let value = match val {
+            Value::String(text)
+                if key == "session_scope"
+                    && !matches!(text.as_str(), "native_thread" | SESSION_COMMAND_SCOPE) =>
+            {
+                continue
+            }
             Value::String(text) if matches!(key, "command" | "cwd" | "reason") => {
                 json!(redact_secrets(text))
             }
@@ -382,6 +394,7 @@ impl PendingRunApprovals {
                 option_id,
                 decision,
                 value,
+                None,
                 source,
                 actor,
             )
@@ -410,6 +423,7 @@ impl PendingRunApprovals {
             option_id,
             decision,
             None,
+            None,
             source,
             actor,
         )
@@ -425,6 +439,7 @@ impl PendingRunApprovals {
         option_id: Option<&str>,
         decision: Option<&str>,
         value: Option<&str>,
+        card_session: Option<&str>,
         source: &str,
         actor: &str,
     ) -> Result<Option<PreparedApproval>, ServerError> {
@@ -469,6 +484,25 @@ impl PendingRunApprovals {
             ));
         };
 
+        let scope = existing
+            .command_execution
+            .as_ref()
+            .and_then(|identity| identity["session_scope"].as_str());
+        if (chosen == SESSION_COMMAND_OPTION
+            || (chosen == "acceptForSession" && scope == Some("native_thread")))
+            && card_session != Some(existing.session_id.as_str())
+        {
+            return Err(ServerError::Conflict(
+                "Session approval requires the current session".into(),
+            ));
+        }
+        if chosen == SESSION_COMMAND_OPTION
+            && (actor != "local-owner"
+                || !runtime_policy::local_policy_environment(state)
+                || scope != Some(SESSION_COMMAND_SCOPE))
+        {
+            return Err(ServerError::Forbidden);
+        }
         let accepted_value = match value {
             Some(_) if !existing.text_option_ids.contains(&chosen) => {
                 return Err(ServerError::InvalidRequest(format!(
@@ -586,6 +620,7 @@ impl PendingRunApprovals {
     ) -> Result<String, ServerError> {
         let chosen = prepared.chosen.clone();
         let decision = run_control::Decision {
+            card_session: None,
             approval_id: prepared.slot.key.1.clone(),
             option_id: chosen.clone(),
             value: prepared.value.clone(),
@@ -618,6 +653,7 @@ impl PendingRunApprovals {
             .ok_or_else(|| ServerError::NotFound(slot.key.1.clone()))?;
         let write = async {
             let mut resolved_payload = json!({
+                "session_id": session_id,
                 "run_id": slot.key.0,
                 "attempt": prepared.task.attempts,
                 "approval_id": slot.key.1,
@@ -765,6 +801,24 @@ pub(super) async fn request_acp_permission(
     params: &Value,
     activity: Option<&turn_timeouts::TurnActivity>,
 ) -> Result<Option<Value>, ServerError> {
+    request_permission(sink, params, activity, false).await
+}
+
+/// Only the Codex adapter can attest a reusable native thread. Generic ACP
+/// JSON cannot opt itself in by copying the display fields.
+pub(super) async fn request_codex_permission(
+    sink: DeltaSink<'_>,
+    params: &Value,
+) -> Result<Option<Value>, ServerError> {
+    request_permission(sink, params, None, true).await
+}
+
+async fn request_permission(
+    sink: DeltaSink<'_>,
+    params: &Value,
+    activity: Option<&turn_timeouts::TurnActivity>,
+    native_codex: bool,
+) -> Result<Option<Value>, ServerError> {
     let options = parse_permission_options(params);
     let mut seen = std::collections::HashSet::new();
     if options.iter().any(|opt| !seen.insert(&opt.id)) {
@@ -801,7 +855,13 @@ pub(super) async fn request_acp_permission(
         .get("approval_kind")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let command_execution = sanitize_command_execution(params);
+    let mut command_execution = sanitize_command_execution(params);
+    if !native_codex {
+        if let Some(Value::Object(identity)) = &mut command_execution {
+            identity.remove("session_scope");
+            identity.remove("network_target");
+        }
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel::<ApprovalReply>();
     let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
@@ -830,6 +890,7 @@ pub(super) async fn request_acp_permission(
     };
 
     let mut payload = json!({
+        "session_id": session_id,
         "run_id": sink.task.id,
         "attempt": sink.task.attempts,
         "approval_id": approval_id,
@@ -1293,6 +1354,20 @@ pub(super) async fn decide(
 ) -> Result<Json<Value>, ServerError> {
     let actor = crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(&principal))?;
     let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
+    // Return the stored identity, never an echo of a client-provided scope.
+    // Older clients can still submit one-shot decisions using just the callback.
+    let session = target
+        .store
+        .get_task(&run_id)
+        .await?
+        .and_then(|task| task.session_id);
+    if input
+        .session_id
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || Some(id) != session.as_ref())
+    {
+        return Err(ServerError::Conflict("Approval session changed".into()));
+    }
     let key = input.idempotency_key.as_deref().or(request_key(&headers)?);
     let receipt = run_control::submit(
         &target,
@@ -1300,6 +1375,7 @@ pub(super) async fn decide(
         run_control::Caller::new(&principal, "http"),
         key,
         run_control::Signal::ApprovalDecision(run_control::Decision {
+            card_session: input.session_id,
             approval_id: approval_id.clone(),
             option_id: Some(input.option_id.clone()),
             value: input.value,
@@ -1314,6 +1390,7 @@ pub(super) async fn decide(
         "run_id": run_id,
         "approval_id": approval_id,
         "option_id": input.option_id,
+        "session_id": session,
         "status": "resolved",
         "decided_by": actor,
         "control": receipt,

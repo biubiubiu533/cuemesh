@@ -604,6 +604,147 @@ async fn ambiguous_write_is_never_replayed_but_later_inputs_recover() {
 }
 
 #[tokio::test]
+async fn native_session_approval_survives_a_second_turn_but_not_a_policy_save() {
+    exercise_session_approval(
+        "session-scope-probe",
+        "native_thread",
+        &[
+            (true, "", Some("acceptForSession"), "granted"),
+            (false, "", None, "reused"),
+            (true, "", Some("decline"), "declined"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_session_approval_only_reuses_an_exact_command_from_the_owner_card() {
+    let grant = Some(run_approvals::SESSION_COMMAND_OPTION);
+    exercise_session_approval(
+        "command-memory-probe",
+        "cuemesh_command",
+        &[
+            (true, "", grant, "accept"),
+            (false, "", None, "accept"),
+            (false, "alternate", Some("decline"), "decline"),
+            (false, "", grant, "accept"),
+            (false, "directory", Some("decline"), "decline"),
+            (false, "", grant, "accept"),
+            (true, "", Some("decline"), "decline"),
+            (false, "", Some("accept"), "accept"),
+            (false, "", Some("decline"), "decline"),
+        ],
+    )
+    .await;
+}
+
+async fn exercise_session_approval(
+    probe: &str,
+    scope: &str,
+    cases: &[(bool, &str, Option<&str>, &str)],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::open(dir.path()).await;
+    let session = f.api("sessions", json!({"agent_id":"codex"})).await;
+    let sid = session["id"].as_str().unwrap();
+    let base = format!("sessions/{sid}");
+    let save = || async {
+        let policy = format!("{base}/policy");
+        let current = f.api(&policy, Value::Null).await;
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/{policy}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"expected_revision":current["revision"],"permission_mode":"approval"})
+                    .to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            f.app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    };
+    for &(reset, variant, decision, expected) in cases {
+        if reset {
+            save().await;
+        }
+        let queued = f
+            .api(
+                &format!("{base}/runs"),
+                json!({"content":format!("{probe} {variant}")}),
+            )
+            .await;
+        let task = f.claim().await;
+        assert_eq!(queued["id"], task.id);
+        let state = f.state.clone();
+        let run = task.clone();
+        let exec = tokio::spawn(async move { execute_task(&state, run).await });
+        if let Some(option) = decision {
+            let event = wait_for_runtime_event(&f.state, &task, "prompt.approval.requested").await;
+            let snapshot = f.api(&format!("{base}/approvals"), Value::Null).await;
+            let card = &snapshot["approvals"][0];
+            assert_eq!(card["command_execution"]["session_scope"], scope);
+            assert_eq!(card["approval_id"], event["approval_id"]);
+            let callback = card["approval_id"].as_str().unwrap();
+            let path = format!("runs/{}/approvals/{callback}", task.id);
+            if option == "acceptForSession" || option == run_approvals::SESSION_COMMAND_OPTION {
+                for invalid in [
+                    json!({"option_id":option}),
+                    json!({"session_id":"wrong","option_id":option}),
+                ] {
+                    assert_eq!(f.request(&path, invalid).await.0, StatusCode::CONFLICT);
+                }
+                let control = format!("runs/{}/control", task.id);
+                let mut attempt = json!({"kind":"approval_decision","source":"http","idempotency_key":"wrong-route",
+                    "payload":{"approval_id":callback,"option_id":option}});
+                assert_eq!(
+                    f.request(&control, attempt.clone()).await.0,
+                    StatusCode::CONFLICT
+                );
+                attempt["payload"]["card_session"] = json!(sid);
+                assert!(!f.request(&control, attempt).await.0.is_success());
+            }
+            let receipt = f
+                .api(&path, json!({"session_id":sid,"option_id":option}))
+                .await;
+            assert_eq!(receipt["control"]["outcome"], "resolved");
+            assert_eq!(receipt["session_id"], sid);
+            assert_eq!(receipt["option_id"], option);
+            assert_eq!(receipt["run_id"], task.id);
+            assert_eq!(receipt["approval_id"], callback);
+        }
+        timeout(Duration::from_secs(12), exec)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run_output(&f.state, &task).await.unwrap().as_deref(),
+            Some(expected)
+        );
+        let events = f.state.store.list_events(sid, -1).await.unwrap();
+        let reused = events
+            .iter()
+            .filter(|e| e.event_type == "prompt.approval.reused" && e.data["run_id"] == task.id)
+            .count();
+        assert_eq!(
+            reused,
+            usize::from(scope == "cuemesh_command" && decision.is_none())
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |e| e.event_type == "prompt.approval.requested" && e.data["run_id"] == task.id
+                )
+                .count(),
+            usize::from(decision.is_some())
+        );
+    }
+    f.state.codex_warm.close_all().await;
+}
+
+#[tokio::test]
 async fn approval_requires_its_own_route() {
     let dir = tempfile::tempdir().unwrap();
     let f = Fixture::open(dir.path()).await;
@@ -619,6 +760,22 @@ async fn approval_requires_its_own_route() {
         .api("sessions/personal_codex/approvals", Value::Null)
         .await;
     let approval = approvals["approvals"][0]["approval_id"].as_str().unwrap();
+    // This fixture deliberately omits item identity. Only rejection is valid.
+    assert_eq!(
+        approvals["approvals"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(approvals["approvals"][0]["options"][0]["id"], "decline");
+    let refused = f
+        .request(
+            &format!("runs/{id}/approvals/{approval}"),
+            json!({"session_id":"personal_codex","option_id":"accept"}),
+        )
+        .await;
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST);
     f.api(
         &format!("runs/{id}/approvals/{approval}"),
         json!({"option_id":"decline"}),

@@ -14,6 +14,18 @@
 
 use super::*;
 use axum::extract::{Path, Query};
+mod native_defaults;
+
+pub(crate) fn local_policy_environment(state: &AppState) -> bool {
+    state.mode == "local"
+        && state.account_id == accounts::DEFAULT_ACCOUNT_ID
+        && state.device.is_none()
+        && state.isolation.is_none()
+        && state
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+}
 
 pub(crate) const CODEX_SANDBOX_MODES: &[&str] =
     &["read-only", "workspace-write", "danger-full-access"];
@@ -1639,6 +1651,7 @@ pub(super) async fn get_policy_handler(
             return Err(ServerError::Forbidden);
         }
     }
+    let native_default = native_defaults::inspect(&target, &principal, agent, provider).await;
     let mut capabilities = provider.capabilities();
     if let Some(axum::Extension(proof)) = proof {
         let expected =
@@ -1675,6 +1688,7 @@ pub(super) async fn get_policy_handler(
                 "revision": record.revision,
                 "sync_state": record.sync_state.as_str(),
                 "execution_class": execution_class,
+                "native_default": native_default,
                 "desired": record.desired,
                 "configured": record.configured,
                 "effective": record.effective,
@@ -1696,6 +1710,7 @@ pub(super) async fn get_policy_handler(
             "revision": 0,
             "sync_state": default_state.as_str(),
             "execution_class": Value::Null,
+            "native_default": native_default,
             "desired": Value::Null,
             "configured": Value::Null,
             "effective": Value::Null,
@@ -1771,8 +1786,8 @@ pub(super) async fn update_policy_handler(
             .as_ref()
             .is_some_and(|p| p.foreground_agent_id.is_some());
     let admission = if guarded && foreground::requires_confirmation(&desired, &configured) {
-        if provider != PolicyProvider::CodexAppServer
-            || input.permission_mode.as_deref() != Some("danger-full-access")
+        if foreground::full_mode(provider).is_none()
+            || input.permission_mode.as_deref() != foreground::full_mode(provider)
             || input.sandbox.is_some()
             || input.approval_policy.is_some()
             || input.model.is_some()

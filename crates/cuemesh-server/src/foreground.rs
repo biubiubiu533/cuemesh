@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 pub(super) const SOURCE: &str = "desktop_foreground";
 const CODEX: &str = "codex-app-server";
 const FULL: &str = "danger-full-access";
+const CLAUDE: &str = "claude-cli";
+const CLAUDE_FULL: &str = "bypassPermissions";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +41,8 @@ type Verify = dyn Fn(&DesktopPolicyScope, DesktopPolicyAction<'_>) -> bool + Sen
 #[derive(Default)]
 pub(super) struct Guard {
     instance_id: String,
-    agents: HashMap<String, String>,
+    agents: HashMap<String, (String, PolicyProvider)>,
+    programs: HashMap<String, String>,
     // The pending POST owns the ticket. Recovery, a second process and a
     // dropped request cannot reconstruct it from the task or its source.
     pending: std::sync::Mutex<Weak<Ticket>>,
@@ -58,16 +61,64 @@ impl AppState {
     /// Install before cloning state for the router and scheduler. An empty
     /// list installs protection only. Register verified native agents only.
     pub fn with_desktop_foreground_policy(
-        mut self,
+        self,
         agent_ids: &[&str],
+    ) -> Result<(Self, DesktopForeground), ServerError> {
+        // Hosts compiled against the original contract opted in to Codex only.
+        let entries = agent_ids
+            .iter()
+            .map(|id| (*id, CODEX, None))
+            .collect::<Vec<_>>();
+        self.register_foreground(&entries)
+    }
+
+    /// Register only the exact native provider attested by the embedding host.
+    /// A manifest that resolves to a different provider never acquires a grant.
+    pub fn with_desktop_foreground_providers(
+        self,
+        entries: &[(&str, &str, &std::path::Path)],
+    ) -> Result<(Self, DesktopForeground), ServerError> {
+        let entries = entries
+            .iter()
+            .map(|&(id, provider, program)| (id, provider, Some(program)))
+            .collect::<Vec<_>>();
+        self.register_foreground(&entries)
+    }
+
+    fn register_foreground(
+        mut self,
+        entries: &[(&str, &str, Option<&std::path::Path>)],
     ) -> Result<(Self, DesktopForeground), ServerError> {
         let mut guard = Guard {
             instance_id: self.instance_id.clone(),
             ..Guard::default()
         };
-        for id in agent_ids {
+        for &(id, protocol, program) in entries {
             let agent = self.directory.agent(id)?;
-            guard.agents.insert((*id).to_owned(), digest(&json!(agent)));
+            let provider = PolicyProvider::for_agent(agent);
+            if provider.as_str() != protocol || full_mode(provider).is_none() {
+                continue;
+            }
+            if let Some(path) = program {
+                if !path.is_absolute()
+                    || !path.is_file()
+                    || path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+                {
+                    return Err(denied());
+                }
+                guard
+                    .programs
+                    .insert(id.to_owned(), path.to_str().ok_or_else(denied)?.to_owned());
+            }
+            if guard
+                .agents
+                .insert(id.to_owned(), (digest(&json!(agent)), provider))
+                .is_some()
+            {
+                return Err(denied());
+            }
         }
         let guard = Arc::new(guard);
         self.desktop_foreground = Some(guard.clone());
@@ -163,29 +214,40 @@ pub(super) fn requires_confirmation(
     !bounded(desired) || !bounded(configured)
 }
 
+pub(super) fn full_mode(provider: PolicyProvider) -> Option<&'static str> {
+    match provider {
+        PolicyProvider::CodexAppServer => Some(FULL),
+        PolicyProvider::ClaudeCli => Some(CLAUDE_FULL),
+        _ => None,
+    }
+}
+
 fn exact_full_values(record: &SessionPolicyRecord) -> bool {
+    let Some(permission) = full_mode(record.provider) else {
+        return false;
+    };
     let mode = NormalizedPolicy {
-        permission_mode: Some(FULL.into()),
+        permission_mode: Some(permission.into()),
         ..Default::default()
     };
-    let config = NormalizedPolicy {
-        sandbox: Some(FULL.into()),
-        approval_policy: Some("never".into()),
-        ..mode.clone()
+    let config = if record.provider == PolicyProvider::CodexAppServer {
+        NormalizedPolicy {
+            sandbox: Some(FULL.into()),
+            approval_policy: Some("never".into()),
+            ..mode.clone()
+        }
+    } else {
+        mode.clone()
     };
-    record.provider == PolicyProvider::CodexAppServer
-        && record.revision > 0
+    record.revision > 0
         && !record.revoked
         && record.desired.as_ref() == Some(&mode)
         && record.configured.as_ref() == Some(&config)
 }
 
 fn exact_full(record: &SessionPolicyRecord) -> bool {
-    let config = NormalizedPolicy {
-        permission_mode: Some(FULL.into()),
-        sandbox: Some(FULL.into()),
-        approval_policy: Some("never".into()),
-        ..Default::default()
+    let Some(config) = record.configured.as_ref() else {
+        return false;
     };
     exact_full_values(record)
         && record.last_error.is_none()
@@ -385,7 +447,12 @@ pub(super) fn scope(
         session_id: session.id.clone(),
         agent_id: session.agent_id.clone(),
         account_id: state.account_id.clone(),
-        provider: CODEX.into(),
+        provider: state
+            .desktop_foreground
+            .as_ref()
+            .and_then(|guard| guard.agents.get(&session.agent_id))
+            .map(|(_, provider)| provider.as_str().to_owned())
+            .unwrap_or_default(),
         expected_revision: revision,
     }
 }
@@ -466,9 +533,10 @@ impl Proof {
         }
         let directory = custom_agents::for_agent(state, &session.agent_id).await?;
         let agent = directory.agent(&session.agent_id)?;
-        if guard.agents.get(&session.agent_id) != Some(&digest(&json!(agent)))
+        let provider = PolicyProvider::for_agent(agent);
+        if guard.agents.get(&session.agent_id) != Some(&(digest(&json!(agent)), provider))
             || agent.enabled == Some(false)
-            || PolicyProvider::for_agent(agent) != PolicyProvider::CodexAppServer
+            || expected.provider != provider.as_str()
             || !agent.entrypoints.get("acp").is_some_and(|e| {
                 e.endpoint.is_none() && e.command.as_ref().is_some_and(|c| !c.is_empty())
             })
@@ -487,7 +555,7 @@ impl Proof {
         if current.as_ref().map_or(0, |p| p.revision) != expected.expected_revision
             || current.as_ref().is_some_and(|p| {
                 p.session_id != *id
-                    || p.provider != PolicyProvider::CodexAppServer
+                    || p.provider != provider
                     || p.foreground_agent_id
                         .as_ref()
                         .is_some_and(|a| a != &expected.agent_id)
@@ -536,6 +604,40 @@ impl Proof {
 
 pub(super) fn text_context(context: Option<&Value>) -> bool {
     context == Some(&json!({"kind":"other","app":"dcc-buddy","attrs":{"input_modality":"text"}}))
+}
+
+/// Keep ordinary launches unchanged. A confirmed native turn must never
+/// resolve an executable through PATH or a client-supplied command line.
+pub(super) fn launch_entry<'a>(
+    state: &AppState,
+    task: Option<&TaskRecord>,
+    entry: &'a cuemesh_manifest::Entrypoint,
+) -> Result<std::borrow::Cow<'a, cuemesh_manifest::Entrypoint>, ServerError> {
+    use std::borrow::Cow;
+    let Some(task) = task.filter(|task| task.source == SOURCE) else {
+        return Ok(Cow::Borrowed(entry));
+    };
+    let ticket = pending(state, task)?;
+    let guard = state.desktop_foreground.as_ref().ok_or_else(denied)?;
+    let provider = PolicyProvider::for_entrypoint(entry);
+    if !ticket.claimed.load(Ordering::Acquire) || ticket.scope.provider != provider.as_str() {
+        return Err(denied());
+    }
+    let Some(program) = guard.programs.get(&task.agent_id) else {
+        // The original host binding only supports its own attested Codex entry.
+        return if provider == PolicyProvider::CodexAppServer {
+            Ok(Cow::Borrowed(entry))
+        } else {
+            Err(denied())
+        };
+    };
+    let mut pinned = entry.clone();
+    pinned.command = Some(match provider {
+        PolicyProvider::CodexAppServer => vec![program.clone(), "app-server".into()],
+        PolicyProvider::ClaudeCli => vec![program.clone()],
+        _ => return Err(denied()),
+    });
+    Ok(Cow::Owned(pinned))
 }
 
 struct Ticket {
@@ -769,7 +871,8 @@ pub(super) async fn codex(
         return Ok(());
     }
     let ticket = pending(state, task)?;
-    if !ticket.claimed.load(Ordering::Acquire)
+    if ticket.scope.provider != CODEX
+        || !ticket.claimed.load(Ordering::Acquire)
         || plan.revision != Some(ticket.scope.expected_revision)
         || plan.is_resume
         || !plan.explicit_sandbox
@@ -780,6 +883,45 @@ pub(super) async fn codex(
     {
         return Err(denied());
     }
+    attest_dispatch(state, task, ticket, dispatch).await
+}
+
+/// Claude uses a single mode and no sandbox/approval pair. Only a freshly
+/// confirmed text turn can reach this branch, never a resume or fallback.
+pub(super) async fn claude_plan(
+    state: &AppState,
+    task: &TaskRecord,
+    resume: bool,
+    dispatch: bool,
+) -> Result<EffectivePolicyPlan, ServerError> {
+    let ticket = pending(state, task)?;
+    if task.source != SOURCE
+        || ticket.scope.provider != CLAUDE
+        || resume
+        || !ticket.claimed.load(Ordering::Acquire)
+    {
+        return Err(denied());
+    }
+    let revision = ticket.scope.expected_revision;
+    attest_dispatch(state, task, ticket, dispatch).await?;
+    Ok(EffectivePolicyPlan {
+        revision: Some(revision),
+        is_resume: false,
+        expected_sandbox: None,
+        expected_approval_policy: None,
+        expected_claude_mode: Some(CLAUDE_FULL.into()),
+        explicit_sandbox: false,
+        explicit_approval_policy: false,
+        explicit_claude_mode: true,
+    })
+}
+
+async fn attest_dispatch(
+    state: &AppState,
+    task: &TaskRecord,
+    ticket: Arc<Ticket>,
+    dispatch: bool,
+) -> Result<(), ServerError> {
     ticket.verify(state, task).await?;
     if dispatch {
         let tx = ticket
