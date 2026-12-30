@@ -53,10 +53,68 @@ const RAW_SECRET_PREFIXES: &[&str] = &[
     "sk-",
     "xoxb-",
     "xoxp-",
-    "bearer ",
-    "basic ",
-    "eyj",
 ];
+
+const RAW_AUTH_SCHEME_PREFIXES: &[&str] = &["bearer ", "basic "];
+
+fn is_token_boundary(byte: u8) -> bool {
+    !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn is_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn is_base64url_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn contains_raw_secret_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (idx, _) in bytes.iter().enumerate() {
+        if idx > 0 && !is_token_boundary(bytes[idx - 1]) {
+            continue;
+        }
+        let rest = &lower[idx..];
+        for prefix in RAW_AUTH_SCHEME_PREFIXES {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                if after
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| !b.is_ascii_whitespace())
+                {
+                    return true;
+                }
+            }
+        }
+        for prefix in RAW_SECRET_PREFIXES {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                let token_len = after.bytes().take_while(|&b| is_token_char(b)).count();
+                if token_len >= 8 {
+                    return true;
+                }
+            }
+        }
+        // Match JWT-shaped tokens (`eyJ<b64>.eyJ<b64>...`) at a token boundary.
+        if let Some(after) = rest.strip_prefix("eyj") {
+            let header_len = after.bytes().take_while(|&b| is_base64url_char(b)).count();
+            if header_len >= 8 && after.as_bytes().get(header_len) == Some(&b'.') {
+                let body = &after[header_len + 1..];
+                if let Some(body_after) = body.strip_prefix("eyj") {
+                    let body_len = body_after
+                        .bytes()
+                        .take_while(|&b| is_base64url_char(b))
+                        .count();
+                    if body_len >= 8 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Requested access level for a connector capability.
 /// This is a declaration only and still passes through normal server admission.
@@ -140,11 +198,8 @@ impl SanitizedError {
 /// Strip raw secret patterns and bound error message length before returning across boundaries.
 pub fn sanitize_message(raw: &str) -> String {
     let mut cleaned = raw.trim().replace(['\r', '\n'], " ");
-    let lower = cleaned.to_ascii_lowercase();
-    for prefix in RAW_SECRET_PREFIXES {
-        if lower.contains(prefix) {
-            return "[redacted: message contained credential-like material]".to_string();
-        }
+    if contains_raw_secret_token(&cleaned) {
+        return "[redacted: message contained credential-like material]".to_string();
     }
     if cleaned.len() > MAX_ERROR_MESSAGE_BYTES {
         let mut end = MAX_ERROR_MESSAGE_BYTES;
@@ -200,9 +255,19 @@ pub enum ConnectorContractError {
 
 /// Opaque reference to a credential stored in the existing vault or env layer.
 /// Never carries a raw token value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct CredentialRef(String);
+
+impl<'de> Deserialize<'de> for CredentialRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl CredentialRef {
     pub fn parse(raw: impl Into<String>) -> Result<Self, ConnectorContractError> {
@@ -233,10 +298,26 @@ impl CredentialRef {
 }
 
 fn looks_like_raw_secret(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    RAW_SECRET_PREFIXES
-        .iter()
-        .any(|prefix| lower.contains(prefix))
+    contains_raw_secret_token(value)
+}
+
+fn valid_capability_id(provider: &str, capability_id: &str) -> bool {
+    let namespace = format!("{provider}/");
+    capability_id.len() <= MAX_CONNECTOR_ID_BYTES
+        && capability_id
+            .strip_prefix(&namespace)
+            .is_some_and(|suffix| !suffix.contains('/') && validate_plugin_id(suffix).is_ok())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn canonical_json(value: &Value) -> String {
+    serde_json::to_string(value).expect("serde_json::Value always serializes")
 }
 
 fn valid_label(value: &str) -> bool {
@@ -291,12 +372,10 @@ fn reject_secret_keys(value: &Value, path: &str) -> Result<(), ConnectorContract
                 reject_secret_keys(item, &format!("{path}[{idx}]"))?;
             }
         }
-        Value::String(text) => {
-            if looks_like_raw_secret(text) {
-                return Err(ConnectorContractError::SecretRejected(format!(
-                    "{path} contains credential-like prefix"
-                )));
-            }
+        Value::String(text) if looks_like_raw_secret(text) => {
+            return Err(ConnectorContractError::SecretRejected(format!(
+                "{path} contains credential-like prefix"
+            )));
         }
         _ => {}
     }
@@ -350,14 +429,8 @@ impl ConnectorCatalog {
             return Err(ConnectorContractError::TooManyCapabilities);
         }
         let mut ids = BTreeSet::new();
-        let namespace = format!("{}/", envelope.provider);
         for cap in &envelope.capabilities {
-            if cap.id.len() > MAX_CONNECTOR_ID_BYTES
-                || !cap.id.strip_prefix(&namespace).is_some_and(|suffix| {
-                    !suffix.contains('/') && validate_plugin_id(suffix).is_ok()
-                })
-                || !ids.insert(cap.id.as_str())
-            {
+            if !valid_capability_id(&envelope.provider, &cap.id) || !ids.insert(cap.id.as_str()) {
                 return Err(ConnectorContractError::InvalidCapability(cap.id.clone()));
             }
             if !cap.input_schema.is_object() || !cap.output_schema.is_object() {
@@ -396,6 +469,12 @@ impl ConnectorCatalog {
         self.capabilities
             .iter()
             .find(|cap| cap.id == id && cap.available)
+    }
+
+    pub fn capability_for_event(&self, event_type: &str) -> Option<&CapabilityDescriptor> {
+        self.capabilities
+            .iter()
+            .find(|cap| cap.available && cap.event_types.iter().any(|et| et == event_type))
     }
 
     pub fn into_wire(self) -> Value {
@@ -626,9 +705,7 @@ impl InvocationRequest {
         if validate_plugin_id(&req.provider).is_err() || req.catalog_revision == 0 {
             return Err(ConnectorContractError::InvalidProvider);
         }
-        let namespace = format!("{}/", req.provider);
-        if !req.capability.starts_with(&namespace) || req.capability.len() > MAX_CONNECTOR_ID_BYTES
-        {
+        if !valid_capability_id(&req.provider, &req.capability) {
             return Err(ConnectorContractError::InvalidCapability(req.capability));
         }
         if !valid_label(&req.connection_id) || !valid_label(&req.idempotency_key) {
@@ -651,7 +728,7 @@ impl InvocationRequest {
             "connectionId": self.connection_id,
             "input": self.input,
         });
-        sha256_hex(canonical.to_string().as_bytes())
+        sha256_hex(canonical_json(&canonical).as_bytes())
     }
 }
 
@@ -693,6 +770,16 @@ impl InvocationReceipt {
         if !valid_label(&receipt.receipt_id)
             || !valid_label(&receipt.connection_id)
             || !valid_label(&receipt.idempotency_key)
+            || validate_plugin_id(&receipt.provider).is_err()
+            || !valid_capability_id(&receipt.provider, &receipt.capability)
+            || receipt.catalog_revision == 0
+            || receipt.binding_revision == 0
+            || !is_sha256_hex(&receipt.payload_fingerprint)
+            || receipt.output.as_ref().is_some_and(|v| !v.is_object())
+            || receipt
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.len() > MAX_ERROR_MESSAGE_BYTES)
         {
             return Err(ConnectorContractError::InvalidScope);
         }
@@ -764,6 +851,21 @@ impl ReceiptLedger {
         req: &InvocationRequest,
         receipt: InvocationReceipt,
     ) -> Result<InvocationReceipt, ConnectorContractError> {
+        if receipt.connection_id != scope.connection_id
+            || receipt.connection_id != req.connection_id
+        {
+            return Err(ConnectorContractError::AccountMismatch);
+        }
+        if receipt.provider != req.provider
+            || receipt.capability != req.capability
+            || receipt.catalog_revision != req.catalog_revision
+            || receipt.idempotency_key != req.idempotency_key
+        {
+            return Err(ConnectorContractError::InvalidScope);
+        }
+        if receipt.payload_fingerprint != req.payload_fingerprint() {
+            return Err(ConnectorContractError::IdempotencyConflict);
+        }
         if let Some(existing) = self.lookup(scope, req)? {
             return Ok(existing);
         }
@@ -808,18 +910,18 @@ impl ConnectorEventEnvelope {
     }
 
     pub fn payload_digest(&self) -> String {
-        sha256_hex(self.payload.to_string().as_bytes())
+        sha256_hex(canonical_json(&self.payload).as_bytes())
     }
 
     pub fn signing_message(&self) -> String {
-        format!(
-            "{}.{}.{}.{}.{}",
+        canonical_json(&json!([
             self.provider,
             self.connection_id,
             self.event_id,
+            self.event_type,
             self.timestamp,
-            self.payload_digest()
-        )
+            self.payload_digest(),
+        ]))
     }
 
     pub fn verify_signature(&self, secret: &[u8]) -> Result<(), ConnectorContractError> {
@@ -839,11 +941,19 @@ pub fn sign_event_payload(
     provider: &str,
     connection_id: &str,
     event_id: &str,
+    event_type: &str,
     timestamp: i64,
     payload: &Value,
 ) -> String {
-    let digest = sha256_hex(payload.to_string().as_bytes());
-    let msg = format!("{provider}.{connection_id}.{event_id}.{timestamp}.{digest}");
+    let digest = sha256_hex(canonical_json(payload).as_bytes());
+    let msg = canonical_json(&json!([
+        provider,
+        connection_id,
+        event_id,
+        event_type,
+        timestamp,
+        digest,
+    ]));
     format!("v1,{}", hmac_sha256_hex(secret, msg.as_bytes()))
 }
 
@@ -861,25 +971,35 @@ pub struct EventDedupeLedger {
 }
 
 impl EventDedupeLedger {
+    /// Admit a signed connector event after verifying the current account scope,
+    /// provider binding, capability grant (mapped from `catalog.capability_for_event`),
+    /// deployment permissions, and event signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn admit(
         &mut self,
         binding: &AccountBinding,
+        expected_scope: &AccountScope,
+        harness: &HarnessKernel,
+        deployment: &DeploymentContract,
+        catalog: &ConnectorCatalog,
         event: &ConnectorEventEnvelope,
         signing_secret: &[u8],
     ) -> Result<EventAdmission, ConnectorContractError> {
-        if binding.lifecycle() != ProviderLifecycle::Enabled {
-            return Err(ConnectorContractError::ProviderNotEnabled);
+        if event.provider != catalog.provider()
+            || event.provider != binding.provider_binding().provider_id()
+        {
+            return Err(ConnectorContractError::InvalidProvider);
         }
-        if binding.consent() != ConsentState::Granted {
-            return if binding.consent() == ConsentState::Revoked {
-                Err(ConnectorContractError::ConnectionRevoked)
-            } else {
-                Err(ConnectorContractError::ConsentRequired(binding.consent()))
-            };
-        }
-        if event.connection_id != binding.scope().connection_id {
+        if event.connection_id != binding.scope().connection_id || binding.scope() != expected_scope
+        {
             return Err(ConnectorContractError::AccountMismatch);
         }
+        let Some(cap) = catalog.capability_for_event(&event.event_type) else {
+            return Err(ConnectorContractError::CapabilityNotGranted(
+                event.event_type.clone(),
+            ));
+        };
+        binding.admit_capability(expected_scope, harness, deployment, cap)?;
         event.verify_signature(signing_secret)?;
         let hashed_id = sha256_hex(event.event_id.as_bytes());
         let digest = event.payload_digest();
@@ -1184,14 +1304,24 @@ mod tests {
         let kernel = setup_kernel("acme.scm");
         let pb = kernel.bind_provider("acme.scm").unwrap();
         let scope = AccountScope::new("tenant-a", "acct-a", "ws-a", "conn-1").unwrap();
+        let catalog = ConnectorCatalog::parse(sample_catalog("acme.scm", "list_items")).unwrap();
+        let dep = deployment("acme.scm", crate::deployment::AccessMode::ReadOnly);
         let mut binding =
-            AccountBinding::stage(scope, pb, CredentialRef::parse("vault:c1").unwrap());
+            AccountBinding::stage(scope.clone(), pb, CredentialRef::parse("vault:c1").unwrap());
         binding.enable().unwrap();
         binding.grant(["acme.scm/list_items".into()]).unwrap();
 
         let secret = b"synthetic-webhook-signing-key";
         let payload = json!({"itemId": "item-42"});
-        let sig = sign_event_payload(secret, "acme.scm", "conn-1", "evt-1", 1700000000, &payload);
+        let sig = sign_event_payload(
+            secret,
+            "acme.scm",
+            "conn-1",
+            "evt-1",
+            "item.created",
+            1700000000,
+            &payload,
+        );
         let event = ConnectorEventEnvelope::parse(json!({
             "contract": CONNECTOR_CONTRACT_V1,
             "provider": "acme.scm",
@@ -1206,17 +1336,45 @@ mod tests {
 
         let mut dedupe = EventDedupeLedger::default();
         assert_eq!(
-            dedupe.admit(&binding, &event, secret).unwrap(),
+            dedupe
+                .admit(&binding, &scope, &kernel, &dep, &catalog, &event, secret)
+                .unwrap(),
             EventAdmission::Accepted
         );
         assert_eq!(
-            dedupe.admit(&binding, &event, secret).unwrap(),
+            dedupe
+                .admit(&binding, &scope, &kernel, &dep, &catalog, &event, secret)
+                .unwrap(),
             EventAdmission::Duplicate
         );
 
         // Wrong secret fails closed
         assert!(matches!(
-            dedupe.admit(&binding, &event, b"wrong-key"),
+            dedupe.admit(
+                &binding,
+                &scope,
+                &kernel,
+                &dep,
+                &catalog,
+                &event,
+                b"wrong-key"
+            ),
+            Err(ConnectorContractError::SignatureInvalid)
+        ));
+
+        // Changed eventType invalidates signature
+        let mut changed_type = event.clone();
+        changed_type.event_type = "item.updated".into();
+        assert!(matches!(
+            dedupe.admit(
+                &binding,
+                &scope,
+                &kernel,
+                &dep,
+                &catalog,
+                &changed_type,
+                secret
+            ),
             Err(ConnectorContractError::SignatureInvalid)
         ));
 
@@ -1228,18 +1386,29 @@ mod tests {
             "acme.scm",
             "conn-1",
             "evt-1",
+            "item.created",
             1700000000,
             &tampered.payload,
         );
         assert!(matches!(
-            dedupe.admit(&binding, &tampered, secret),
+            dedupe.admit(&binding, &scope, &kernel, &dep, &catalog, &tampered, secret),
             Err(ConnectorContractError::IdempotencyConflict)
+        ));
+
+        // Stale harness binding fails closed
+        kernel.toggle_plugin("acme.scm", false).unwrap();
+        kernel.toggle_plugin("acme.scm", true).unwrap();
+        assert!(matches!(
+            dedupe.admit(&binding, &scope, &kernel, &dep, &catalog, &event, secret),
+            Err(ConnectorContractError::Harness(
+                HarnessError::StaleSeamBinding(_)
+            ))
         ));
 
         // Revoke blocks subsequent event delivery
         binding.revoke();
         assert!(matches!(
-            dedupe.admit(&binding, &event, secret),
+            dedupe.admit(&binding, &scope, &kernel, &dep, &catalog, &event, secret),
             Err(ConnectorContractError::ConnectionRevoked)
         ));
     }
@@ -1253,6 +1422,111 @@ mod tests {
         );
         assert!(!err.message.contains("ghp_"));
         assert!(err.message.contains("redacted"));
+
+        // Benign words containing secret-prefix substrings are not falsely rejected
+        let ok = SanitizedError::new(
+            ConnectorErrorCode::UpstreamFailed,
+            "task-runner keyjob risk-free highp_value completed",
+            false,
+        );
+        assert!(!ok.message.contains("redacted"));
+        assert!(CredentialRef::parse("vault:task-runner").is_ok());
+        assert!(CredentialRef::parse("env:MY_RISK_KEY").is_ok());
+        assert!(CredentialRef::parse("vault:ghp_synthetic_raw_secret").is_err());
+        // Deserialization validates through CredentialRef::parse
+        assert!(
+            serde_json::from_value::<CredentialRef>(json!("ghp_synthetic_raw_secret")).is_err()
+        );
+        assert!(serde_json::from_value::<CredentialRef>(json!("unschemed-ref")).is_err());
+        assert!(serde_json::from_value::<CredentialRef>(json!("vault:ok-ref")).is_ok());
+    }
+
+    #[test]
+    fn receipt_parser_and_ledger_validate_consistency() {
+        let scope = AccountScope::new("tenant-a", "acct-a", "ws-a", "conn-1").unwrap();
+        let req = InvocationRequest::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "acme.scm",
+            "capability": "acme.scm/list_items",
+            "catalogRevision": 1,
+            "connectionId": "conn-1",
+            "idempotencyKey": "idem-002",
+            "input": {"count": 1.0}
+        }))
+        .unwrap();
+        let fp = req.payload_fingerprint();
+
+        // Reject invalid receipt capability suffix (extra slash)
+        let bad_cap = json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "acme.scm",
+            "capability": "acme.scm/nested/list",
+            "catalogRevision": 1,
+            "connectionId": "conn-1",
+            "idempotencyKey": "idem-002",
+            "receiptId": "rcpt-bad",
+            "bindingRevision": 1,
+            "status": "succeeded",
+            "payloadFingerprint": fp,
+            "replayed": false
+        });
+        assert!(matches!(
+            InvocationReceipt::parse(bad_cap),
+            Err(ConnectorContractError::InvalidScope)
+        ));
+
+        // Reject non-hex fingerprint
+        let bad_fp = json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "acme.scm",
+            "capability": "acme.scm/list_items",
+            "catalogRevision": 1,
+            "connectionId": "conn-1",
+            "idempotencyKey": "idem-002",
+            "receiptId": "rcpt-bad",
+            "bindingRevision": 1,
+            "status": "succeeded",
+            "payloadFingerprint": "not-a-sha256",
+            "replayed": false
+        });
+        assert!(matches!(
+            InvocationReceipt::parse(bad_fp),
+            Err(ConnectorContractError::InvalidScope)
+        ));
+
+        // Reject mismatched receipt on ledger record
+        let wrong_provider = InvocationReceipt::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "acme.other",
+            "capability": "acme.other/list_items",
+            "catalogRevision": 1,
+            "connectionId": "conn-1",
+            "idempotencyKey": "idem-002",
+            "receiptId": "rcpt-wrong",
+            "bindingRevision": 1,
+            "status": "succeeded",
+            "payloadFingerprint": fp,
+            "replayed": false
+        }))
+        .unwrap();
+        let mut ledger = ReceiptLedger::default();
+        assert!(matches!(
+            ledger.record(&scope, &req, wrong_provider),
+            Err(ConnectorContractError::InvalidScope)
+        ));
+
+        // Integer vs integral float produce distinct fingerprints
+        let req_int = InvocationRequest::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "acme.scm",
+            "capability": "acme.scm/list_items",
+            "catalogRevision": 1,
+            "connectionId": "conn-1",
+            "idempotencyKey": "idem-002",
+            "input": {"count": 1}
+        }))
+        .unwrap();
+        assert_ne!(req.payload_fingerprint(), req_int.payload_fingerprint());
     }
 
     #[test]

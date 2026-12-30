@@ -54,10 +54,17 @@ contract version is rejected immediately with no legacy fallback.
   capability, idempotency_key)`. Replaying the same request returns the original
   receipt with `"replayed": true`. Reusing the same key with a different
   `payloadFingerprint` fails with `idempotency_conflict`.
-- **Signed events**: Signed with HMAC-SHA256 (`v1,<hex>`) over
-  `{provider}.{connectionId}.{eventId}.{timestamp}.{sha256(payload)}`. Exact
-  redelivery returns `duplicate`; reusing an `eventId` with a different payload
-  digest fails with `idempotency_conflict`.
+- **Signed events**: Signed with HMAC-SHA256 (`v1,<hex>`) over the compact JSON
+  array `[provider,connectionId,eventId,eventType,timestamp,sha256(payload)]` to
+  prevent delimiter ambiguity and bind `eventType`. Exact redelivery returns
+  `duplicate`; reusing an `eventId` with a different payload digest fails with
+  `idempotency_conflict`.
+- **Event authorization composition**: `ConnectorCatalog::capability_for_event`
+  maps each `eventType` to its declaring available capability, and
+  `EventDedupeLedger::admit` verifies exact scope, `ProviderLifecycle::Enabled`,
+  `ConsentState::Granted`, the current `HarnessKernel` binding revision,
+  capability grant, deployment permission, and HMAC signature before admitting
+  the event.
 - **Sanitized errors**: Failures return `{ code, message, retryable }`. Messages
   are bounded to 256 bytes and redacted whenever credential-like material
   appears. Raw tokens never appear in receipts, errors, logs, or model context.

@@ -112,6 +112,79 @@ fn run_conformance_suite(base_addr: &str) {
     assert_eq!(status, 400);
     assert_eq!(err["code"], json!("secret_forbidden"));
 
+    // 4a. Mismatched provider, catalog revision, or capability rejected against catalog
+    for (label, bad_req) in [
+        (
+            "provider mismatch",
+            json!({
+                "contract": CONNECTOR_CONTRACT_V1,
+                "provider": "other.provider",
+                "capability": "other.provider/list_items",
+                "catalogRevision": 1,
+                "connectionId": "conn-a",
+                "idempotencyKey": "idem-bad-provider",
+                "input": {"repo": "org/demo"}
+            }),
+        ),
+        (
+            "catalog revision mismatch",
+            json!({
+                "contract": CONNECTOR_CONTRACT_V1,
+                "provider": "example.repo-connector",
+                "capability": "example.repo-connector/list_items",
+                "catalogRevision": 99,
+                "connectionId": "conn-a",
+                "idempotencyKey": "idem-bad-rev",
+                "input": {"repo": "org/demo"}
+            }),
+        ),
+        (
+            "unknown capability",
+            json!({
+                "contract": CONNECTOR_CONTRACT_V1,
+                "provider": "example.repo-connector",
+                "capability": "example.repo-connector/not_advertised",
+                "catalogRevision": 1,
+                "connectionId": "conn-a",
+                "idempotencyKey": "idem-bad-cap",
+                "input": {"repo": "org/demo"}
+            }),
+        ),
+    ] {
+        let (status, err) = http_request(base_addr, "POST", "/v1/invoke", Some(&bad_req));
+        assert_eq!(status, 400, "{label} should return 400");
+        assert_eq!(err["code"], json!("capability_unavailable"), "{label}");
+    }
+
+    // 4b. Integral float payload fingerprint matches between Rust and Node
+    let float_req_body = json!({
+        "contract": CONNECTOR_CONTRACT_V1,
+        "provider": "example.repo-connector",
+        "capability": "example.repo-connector/list_items",
+        "catalogRevision": 1,
+        "connectionId": "conn-a",
+        "idempotencyKey": "idem-float-001",
+        "credentialRef": "vault:conn-a",
+        "input": {"count": 1.0}
+    });
+    let parsed_float_req = InvocationRequest::parse(float_req_body.clone()).unwrap();
+    let (status, float_rcpt_json) =
+        http_request(base_addr, "POST", "/v1/invoke", Some(&float_req_body));
+    assert_eq!(status, 200);
+    let float_rcpt = InvocationReceipt::parse(float_rcpt_json).unwrap();
+    assert_eq!(
+        float_rcpt.payload_fingerprint,
+        parsed_float_req.payload_fingerprint()
+    );
+
+    // Same idempotency key with integer 1 vs float 1.0 -> 409 conflict
+    let mut int_conflict_body = float_req_body.clone();
+    int_conflict_body["input"] = json!({"count": 1});
+    let (status, int_conflict_json) =
+        http_request(base_addr, "POST", "/v1/invoke", Some(&int_conflict_body));
+    assert_eq!(status, 409);
+    assert_eq!(int_conflict_json["code"], json!("idempotency_conflict"));
+
     // 4. First invocation succeeds with typed receipt
     let req_body = json!({
         "contract": CONNECTOR_CONTRACT_V1,
@@ -172,6 +245,7 @@ fn run_conformance_suite(base_addr: &str) {
         "example.repo-connector",
         "conn-a",
         "evt-1",
+        "item.created",
         1700000000,
         &payload,
     );
@@ -200,6 +274,13 @@ fn run_conformance_suite(base_addr: &str) {
     assert_eq!(status, 401);
     assert_eq!(res_bad["code"], json!("signature_invalid"));
 
+    let mut changed_event_type = event_body.clone();
+    changed_event_type["eventType"] = json!("item.updated");
+    let (status, res_bad_type) =
+        http_request(base_addr, "POST", "/v1/events", Some(&changed_event_type));
+    assert_eq!(status, 401);
+    assert_eq!(res_bad_type["code"], json!("signature_invalid"));
+
     let mut conflict_evt = event_body.clone();
     conflict_evt["payload"] = json!({"itemId": "pr-2"});
     conflict_evt["signature"] = json!(sign_event_payload(
@@ -207,6 +288,7 @@ fn run_conformance_suite(base_addr: &str) {
         "example.repo-connector",
         "conn-a",
         "evt-1",
+        "item.created",
         1700000000,
         &conflict_evt["payload"],
     ));
@@ -332,83 +414,96 @@ fn handle_rust_connection(
                         json!({"code": "invalid_envelope", "message": "invalid invocation request", "retryable": false}),
                     ),
                     Ok(req) => {
-                        let mut st = state.lock().unwrap();
-                        let fp = req.payload_fingerprint();
-                        if st.revoked.contains(&req.connection_id) {
-                            st.next_seq += 1;
+                        let parsed_catalog = ConnectorCatalog::parse(catalog.clone()).unwrap();
+                        if req.provider != parsed_catalog.provider()
+                            || req.catalog_revision != parsed_catalog.revision()
+                            || parsed_catalog.capability(&req.capability).is_none()
+                        {
                             (
-                                403,
-                                json!({
-                                    "contract": CONNECTOR_CONTRACT_V1,
-                                    "provider": req.provider,
-                                    "capability": req.capability,
-                                    "catalogRevision": req.catalog_revision,
-                                    "connectionId": req.connection_id,
-                                    "idempotencyKey": req.idempotency_key,
-                                    "receiptId": format!("rcpt-revoked-{}", st.next_seq),
-                                    "bindingRevision": BINDING_REVISION,
-                                    "status": "revoked",
-                                    "payloadFingerprint": fp,
-                                    "replayed": false,
-                                    "error": {"code": "connection_revoked", "message": "connection has been revoked", "retryable": false}
-                                }),
-                            )
-                        } else if req.credential_ref.as_deref() == Some("vault:expired-synthetic") {
-                            st.next_seq += 1;
-                            (
-                                401,
-                                json!({
-                                    "contract": CONNECTOR_CONTRACT_V1,
-                                    "provider": req.provider,
-                                    "capability": req.capability,
-                                    "catalogRevision": req.catalog_revision,
-                                    "connectionId": req.connection_id,
-                                    "idempotencyKey": req.idempotency_key,
-                                    "receiptId": format!("rcpt-expired-{}", st.next_seq),
-                                    "bindingRevision": BINDING_REVISION,
-                                    "status": "failed",
-                                    "payloadFingerprint": fp,
-                                    "replayed": false,
-                                    "error": {"code": "credential_expired", "message": "[redacted: synthetic credential expired]", "retryable": false}
-                                }),
+                                400,
+                                json!({"code": "capability_unavailable", "message": "provider, revision, or capability not advertised in catalog", "retryable": false}),
                             )
                         } else {
-                            let key = format!(
-                                "{}\0{}\0{}",
-                                req.connection_id, req.capability, req.idempotency_key
-                            );
-                            if let Some(existing) = st.receipts.get(&key) {
-                                if existing.payload_fingerprint != fp {
-                                    (
-                                        409,
-                                        json!({"code": "idempotency_conflict", "message": "idempotency key reused with different payload", "retryable": false}),
-                                    )
-                                } else {
-                                    let mut replay = existing.clone();
-                                    replay.replayed = true;
-                                    (200, serde_json::to_value(replay).unwrap())
-                                }
-                            } else {
+                            let mut st = state.lock().unwrap();
+                            let fp = req.payload_fingerprint();
+                            if st.revoked.contains(&req.connection_id) {
                                 st.next_seq += 1;
-                                let rcpt = InvocationReceipt {
-                                    contract: CONNECTOR_CONTRACT_V1.into(),
-                                    provider: req.provider,
-                                    capability: req.capability,
-                                    catalog_revision: req.catalog_revision,
-                                    connection_id: req.connection_id,
-                                    idempotency_key: req.idempotency_key,
-                                    receipt_id: format!("rcpt-{}", st.next_seq),
-                                    binding_revision: BINDING_REVISION,
-                                    status: ReceiptStatus::Succeeded,
-                                    payload_fingerprint: fp,
-                                    replayed: false,
-                                    output: Some(
-                                        json!({"items": [{"id": "pr-1", "title": "Synthetic fixture item"}]}),
-                                    ),
-                                    error: None,
-                                };
-                                st.receipts.insert(key, rcpt.clone());
-                                (200, serde_json::to_value(rcpt).unwrap())
+                                (
+                                    403,
+                                    json!({
+                                        "contract": CONNECTOR_CONTRACT_V1,
+                                        "provider": req.provider,
+                                        "capability": req.capability,
+                                        "catalogRevision": req.catalog_revision,
+                                        "connectionId": req.connection_id,
+                                        "idempotencyKey": req.idempotency_key,
+                                        "receiptId": format!("rcpt-revoked-{}", st.next_seq),
+                                        "bindingRevision": BINDING_REVISION,
+                                        "status": "revoked",
+                                        "payloadFingerprint": fp,
+                                        "replayed": false,
+                                        "error": {"code": "connection_revoked", "message": "connection has been revoked", "retryable": false}
+                                    }),
+                                )
+                            } else if req.credential_ref.as_deref()
+                                == Some("vault:expired-synthetic")
+                            {
+                                st.next_seq += 1;
+                                (
+                                    401,
+                                    json!({
+                                        "contract": CONNECTOR_CONTRACT_V1,
+                                        "provider": req.provider,
+                                        "capability": req.capability,
+                                        "catalogRevision": req.catalog_revision,
+                                        "connectionId": req.connection_id,
+                                        "idempotencyKey": req.idempotency_key,
+                                        "receiptId": format!("rcpt-expired-{}", st.next_seq),
+                                        "bindingRevision": BINDING_REVISION,
+                                        "status": "failed",
+                                        "payloadFingerprint": fp,
+                                        "replayed": false,
+                                        "error": {"code": "credential_expired", "message": "[redacted: synthetic credential expired]", "retryable": false}
+                                    }),
+                                )
+                            } else {
+                                let key = format!(
+                                    "{}\0{}\0{}",
+                                    req.connection_id, req.capability, req.idempotency_key
+                                );
+                                if let Some(existing) = st.receipts.get(&key) {
+                                    if existing.payload_fingerprint != fp {
+                                        (
+                                            409,
+                                            json!({"code": "idempotency_conflict", "message": "idempotency key reused with different payload", "retryable": false}),
+                                        )
+                                    } else {
+                                        let mut replay = existing.clone();
+                                        replay.replayed = true;
+                                        (200, serde_json::to_value(replay).unwrap())
+                                    }
+                                } else {
+                                    st.next_seq += 1;
+                                    let rcpt = InvocationReceipt {
+                                        contract: CONNECTOR_CONTRACT_V1.into(),
+                                        provider: req.provider,
+                                        capability: req.capability,
+                                        catalog_revision: req.catalog_revision,
+                                        connection_id: req.connection_id,
+                                        idempotency_key: req.idempotency_key,
+                                        receipt_id: format!("rcpt-{}", st.next_seq),
+                                        binding_revision: BINDING_REVISION,
+                                        status: ReceiptStatus::Succeeded,
+                                        payload_fingerprint: fp,
+                                        replayed: false,
+                                        output: Some(
+                                            json!({"items": [{"id": "pr-1", "title": "Synthetic fixture item"}]}),
+                                        ),
+                                        error: None,
+                                    };
+                                    st.receipts.insert(key, rcpt.clone());
+                                    (200, serde_json::to_value(rcpt).unwrap())
+                                }
                             }
                         }
                     }
@@ -502,6 +597,17 @@ fn optional_node_typescript_fixture_passes_same_conformance() {
         eprintln!("skipping optional Node/TypeScript fixture proof: node --version failed");
         return;
     }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let major: Option<u32> = version
+        .strip_prefix('v')
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|part| part.parse().ok());
+    if major.is_none_or(|m| m < 24) {
+        eprintln!(
+            "skipping optional Node/TypeScript fixture proof: requires Node 24+ (found {version})"
+        );
+        return;
+    }
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -523,13 +629,18 @@ fn optional_node_typescript_fixture_passes_same_conformance() {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read = reader.read_line(&mut line).expect("read listening line");
-    let _guard = ChildGuard(child);
     if read == 0 || !line.starts_with("LISTENING http://") {
-        eprintln!(
-            "skipping optional Node/TypeScript fixture proof: runtime did not emit LISTENING line ({line:?})"
+        let _ = child.kill();
+        let exit_status = child.wait().ok();
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut stderr_buf);
+        }
+        panic!(
+            "Node/TypeScript fixture failed to emit LISTENING line: line={line:?}, status={exit_status:?}, stderr={stderr_buf:?}"
         );
-        return;
     }
+    let _guard = ChildGuard(child);
     let addr = line
         .trim()
         .trim_start_matches("LISTENING http://")
