@@ -484,14 +484,22 @@ impl PendingRunApprovals {
             ));
         };
 
+        let scope = existing
+            .command_execution
+            .as_ref()
+            .and_then(|identity| identity["session_scope"].as_str());
+        if (chosen == SESSION_COMMAND_OPTION
+            || (chosen == "acceptForSession" && scope == Some("native_thread")))
+            && card_session != Some(existing.session_id.as_str())
+        {
+            return Err(ServerError::Conflict(
+                "Session approval requires the current session".into(),
+            ));
+        }
         if chosen == SESSION_COMMAND_OPTION
-            && (card_session != Some(existing.session_id.as_str())
-                || actor != "local-owner"
+            && (actor != "local-owner"
                 || !runtime_policy::local_policy_environment(state)
-                || !existing
-                    .command_execution
-                    .as_ref()
-                    .is_some_and(|identity| identity["session_scope"] == SESSION_COMMAND_SCOPE))
+                || scope != Some(SESSION_COMMAND_SCOPE))
         {
             return Err(ServerError::Forbidden);
         }
@@ -1359,27 +1367,6 @@ pub(super) async fn decide(
         .is_some_and(|id| id.is_empty() || Some(id) != session.as_ref())
     {
         return Err(ServerError::Conflict("Approval session changed".into()));
-    }
-    if input.session_id.is_none() && input.option_id == SESSION_COMMAND_OPTION {
-        return Err(ServerError::Conflict(
-            "Session approval requires the current session".into(),
-        ));
-    }
-    if input.session_id.is_none() && input.option_id == "acceptForSession" {
-        let pending = target.pending_run_approvals.0.lock().await;
-        if pending
-            .get(&(run_id.clone(), approval_id.clone()))
-            .is_some_and(|entry| {
-                entry
-                    .command_execution
-                    .as_ref()
-                    .is_some_and(|command| command["session_scope"] == "native_thread")
-            })
-        {
-            return Err(ServerError::Conflict(
-                "Session approval requires the current session".into(),
-            ));
-        }
     }
     let key = input.idempotency_key.as_deref().or(request_key(&headers)?);
     let receipt = run_control::submit(

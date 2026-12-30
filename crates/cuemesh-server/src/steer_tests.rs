@@ -695,14 +695,12 @@ async fn exercise_session_approval(
                 ] {
                     assert_eq!(f.request(&path, invalid).await.0, StatusCode::CONFLICT);
                 }
-            }
-            if option == run_approvals::SESSION_COMMAND_OPTION {
                 let control = format!("runs/{}/control", task.id);
                 let mut attempt = json!({"kind":"approval_decision","source":"http","idempotency_key":"wrong-route",
                     "payload":{"approval_id":callback,"option_id":option}});
                 assert_eq!(
                     f.request(&control, attempt.clone()).await.0,
-                    StatusCode::FORBIDDEN
+                    StatusCode::CONFLICT
                 );
                 attempt["payload"]["card_session"] = json!(sid);
                 assert!(!f.request(&control, attempt).await.0.is_success());

@@ -69,6 +69,16 @@ fn codex(raw: &str) -> Preference {
         .sandbox_mode
         .as_deref()
         .unwrap_or(super::CODEX_DEFAULT_SANDBOX);
+    // A standalone unrestricted sandbox is a request for local review.
+    // Never infer that the operator also configured approval_policy = never.
+    if sandbox == "danger-full-access" && prefs.approval_policy.is_none() {
+        return Preference::Configured {
+            values: NormalizedPolicy {
+                sandbox: Some(sandbox.to_owned()),
+                ..Default::default()
+            },
+        };
+    }
     let approval = prefs
         .approval_policy
         .as_deref()
@@ -137,6 +147,17 @@ fn read(provider: PolicyProvider, directory: Option<PathBuf>) -> Preference {
     }
 }
 
+fn overrides_home(env: &serde_json::Value, variable: &str) -> bool {
+    env.as_object().is_none_or(|entries| {
+        entries.keys().any(|name| {
+            let key = name.trim();
+            key.eq_ignore_ascii_case(variable)
+                || key.eq_ignore_ascii_case("HOME")
+                || key.eq_ignore_ascii_case("USERPROFILE")
+        })
+    })
+}
+
 pub(super) async fn inspect(
     state: &AppState,
     principal: &Principal,
@@ -166,7 +187,7 @@ pub(super) async fn inspect(
         || entry
             .extra
             .get("env")
-            .is_some_and(|env| env.get(variable).is_some())
+            .is_some_and(|env| overrides_home(env, variable))
     {
         return Some(Preference::Unsupported);
     }
@@ -183,6 +204,25 @@ pub(super) async fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manifest_cannot_redirect_the_native_permission_source() {
+        for variable in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+            for key in [
+                format!(" {variable} "),
+                variable.to_lowercase(),
+                " HOME ".to_owned(),
+                "UserProfile".to_owned(),
+            ] {
+                assert!(overrides_home(
+                    &serde_json::json!({(key):"untrusted"}),
+                    variable
+                ));
+            }
+            assert!(!overrides_home(&serde_json::json!({"LANG":"en"}), variable));
+            assert!(overrides_home(&serde_json::json!([]), variable));
+        }
+    }
 
     #[test]
     fn projects_only_explicit_permissions_and_keeps_profile_precedence() {
@@ -215,8 +255,13 @@ mod tests {
         );
         let full = codex("sandbox_mode='danger-full-access'\napproval_policy='never'");
         assert!(matches!(full, Preference::Configured { .. }));
+        let partial = codex("sandbox_mode='danger-full-access'");
         assert_eq!(
-            codex("sandbox_mode='danger-full-access'"),
+            serde_json::to_value(partial).unwrap(),
+            serde_json::json!({"state":"configured","values":{"sandbox":"danger-full-access"}})
+        );
+        assert_eq!(
+            codex("sandbox_mode='danger-full-access'\napproval_policy='on-request'"),
             Preference::Unsupported
         );
     }
