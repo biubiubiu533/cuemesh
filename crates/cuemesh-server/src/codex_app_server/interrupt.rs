@@ -121,7 +121,7 @@ pub(super) async fn confirm(
         Ok(())
     };
     if matches!(
-        timeout(Duration::from_millis(1500), receipt).await,
+        timeout(conversations::STOP_RECEIPT_TIMEOUT, receipt).await,
         Ok(Ok(()))
     ) && calls.settled(withheld.map(|held| held.call.as_str()))
     {
