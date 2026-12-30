@@ -63,7 +63,7 @@ createInterface({input:process.stdin}).on('line', line => {
       if (scenario.includes('gateway-fixture')) {
         send({method:'serverRequest/resolved',params:{threadId:'thread',requestId:scenario.includes('wrong-request') ? 91 : 92}})
       }
-    }, 300)
+    }, scenario.includes('slow-stop') ? 2300 : 300)
     return
   }
   if (method === 'turn/start') {

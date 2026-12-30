@@ -1860,6 +1860,10 @@ fn classify_interrupted_receipt(
     }
 }
 
+// A live Codex interrupt can take over two seconds even without an active
+// tool. Leave time to persist the receipt before dropping the execution.
+pub(super) const STOP_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
 // Only a runtime with an active interrupt handler subscribes. This is scoped
 // to one execution, never a process-wide registry of runs or sessions.
 tokio::task_local! {
@@ -1907,7 +1911,8 @@ async fn run_execution_with_receipt_finalization<T>(
                     // A revoked lease still drops immediately. A stop can wait
                     // briefly for a provider receipt, never for new work.
                     if owned.is_some_and(|run| run.status == "cancel_requested") && stop.send(()).is_ok() {
-                        let _ = timeout(Duration::from_secs(2), &mut execution).await;
+                        let grace = STOP_RECEIPT_TIMEOUT + Duration::from_millis(500);
+                        let _ = timeout(grace, &mut execution).await;
                     }
                     drop(execution);
                     command_receipts::finalize_open_receipts(

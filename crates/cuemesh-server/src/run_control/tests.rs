@@ -39,6 +39,32 @@ async fn begin(f: &Fixture, scenario: &str) -> (TaskRecord, tokio::task::JoinHan
 }
 
 #[tokio::test]
+async fn slow_codex_stop_preserves_a_queued_follow_up() {
+    for (case, waiting) in [
+        ("stream-fixture", "prompt.delta"),
+        ("gateway-fixture", "prompt.approval.requested"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fixture::open(dir.path()).await;
+        let (task, execution) = begin(&f, &format!("confirmed-stop slow-stop {case}")).await;
+        f.wait_event(&task, waiting).await;
+        f.api(&format!("runs/{}/cancel", task.id), json!({})).await;
+        let next = f.run("codex", "continue").await;
+        timeout(Duration::from_secs(8), execution)
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = f.state.store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, "cancelled");
+        assert!(!stopped.needs_reconciliation(), "{case}");
+        let claimed = f.claim().await;
+        assert_eq!(claimed.id, next);
+        assert_eq!(claimed.session_id, task.session_id);
+        assert_eq!(claimed.attempts, 1);
+    }
+}
+
+#[tokio::test]
 async fn codex_stop_requires_the_matching_terminal_receipt_before_resend() {
     for (case, confirmed) in [
         ("approval-fixture", true),
