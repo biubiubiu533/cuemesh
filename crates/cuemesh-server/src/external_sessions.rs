@@ -8,6 +8,7 @@
 //! See `docs/external-session-federation.md`, `AGENTS.md`, and
 //! `skills/cuemesh-external-provider/SKILL.md` for the mandatory contract.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -84,19 +85,30 @@ pub enum SupportStatus {
     Unsupported,
 }
 
+fn deserialize_owned_cow_str<'de, D>(deserializer: D) -> Result<Cow<'static, str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Cow::Owned)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginTransportCapability {
     pub origin: SessionOrigin,
-    pub transport: &'static str,
+    #[serde(deserialize_with = "deserialize_owned_cow_str")]
+    pub transport: Cow<'static, str>,
     pub discover_read: SupportStatus,
     pub native_send_resume: SupportStatus,
     pub steer_while_running: SupportStatus,
-    pub cancel: &'static str,
+    #[serde(deserialize_with = "deserialize_owned_cow_str")]
+    pub cancel: Cow<'static, str>,
     pub stream_subscribe: SupportStatus,
-    pub attachments_model_approval: &'static str,
+    #[serde(deserialize_with = "deserialize_owned_cow_str")]
+    pub attachments_model_approval: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<i64>,
-    pub reason: &'static str,
+    #[serde(deserialize_with = "deserialize_owned_cow_str")]
+    pub reason: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +274,7 @@ pub trait ExternalSessionProvider: Send + Sync {
         };
         vec![OriginTransportCapability {
             origin: SessionOrigin::Unknown,
-            transport: "local-snapshot",
+            transport: Cow::Borrowed("local-snapshot"),
             discover_read: if d.capabilities.can_read {
                 SupportStatus::SnapshotOnly
             } else {
@@ -270,11 +282,13 @@ pub trait ExternalSessionProvider: Send + Sync {
             },
             native_send_resume: native_status,
             steer_while_running: SupportStatus::Unsupported,
-            cancel: "unsupported",
+            cancel: Cow::Borrowed("unsupported"),
             stream_subscribe: SupportStatus::Unsupported,
-            attachments_model_approval: "unsupported",
+            attachments_model_approval: Cow::Borrowed("unsupported"),
             error_code: None,
-            reason: "Snapshot-only discovery; no verified upstream native writeback transport.",
+            reason: Cow::Borrowed(
+                "Snapshot-only discovery; no verified upstream native writeback transport.",
+            ),
         }]
     }
 
@@ -378,6 +392,30 @@ impl ExternalProviderRegistry {
             requested_transport,
             summary,
         );
+        let forced_fork = matches!(requested_mode, Some("fork"));
+        if !forced_fork {
+            if let Some(req_t) = requested_transport {
+                let provider = self.resolve(source);
+                let canonical_source = provider
+                    .as_ref()
+                    .map(|p| p.descriptor().id)
+                    .unwrap_or(source);
+                if let Some(sess_t) = summary.transport.as_deref() {
+                    if !req_t.eq_ignore_ascii_case(sess_t) {
+                        return Err(format!(
+                            "transport mismatch for '{canonical_source}' session '{}': requested transport '{req_t}' does not match session transport '{sess_t}'; refusing silent transport switch or fork",
+                            summary.external_id
+                        ));
+                    }
+                }
+                if plan.capability.is_none() {
+                    return Err(format!(
+                        "unsupported transport '{req_t}' for '{canonical_source}' origin '{:?}'; refusing silent transport switch or fork",
+                        summary.origin.unwrap_or(SessionOrigin::Unknown)
+                    ));
+                }
+            }
+        }
         if matches!(requested_mode, Some("resume")) && plan.mode != ContinueMode::Resume {
             let provider = self.resolve(source);
             let canonical_source = provider
@@ -545,26 +583,23 @@ fn classify_session_origin(raw: Option<&str>, default: SessionOrigin) -> Session
     else {
         return default;
     };
-    if [
-        "desktop", "ide", "vscode", "cursor", "app", "gui", "app_ide",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
-    {
-        SessionOrigin::AppIde
-    } else if [
-        "cli",
-        "acp",
-        "exec",
-        "headless",
-        "app-server",
-        "app_server",
-        "terminal",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
+    let tokens: Vec<&str> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_app_server = tokens.windows(2).any(|w| w == ["app", "server"]);
+    if is_app_server
+        || tokens
+            .iter()
+            .any(|t| matches!(*t, "cli" | "acp" | "exec" | "headless" | "terminal"))
     {
         SessionOrigin::CliAcp
+    } else if tokens.windows(2).any(|w| w == ["app", "ide"])
+        || tokens
+            .iter()
+            .any(|t| matches!(*t, "desktop" | "ide" | "vscode" | "cursor" | "app" | "gui"))
+    {
+        SessionOrigin::AppIde
     } else {
         default
     }
@@ -1543,27 +1578,27 @@ impl ExternalSessionProvider for CodexProvider {
         vec![
             OriginTransportCapability {
                 origin: SessionOrigin::CliAcp,
-                transport: "codex-app-server",
+                transport: Cow::Borrowed("codex-app-server"),
                 discover_read: SupportStatus::Supported,
                 native_send_resume: SupportStatus::Supported,
                 steer_while_running: SupportStatus::Supported,
-                cancel: "run_level",
+                cancel: Cow::Borrowed("run_level"),
                 stream_subscribe: SupportStatus::Unsupported,
-                attachments_model_approval: "partial_run_only",
+                attachments_model_approval: Cow::Borrowed("partial_run_only"),
                 error_code: None,
-                reason: "CLI/app-server sessions support thread/resume and run-scoped turn/steer; external client live updates are not subscribed.",
+                reason: Cow::Borrowed("CLI/app-server sessions support thread/resume and run-scoped turn/steer; external client live updates are not subscribed."),
             },
             OriginTransportCapability {
                 origin: SessionOrigin::AppIde,
-                transport: "codex-app-server",
+                transport: Cow::Borrowed("codex-app-server"),
                 discover_read: SupportStatus::SnapshotOnly,
                 native_send_resume: SupportStatus::Blocked,
                 steer_while_running: SupportStatus::Unsupported,
-                cancel: "unsupported",
+                cancel: Cow::Borrowed("unsupported"),
                 stream_subscribe: SupportStatus::Unsupported,
-                attachments_model_approval: "unsupported",
+                attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: Some(-32002),
-                reason: "App/IDE-origin conversations are not guaranteed enumerable or resumable over app-server/ACP (-32002).",
+                reason: Cow::Borrowed("App/IDE-origin conversations are not guaranteed enumerable or resumable over app-server/ACP (-32002)."),
             },
         ]
     }
@@ -1775,27 +1810,27 @@ impl ExternalSessionProvider for ClaudeCodeProvider {
         vec![
             OriginTransportCapability {
                 origin: SessionOrigin::CliAcp,
-                transport: "claude-cli",
+                transport: Cow::Borrowed("claude-cli"),
                 discover_read: SupportStatus::Supported,
                 native_send_resume: SupportStatus::Supported,
                 steer_while_running: SupportStatus::Supported,
-                cancel: "process_terminate",
+                cancel: Cow::Borrowed("process_terminate"),
                 stream_subscribe: SupportStatus::Unsupported,
-                attachments_model_approval: "partial_run_only",
+                attachments_model_approval: Cow::Borrowed("partial_run_only"),
                 error_code: None,
-                reason: "CLI sessions support --resume with persistence and next-step UUID input; external client live updates are not subscribed.",
+                reason: Cow::Borrowed("CLI sessions support --resume with persistence and next-step UUID input; external client live updates are not subscribed."),
             },
             OriginTransportCapability {
                 origin: SessionOrigin::AppIde,
-                transport: "claude-cli",
+                transport: Cow::Borrowed("claude-cli"),
                 discover_read: SupportStatus::SnapshotOnly,
                 native_send_resume: SupportStatus::Blocked,
                 steer_while_running: SupportStatus::Unsupported,
-                cancel: "unsupported",
+                cancel: Cow::Borrowed("unsupported"),
                 stream_subscribe: SupportStatus::Unsupported,
-                attachments_model_approval: "unsupported",
+                attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: Some(-32002),
-                reason: "App/IDE-origin conversations are not guaranteed enumerable or resumable over CLI/ACP (-32002).",
+                reason: Cow::Borrowed("App/IDE-origin conversations are not guaranteed enumerable or resumable over CLI/ACP (-32002)."),
             },
         ]
     }
@@ -1938,27 +1973,27 @@ impl ExternalSessionProvider for AntigravityProvider {
         vec![
             OriginTransportCapability {
                 origin: SessionOrigin::CliAcp,
-                transport: "acp",
+                transport: Cow::Borrowed("acp"),
                 discover_read: SupportStatus::SnapshotOnly,
                 native_send_resume: SupportStatus::Unsupported,
                 steer_while_running: SupportStatus::Unsupported,
-                cancel: "unsupported",
+                cancel: Cow::Borrowed("unsupported"),
                 stream_subscribe: SupportStatus::Unsupported,
-                attachments_model_approval: "unsupported",
+                attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: None,
-                reason: "CLI/ACP session resume is documented upstream but not yet wired in CueMesh runtime; explicit fork only.",
+                reason: Cow::Borrowed("CLI/ACP session resume is documented upstream but not yet wired in CueMesh runtime; explicit fork only."),
             },
             OriginTransportCapability {
                 origin: SessionOrigin::AppIde,
-                transport: "acp",
+                transport: Cow::Borrowed("acp"),
                 discover_read: SupportStatus::SnapshotOnly,
                 native_send_resume: SupportStatus::Blocked,
                 steer_while_running: SupportStatus::Unsupported,
-                cancel: "unsupported",
+                cancel: Cow::Borrowed("unsupported"),
                 stream_subscribe: SupportStatus::Unsupported,
-                attachments_model_approval: "unsupported",
+                attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: Some(-32002),
-                reason: "App/IDE-origin conversations are not enumerated and load/resume/fork returns -32002 per official ACP session contract.",
+                reason: Cow::Borrowed("App/IDE-origin conversations are not enumerated and load/resume/fork returns -32002 per official ACP session contract."),
             },
         ]
     }
@@ -2400,15 +2435,15 @@ impl ExternalSessionProvider for OpenMausBotProvider {
     fn capability_matrix(&self) -> Vec<OriginTransportCapability> {
         vec![OriginTransportCapability {
             origin: SessionOrigin::Unknown,
-            transport: "sqlite-readonly",
+            transport: Cow::Borrowed("sqlite-readonly"),
             discover_read: SupportStatus::SnapshotOnly,
             native_send_resume: SupportStatus::Unsupported,
             steer_while_running: SupportStatus::Unsupported,
-            cancel: "unsupported",
+            cancel: Cow::Borrowed("unsupported"),
             stream_subscribe: SupportStatus::Unsupported,
-            attachments_model_approval: "unsupported",
+            attachments_model_approval: Cow::Borrowed("unsupported"),
             error_code: None,
-            reason: "Read-only SQLite registry index only; no verified upstream native writeback transport.",
+            reason: Cow::Borrowed("Read-only SQLite registry index only; no verified upstream native writeback transport."),
         }]
     }
 
@@ -5165,6 +5200,54 @@ mod tests {
         assert!(transport_err.contains("transport mismatch"));
         assert!(transport_err.contains("refusing silent transport switch"));
 
+        // Omitting mode with a mismatched or unsupported transport must also fail (no silent fork).
+        let auto_mismatch_err = reg
+            .resolve_continue_plan_checked_for_transport(
+                "codex",
+                "codex",
+                None,
+                Some("acp"),
+                &codex_cli,
+            )
+            .expect_err("omitted mode with mismatched transport must fail");
+        assert!(auto_mismatch_err.contains("transport mismatch"));
+        assert!(auto_mismatch_err.contains("refusing silent transport switch"));
+
+        let mut codex_no_transport = codex_cli.clone();
+        codex_no_transport.transport = None;
+        let auto_unsupported_err = reg
+            .resolve_continue_plan_checked_for_transport(
+                "codex",
+                "codex",
+                None,
+                Some("unknown-wire"),
+                &codex_no_transport,
+            )
+            .expect_err("omitted mode with unsupported transport must fail");
+        assert!(auto_unsupported_err.contains("unsupported transport"));
+
+        // Explicit mode="fork" remains allowed even when a transport is supplied.
+        let explicit_fork = reg
+            .resolve_continue_plan_checked_for_transport(
+                "codex",
+                "codex",
+                Some("fork"),
+                Some("acp"),
+                &codex_cli,
+            )
+            .expect("explicit fork should be allowed");
+        assert_eq!(explicit_fork.mode, ContinueMode::Fork);
+
+        // OriginTransportCapability must deserialize cleanly from JSON without 'static lifetime errors.
+        let cap = ok_plan
+            .capability
+            .as_ref()
+            .expect("ok_plan should include capability");
+        let round_trip_json = serde_json::to_value(cap).expect("serialize capability");
+        let round_trip: OriginTransportCapability =
+            serde_json::from_value(round_trip_json).expect("deserialize capability");
+        assert_eq!(&round_trip, cap);
+
         // Same provider with App/IDE origin must be explicitly blocked (-32002), never forked.
         let mut codex_ide = sample_summary("codex", "Codex", false);
         codex_ide.origin = Some(SessionOrigin::AppIde);
@@ -5391,5 +5474,60 @@ mod tests {
 
         // Source transcript remains untouched by both forks.
         assert_eq!(fs::read_to_string(&codex_file).unwrap(), raw);
+    }
+
+    #[test]
+    fn classify_session_origin_distinguishes_app_server_and_avoids_substrings() {
+        for raw in [
+            "cli",
+            "acp",
+            "exec",
+            "headless",
+            "terminal",
+            "app-server",
+            "app_server",
+            "codex_app_server",
+            "codex-app-server",
+            "vscode-cli",
+        ] {
+            assert_eq!(
+                classify_session_origin(Some(raw), SessionOrigin::Unknown),
+                SessionOrigin::CliAcp,
+                "expected CliAcp for origin={raw}"
+            );
+        }
+
+        for raw in [
+            "desktop",
+            "ide",
+            "vscode",
+            "vscode-desktop",
+            "cursor",
+            "app",
+            "gui",
+            "app_ide",
+            "app-ide",
+            "codex-app",
+            "antigravity-ide",
+        ] {
+            assert_eq!(
+                classify_session_origin(Some(raw), SessionOrigin::Unknown),
+                SessionOrigin::AppIde,
+                "expected AppIde for origin={raw}"
+            );
+        }
+
+        for raw in ["wrapper", "override", "sidecar", "applied", "custom"] {
+            assert_eq!(
+                classify_session_origin(Some(raw), SessionOrigin::Unknown),
+                SessionOrigin::Unknown,
+                "substring should not misclassify origin={raw}"
+            );
+            assert_eq!(
+                classify_session_origin(Some(raw), SessionOrigin::CliAcp),
+                SessionOrigin::CliAcp,
+                "substring should preserve default for origin={raw}"
+            );
+        }
     }
 }
